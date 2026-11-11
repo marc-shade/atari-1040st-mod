@@ -1,0 +1,264 @@
+// Running the Python workers and folding what they report into the pane's state.
+import { atom, read, update } from 'claude-code'
+
+import type {
+  AtariJob, CardListing, CartridgeApp, CartridgeMode, CartridgeState, DevopsState, DeviceInfo, DiskMedia, DiskRunner,
+  ImageShelf, LibraryCheck, StudioMenu, UsbDrive,
+} from '../types'
+import type { Ran } from './describe'
+import { IDLE, arr, cfg, n, note, now, o, optNum, optStr, s, shellQuote, slot, workerEnv } from './state'
+import type { Device, Dollar, Ev } from './state'
+
+// The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
+const cartridge = atom({ plugin: 'atari-1040st', key: 'cartridge' } as const, null as CartridgeState, { shape: 'cartridge-1' })
+const device = atom({ plugin: 'atari-1040st', key: 'device' } as const, null as DeviceInfo, { shape: 'device-1' })
+const devops = atom({ plugin: 'atari-1040st', key: 'devops' } as const, null as DevopsState, { shape: 'devops-1' })
+const listing = atom({ plugin: 'atari-1040st', key: 'listing' } as const, null as CardListing, { shape: 'listing-1' })
+const menu = atom({ plugin: 'atari-1040st', key: 'menu' } as const, null as StudioMenu, { shape: 'menu-1' })
+const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null as LibraryCheck, { shape: 'library-1' })
+const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
+const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
+
+export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py'
+
+/** The workers that talk to the cartridge: each takes --host first. */
+const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py'])
+
+export function isNetworked(script: Script): boolean {
+  return NETWORKED.has(script)
+}
+
+export function workerArgv(script: Script, args: readonly string[]): string[] {
+  const head = ['/usr/bin/python3', '-I', `${cfg.workers}/${script}`]
+  return NETWORKED.has(script) ? [...head, '--host', cfg.host, ...args] : [...head, ...args]
+}
+
+/** The USB worker needs the block device: plain, under sudo -n, or over an ssh loopback where the hooks host cannot sudo. */
+export function floppyArgv(how: DiskRunner, args: readonly string[]): string[] {
+  const py = ['/usr/bin/python3', '-I', `${cfg.workers}/floppylab.py`, ...args]
+  if (how === 'sudo') return ['sudo', '-n', ...py]
+  if (how === 'ssh-loopback') {
+    return ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', 'localhost', ['sudo', '-n', ...py].map(shellQuote).join(' ')]
+  }
+  return py
+}
+
+export function parseLines(text: string): Ev[] {
+  const out: Ev[] = []
+  for (const line of text.split('\n')) {
+    const t = line.trim()
+    if (!t.startsWith('{')) continue
+    try { out.push(JSON.parse(t) as Ev) } catch { /* a partial line; skip */ }
+  }
+  return out
+}
+
+// ---------------------------------------------------------------- events into state
+
+const MODES: readonly CartridgeMode[] = ['devops', 'files', 'booster', 'offline']
+
+export function asCartridge(ev: Ev, apps?: CartridgeApp[]): CartridgeState {
+  return {
+    host: s(ev.host, cfg.host), mode: MODES.find(m => m === ev.mode) ?? 'unknown', version: optStr(ev.version),
+    detail: s(ev.detail), apps, at: now(),
+  }
+}
+
+export function asDevops(ev: Ev): DevopsState {
+  const vol = o(ev.volume), run = o(ev.runner), wifi = o(ev.wifi)
+  return {
+    host: s(ev.host, cfg.host), ok: ev.ok === true, version: optStr(ev.version), uptimeS: optNum(ev.uptime_s),
+    wifiUp: wifi.link_up === true, freeB: optNum(vol.free_b), totalB: optNum(vol.total_b), fs: optStr(vol.fs),
+    runnerActive: run.active === true, runnerBusy: run.busy === true, cwd: optStr(run.cwd),
+    lastCommand: optStr(run.last_command), lastExit: optNum(run.last_exit_code) ?? null, error: optStr(ev.error), at: now(),
+  }
+}
+
+function asListing(ev: Ev, via: 'card' | 'files'): CardListing {
+  return {
+    path: s(ev.path, '/'), via, at: now(),
+    entries: arr(ev.entries).map(o).map(e => ({ name: s(e.name), size: n(e.size), isDir: e.is_dir === true })),
+  }
+}
+
+export function asMenu(ev: Ev): StudioMenu {
+  return {
+    file: s(ev.file), remote: s(ev.remote, '/STUDIO.INF'), wait: n(ev.wait), source: s(ev.source, 'local'), at: now(),
+    entries: arr(ev.entries).map(o).map(e => ({ n: n(e.n), label: s(e.label), path: s(e.path) })),
+    cardSame: typeof ev.card_same === 'boolean' ? ev.card_same : undefined,
+  }
+}
+
+function asLibrary(ev: Ev): LibraryCheck {
+  return {
+    files: n(ev.files), titles: n(ev.titles), listed: n(ev.listed), unlistable: n(ev.unlistable), byDownload: n(ev.by_download),
+    missing: n(ev.missing), mismatched: n(ev.mismatched), extra: n(ev.extra), fixedOk: optNum(ev.fixed_ok), fixedFailed: optNum(ev.fixed_failed),
+    complete: ev.complete === true, fix: ev.fix === true, exit: n(ev.exit), scope: s(ev.scope, 'all'), report: optStr(ev.report), at: now(),
+  }
+}
+
+function asDevice(ev: Ev): DeviceInfo {
+  const d = o(ev.deviceconf), w = o(ev.wificonf), t = o(ev.tcpipconf)
+  return {
+    version: optStr(ev.version), sdCard: optStr(ev.sd_card), signal: optStr(ev.signal_strength), hostname: optStr(w.HOSTNAME),
+    bootFeature: optStr(d.BOOT_FEATURE), sdBaudKb: optStr(d.SD_BAUD_RATE_KB), wifiPower: optStr(w.WIFI_POWER), wifiCountry: optStr(w.WIFI_COUNTRY),
+    dhcp: optStr(t.WIFI_DHCP), newerFirmware: typeof ev.newer_firmware_offered === 'boolean' ? ev.newer_firmware_offered : null, at: now(),
+  }
+}
+
+function asImages(ev: Ev): ImageShelf {
+  return {
+    folder: s(ev.folder), count: n(ev.count), at: now(),
+    images: arr(ev.images).map(o).map(x => ({ name: s(x.name), bytes: n(x.bytes), mtime: n(x.mtime), geometry: optStr(x.geometry) })),
+  }
+}
+
+export function asDrive(ev: Ev): UsbDrive {
+  const d = o(ev.drive)
+  if (!ev.dev) return null
+  return {
+    dev: s(ev.dev),
+    model: d.scsi_model ? `${s(d.scsi_vendor)} ${s(d.scsi_model)}`.trim() : s(d.model, 'unknown model'),
+    usbId: d.vendor && d.product ? `${s(d.vendor)}:${s(d.product)}` : '',
+    usbPath: s(d.usb_path), speedMbps: s(d.usb_speed),
+  }
+}
+
+export function asMedia(m: Ev): DiskMedia {
+  const geo = o(m.geometry)
+  return {
+    media: s(m.media, 'unknown'), label: s(m.label), density: m.density === 'HD' || m.density === 'DD' ? m.density : undefined,
+    blocks: optNum(m.blocks), writeProtect: typeof m.write_protect === 'boolean' ? m.write_protect : null,
+    cylinders: optNum(geo.cylinders), heads: optNum(geo.heads), spt: optNum(geo.spt), at: now(),
+  }
+}
+
+/** Fold one worker event into the state the pane draws. `listings: false` keeps a tree walk from replacing the shown folder. */
+export async function absorb($: Dollar, script: Script, ev: Ev, listings = true): Promise<void> {
+  switch (ev.ev) {
+    case 'cartridge':
+      await update($, cartridge, c => asCartridge(ev, c?.apps))
+      break
+    case 'sidecart': {
+      const d = asDevops(ev)
+      await update($, devops, () => d)
+      if (d?.ok) {
+        await update($, cartridge, (c): CartridgeState => ({
+          host: d.host, mode: 'devops', version: d.version, detail: 'DevOps toolkit: the card folder and the runner', apps: c?.apps, at: now(),
+        }))
+      }
+      break
+    }
+    case 'files':
+      await update($, cartridge, (c): CartridgeState => ({
+        host: s(ev.host, cfg.host), mode: 'files', version: optStr(ev.version), detail: 'File and Download manager: the whole card', apps: c?.apps, at: now(),
+      }))
+      break
+    case 'listing':
+      if (listings && (script === 'card.py' || script === 'files.py')) await update($, listing, () => asListing(ev, script === 'files.py' ? 'files' : 'card'))
+      break
+    case 'menu': await update($, menu, () => asMenu(ev)); break
+    case 'library': await update($, library, () => asLibrary(ev)); break
+    case 'device': await update($, device, () => asDevice(ev)); break
+    case 'disk_shelf': await update($, images, () => asImages(ev)); break
+    default: break
+  }
+}
+
+// ---------------------------------------------------------------- running
+
+/** Run a worker to its end and fold its events into the state. A worker that cannot start reads as one error event. */
+export async function run($: Dollar, script: Script, args: readonly string[], timeoutMs = 60000, listings = true): Promise<Ran> {
+  try {
+    const r = await $.process.run(workerArgv(script, args), { timeoutMs, env: workerEnv() })
+    const events = parseLines(r.stdout)
+    for (const ev of events) await absorb($, script, ev, listings)
+    return { events, code: r.exitCode, stderr: r.stderr }
+  } catch (err) {
+    return { events: [{ ev: 'error', error: `${script} could not run: ${String(err)}` }], code: null, stderr: '' }
+  }
+}
+
+/** Run a child as a stream and hand each JSON event to `onEvent`; holds the one job slot until the child ends. */
+export async function stream($: Dollar, kind: string, dev: Device, argv: string[],
+  onEvent: (ev: Ev) => Promise<void>): Promise<{ code: number | null }> {
+  const child = $.process.spawn({ argv, env: workerEnv() })
+  let stopped = false
+  slot.running = { kind, device: dev, stop: () => { stopped = true; void child.return(undefined as never) } }
+  let buffer = ''
+  let code: number | null = null
+  try {
+    for await (const chunk of child) {
+      if (chunk.stream !== 'stdout') {
+        if (chunk.text.trim()) await note($, chunk.text.trim().slice(0, 200), 'warn')
+        continue
+      }
+      buffer += chunk.text
+      const lines = buffer.split('\n')
+      buffer = lines.pop() ?? ''
+      for (const ev of parseLines(lines.join('\n'))) await onEvent(ev)
+      if (stopped) break
+    }
+    for (const ev of parseLines(buffer)) await onEvent(ev)
+    const end = await child.result.catch(() => ({ code: null, signal: null }))
+    code = end.code
+  } finally {
+    if (slot.running?.kind === kind) slot.running = null
+  }
+  return { code }
+}
+
+export function busyText(): string {
+  return `${slot.running?.kind ?? 'a job'} is running; wait for it or /atari stop first`
+}
+
+/**
+ * A worker that takes a while: shown as the pane's job, its log lines noted as they come, stoppable.
+ * Refused while another job holds the slot.
+ */
+export async function long($: Dollar, kind: string, dev: Device, script: Script, args: readonly string[], listings = true,
+  onEvent?: (ev: Ev) => Promise<void>): Promise<Ran> {
+  if (slot.running) return { events: [{ ev: 'error', error: busyText() }], code: 4, stderr: '' }
+  await update($, job, (): AtariJob => ({ ...IDLE, kind, message: 'starting', startedAt: now() }))
+  $.ui.status(`atari: ${kind}`)
+  const events: Ev[] = []
+  let code: number | null = null
+  let error: string | undefined
+  try {
+    const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args)
+    const ended = await stream($, kind, dev, argv, async ev => {
+      events.push(ev)
+      await absorb($, script, ev, listings)
+      if (ev.ev === 'log') {
+        const text = s(ev.text)
+        await note($, text, text.startsWith('FAILED') ? 'error' : 'info')
+        await update($, job, (j): AtariJob => ({ ...j, message: text.slice(0, 90) }))
+      } else if (ev.ev === 'debug') {
+        await note($, `ST: ${s(ev.text)}`, 'info')
+      } else if (ev.ev === 'error') {
+        error = s(ev.error ?? ev.reason)
+        await note($, error, 'error')
+      } else if (ev.ev === 'install_progress') {
+        await update($, job, (j): AtariJob => ({ ...j, message: `${s(ev.phase, 'downloading')} ${s(ev.pct, '?')}%` }))
+      } else if (ev.ev === 'progress_card') {
+        await update($, job, (j): AtariJob => ({ ...j, message: `${s(ev.operation, s(ev.status, 'working'))} ${s(ev.percent, '')}${ev.percent === undefined || ev.percent === null ? '' : '%'}` }))
+      } else if (ev.ev === 'backup' || ev.ev === 'removed' || ev.ev === 'transfer') {
+        await update($, job, (j): AtariJob => ({ ...j, message: `${s(ev.ev)} ${s(ev.remote)}`.slice(0, 90) }))
+      }
+      if (onEvent) await onEvent(ev)
+    })
+    code = ended.code
+  } catch (err) {
+    error = `${script} could not run: ${String(err)}`
+    events.push({ ev: 'error', error })
+    slot.running = null
+  } finally {
+    await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', message: error ? `${kind} failed` : `${kind} ended${code ? ` (exit ${code})` : ''}`, error })).catch(() => undefined)
+    try { $.ui.status(undefined) } catch { /* host gone */ }
+  }
+  return { events, code, stderr: '' }
+}
+
+export async function currentMode($: Dollar): Promise<CartridgeMode> {
+  return (await read($, cartridge))?.mode ?? 'unknown'
+}

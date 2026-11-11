@@ -1,0 +1,6 @@
+{
+  "name": "atari-1040st-mod",
+  "description": "The Atari 1040ST mod for Claude Code: a pane, the /atari command and a tool that drive an Atari 1040ST and its SidecarTridge Multi-device from a Linux host",
+  "owner": { "name": "Marc Shade" },
+  "plugins": [{ "name": "atari-1040st", "source": "./" }]
+}

@@ -1,0 +1,148 @@
+# Atari 1040ST
+
+A Claude Code mod that puts every control a Linux host has over an Atari 1040ST music workstation in one place:
+the SidecarTridge Multi-device cartridge and its apps, the microSD card, the DevOps runner (programs on the ST and
+its drive A:), a USB floppy drive on the host, floppy image files, a STUDIO boot menu and a music software library.
+
+It was built on one rig: an Atari 1040ST (TOS 1.00 ROM, 1 MB, colour monitor, one double-density drive), a Roland
+D-20, a Roland Juno-60 behind a MIDI adapter, and a SidecarTridge Multi-device on the LAN. The Rig view and some
+help texts describe that rig.
+
+It adds three things:
+
+- a pane, **Atari 1040ST**, with five views: Studio, Floppies, Card, Library, Rig
+- a slash command, `/atari`
+- a tool for the model, `atari` (`mcp__atari-1040st__atari`), with the same verbs as actions
+
+## Install
+
+At the prompt of a terminal session:
+
+```
+/plugin install atari-1040st --marketplace marc-shade/atari-1040st-mod
+```
+
+Answer `y` to add the marketplace, then pick a scope. From a shell:
+
+```
+claude plugin install atari-1040st --marketplace marc-shade/atari-1040st-mod
+```
+
+In the desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace
+with `marc-shade/atari-1040st-mod`, then Add plugin.
+
+## What it needs
+
+- Linux with `/usr/bin/python3`. The workers use the standard library only (run here on Python 3.15).
+- `mtools` for the `img` verbs, `lsblk` for the USB drive, `7z` for library intake.
+- A SidecarTridge Multi-device on the LAN. Run against Booster v2.4.2, the DevOps toolkit v1.1.0 and the File and
+  Download manager v2.1.1.
+- For `usb`: a USB floppy drive, and root for its block device. The mod tries the device directly, then
+  `sudo -n`, then `ssh localhost sudo -n`.
+- For `st image` and `st write`: STIMAGE.TOS and STWRITE.TOS in `tools/` of the data folder. No binaries are
+  shipped; build them with `bash atari/build.sh ~/atari-st/tools stimage stwrite` (Fedora: `gcc-m68k-linux-gnu`,
+  `binutils-m68k-linux-gnu`). Without program names the script builds only `stwrite` and `runargs`.
+- For `st image` and `st write` on an ST still running a ROM TOS such as 1.00: the RAM build of EmuTOS on the card
+  as `/TOOLS/EMUTOS.PRG` (used here: `emu256us.prg` from EmuTOS 1.4, not shipped). Both verbs start it first,
+  because programs the DevOps runner starts under that ROM crashed here.
+- For `studio build`: STUDIO.PRG in `tools/` (`bash atari/build.sh ~/atari-st/tools studio`) and your own boot
+  disk recipe at `build/mkstudio.sh` in the data folder. It is called with the image path to write.
+- For `lib`: your own software library folder. No software is shipped.
+
+## Settings
+
+Each value is the option set in the plugin's config menu when there is one, else the line in the per-machine
+settings file, else the default. `/atari status` prints what was chosen and from where.
+
+| Option | Settings file line | Default | What it is |
+| --- | --- | --- | --- |
+| `host` | `SIDECART_HOST` | `sidecart.local` | the cartridge's name or IP address |
+| `home` | `ATARI_HOME` | `~/atari-st` | the data folder on this host |
+| `library` | `ATARI_LIBRARY` | `software/` in the data folder | the software library |
+| `workers` | `ATARI_WORKERS` | `scripts/` of the installed mod | the Python workers |
+
+The settings file is `~/.config/atari-1040st/settings.env`, one `KEY=VALUE` per line:
+
+```
+SIDECART_HOST=192.0.2.10
+ATARI_HOME=/srv/atari
+```
+
+The workers read the same names from the environment, so the file also serves a shell:
+`set -a; . ~/.config/atari-1040st/settings.env; set +a`.
+
+The data folder holds `floppies/` (image files), `from-card/` (other files fetched from the card),
+`card-backups/` (every file `card remove` deletes is copied here first), `tools/` (the built ST programs) and
+`build/` (`build/studio/STUDIO.INF` is the menu's master list).
+
+## The command
+
+`/atari` alone opens the pane and prints a summary. Otherwise `/atari GROUP VERB ...`:
+
+| Group | What it reaches | Verbs |
+| --- | --- | --- |
+| `cart` | the cartridge and Booster, its app manager | status, launch, back, apps, catalog, install, update, delete, info, wifi, set, reboot |
+| `card` | the folder that is D: on the ST (DevOps or the File Manager) | status, ls, tree, get, put, mkdir, mv, remove, rm, rmdir, sync |
+| `fm` | the whole card through the File Manager | status, ls, tree, get, put, mkdir, rm, ren, attr, copy, move, imgls, imgget, imgput, imgrm, imgren, mkst, convert, stx, unzip, fetch, db, dbget |
+| `st` | the Atari through the DevOps runner | status, run, log, cd, res, meminfo, adv, adv-meminfo, reset, jump, ramload, image, write |
+| `usb` | the USB floppy drive on this host | probe, image, watch, verify, write |
+| `img` | image files on this host | shelf, info, ls, new, add, extract, rm, mkdir, msa2st, st2msa, compare |
+| `menu` | the STUDIO menu list | show, add, set, rm, wait, push, pull |
+| `studio` | the boot disk and studio mode | build, start |
+| `lib` | the music software library | status, titles, programs, verify |
+| `midi` | raw MIDI ports of this host | ports |
+
+Top level: `status`, `stop`, `view NAME`, `rig`, `help [GROUP]`.
+
+These refuse without `--yes` (the tool: `confirm: true`), and the pane has no button for them: deleting on the
+card or inside an image without a backup, writing a floppy, writing the ST's RAM or jumping into it, replacing or
+removing a cartridge app, changing a cartridge setting, resetting the ST or rebooting the cartridge.
+
+Not gated:
+
+- `card remove`, which copies every file to this host before it deletes it on the card
+- `cart launch` and `cart back`, which switch the cartridge's app and restart the ST as part of the switch
+- writes that can replace a file of the same name: uploads to the card (`card put`, `card sync`, `fm put`,
+  `menu push`, `studio build`, `lib verify --fix`) and files written on this host
+
+The cartridge runs one app at a time, so each group works only while its app runs: `cart` needs Booster, `st` needs
+DevOps, `fm` needs the File Manager, `card` either of the two. A verb called under the wrong app says which one it
+needs. Booster can start any app and the File Manager can return to Booster; leaving DevOps or the Drives Emulator
+takes a key on the ST (X on the app's setup screen).
+
+## What is in this repository
+
+- `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
+- `scripts/`: the workers, one JSON line per event, each usable by hand (`/usr/bin/python3 -I scripts/NAME.py`
+  prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
+  `floppylab.py`.
+- `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
+  `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`) and the tests of STIMAGE and STWRITE under the Hatari
+  emulator. `probe.S` has no build target.
+
+The cartridge's interfaces (HTTP routes, command words, addresses) were read from the SidecarTridge project's
+public documentation and sources. The code here is an independent implementation of them.
+
+## Tests
+
+`claude plugin test .` runs 11 tests of the mod against recorded worker output. `atari/test_hatari.sh` and
+`atari/test_write_hatari.py` run the ST programs under Hatari.
+
+## Gaps / not covered
+
+- Run on one machine against one cartridge. No other Linux host, cartridge firmware or app version has been tried.
+- The default address `sidecart.local` was never used on the machine this was built on (it has no mDNS); every
+  run there used an IP address.
+- `st write` (plain and with format) has passed under Hatari only, never on a real drive A:.
+- `usb write` and `usb verify` were proven on a kernel `scsi_debug` test disk only, never on a real floppy.
+- MSA conversion was checked against its own output, not third-party archives.
+- Booster install, update, delete and reboot have not been run against a device; launch and set have.
+- The mod's tests use recorded worker output, not a cartridge, an ST or a floppy drive.
+- No ST program binaries, no boot disk recipe, no TOS image and no software are included.
+- Factory reset and firmware upgrade of the cartridge are not offered; Booster's own page has them.
+- The cartridge's pages have no login. Keep it on a trusted LAN.
+- The Juno-60's MIDI adapter is not identified, so the Rig view says only what is known about it.
+
+## License
+
+MIT. See `LICENSE`.

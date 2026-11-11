@@ -1,0 +1,492 @@
+// Every control the mod offers, in one table: it drives the /atari command, the atari tool, and the help.
+import { atom, update } from 'claude-code'
+
+import type { AtariView } from '../types'
+import { render } from './describe'
+import {
+  APP_LABELS, atariImage, atariWrite, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts,
+  stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
+} from './domain'
+import { backupsDir, base, downloadsDir, imagesDir, name83, note, parent, slot, stamp } from './state'
+import type { Dollar } from './state'
+
+// The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
+const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
+import { busyText, isNetworked, long, run } from './work'
+import type { Script } from './work'
+
+export type Input = {
+  action?: string
+  app?: string; key?: string; value?: string; confirm?: boolean
+  remote?: string; to?: string; local?: string; name?: string; recursive?: boolean; hidden?: boolean; readonly?: boolean; dry?: boolean
+  image?: string; inner?: string; folder?: string; kind?: string; label?: string; rw?: boolean; url?: string; words?: string; dbpath?: string
+  path?: string; cmdline?: string; seconds?: number; rez?: string; address?: string; size?: number
+  out?: string; format?: boolean; noverify?: boolean; files?: string[]; other?: string
+  entry?: string; index?: number; card?: boolean
+  fix?: boolean; category?: string; title?: string; filter?: string
+  view?: string; group?: string
+}
+type Field = Exclude<keyof Input, 'action'>
+
+type Spec = {
+  group: string
+  verb: string
+  /** the arguments, as the help shows them after the verb */
+  usage: string
+  help: string
+  /** the command's positional words, in order */
+  pos?: readonly Field[]
+  /** the field that takes every further word */
+  rest?: Field
+  /** `rest` keeps flags as text (a program's command line, a menu label) */
+  raw?: boolean
+  need?: readonly Field[]
+  /** set on anything destructive: what it does; the action then needs confirm (--yes) */
+  confirm?: string
+  /** a verb that is one worker call: its arguments as data (or a sentence saying what is missing). Without it, `perform` has a case for the action. */
+  plan?: (i: Input) => Plan | string
+}
+
+// ---------------------------------------------------------------- the rig
+
+export const RIG: { key: string; title: string; lines: string[] }[] = [
+  { key: 'st', title: 'Atari 1040ST', lines: [
+    'TOS 1.00 in ROM, 1 MB of RAM (a 4 MB kit is on order), one internal 3.5" double-density drive, colour monitor only:',
+    'titles that need the mono monitor cannot run here (the library marks them).',
+    'Drive A: 720 KB = 80 cylinders x 2 heads x 9 sectors, MFM, FAT12. A raw sector dump of such a disk is a .ST image.',
+    'Studio mode boots /FLOPPIES/STUDIO.ST from the cartridge: TOS 1.04 is loaded into RAM, then the STUDIO menu starts',
+    '(9 entries from D:\\STUDIO.INF; S = SidecarTridge setup screen, Q = desktop). GEMDRIVE must be D: (as C: the ST boots from the card).',
+    'MIDI runs between the ST and the synths. This host reaches the ST through the cartridge only (the MIDI button shows its own ports).',
+  ] },
+  { key: 'd20', title: 'Roland D-20', lines: [
+    'MIDI IN and OUT with SysEx. D-20 OUT to ST IN is proven (Cubase Lite showed the notes); ST OUT to D-20 IN is not tested yet.',
+    'Its floppies are not PC or Atari disks: 3.5" 2DD, Brother-style GCR, 78 tracks, 1 side, 12 x 256-byte sectors (FluxEngine',
+    'rolandd20 profile, read 2026-10-25). Neither the USB drive nor the ST\'s drive decodes them; only a flux reader can, and none is attached.',
+    'So D-20 sounds and songs move over MIDI (SysEx dumps), not as disk images.',
+  ] },
+  { key: 'juno', title: 'Roland Juno-60 (MIDI adapter)', lines: [
+    'No MIDI of its own: the Juno-60 speaks DCB. This one has a MIDI adapter whose model is not recorded here, so what the Juno',
+    'answers to (which channel, notes only or more) is not known. Until the adapter is identified, treat the Juno as a note receiver:',
+    'sequencers, arpeggiators and trackers with MIDI out can play it.',
+  ] },
+  { key: 'cart', title: 'SidecarTridge Multi-device', lines: [
+    'One app runs at a time. Booster (the app manager) launches them: DevOps (the card folder and the runner: the only app that runs',
+    'programs on the ST), File Manager (the whole card, image tools, downloads), Drives Emulator (studio mode: no network), and the rest.',
+    'Without a key press: Booster to any app, File Manager back to Booster. From DevOps or studio mode Booster needs a key on the ST:',
+    'X on the app\'s setup screen (a power-cycle shows it), or S at the STUDIO menu and then X.',
+    'No login on any of its pages: keep it on the LAN. Factory reset and firmware upgrade are left to Booster\'s own page on purpose.',
+  ] },
+  { key: 'disks', title: 'Floppy paths', lines: [
+    'The ST\'s drive A: (the right drive for Atari disks): `st image` reads a disk into a .ST, `st write` writes one (DevOps running).',
+    'USB drive on this host: reads and writes 1.44 MB disks. The TEAC unit this mod was built with reported HD for every disk',
+    '(2026-10-24), so 720 KB disks failed there, and it cannot format: Atari disks go through drive A:.',
+    'Emulated drives: the Drives Emulator mounts images from the card; put them in /FLOPPIES and pick them on its setup screen.',
+    'Image files on this host: floppies/ under the data folder, which `/atari status` names (`img` verbs make, fill, list, convert and compare them).',
+  ] },
+]
+
+export function rigText(): string {
+  return RIG.map(c => [c.title, ...c.lines.map(l => `  ${l}`)].join('\n')).join('\n\n')
+}
+
+// ---------------------------------------------------------------- running a worker verb
+
+type Plan = {
+  script: Script
+  args: string[]
+  /** set for a worker that takes a while: the job name the pane shows */
+  slow?: string
+  timeoutMs?: number
+  /** the folder to list again once the verb worked */
+  relist?: { via: 'card' | 'files'; path: string }
+  /** false keeps a tree walk from replacing the folder the pane shows */
+  listings?: boolean
+  /** the verb reads this host only, so a running cartridge job does not block it */
+  local?: boolean
+}
+
+const NEEDS: Partial<Record<Script, string>> = {
+  'files.py': 'The File Manager must be running: at Booster, /atari cart launch files.',
+  'sidecart.py': 'DevOps must be running: at Booster, /atari cart launch devops (then [U] or 20 s on the ST starts its runner).',
+  'card.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'studio.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'library.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'booster.py': 'Booster must be up: from the File Manager /atari cart back; from DevOps or studio mode press X on the ST\'s setup screen.',
+}
+
+/** One worker call, with the checks around it: the job slot, the listing to refresh, the hint when the wrong app runs. */
+async function runPlan($: Dollar, p: Plan): Promise<string> {
+  const net = isNetworked(p.script) && !p.local
+  if (net && slot.running?.device === 'cart') return busyText()
+  const ran = p.slow
+    ? await long($, p.slow, net ? 'cart' : 'host', p.script, p.args, p.listings ?? true)
+    : await run($, p.script, p.args, p.timeoutMs ?? 60000, p.listings ?? true)
+  if (ran.code === 0 && p.relist) await run($, p.relist.via === 'files' ? 'files.py' : 'card.py', ['ls', p.relist.path || '/'], 30000).catch(() => undefined)
+  let text = render(ran)
+  if (ran.code === 2 && net) {
+    await run($, 'card.py', ['detect'], 25000).catch(() => undefined)
+    const hint = NEEDS[p.script]
+    if (hint) text += `\n${hint}`
+  }
+  return text
+}
+
+const v = (x: string | undefined, d = ''): string => (x === undefined || x === '' ? d : x)
+const flag = (on: boolean | undefined, name: string): string[] => (on ? [name] : [])
+const isImage = (path: string) => /\.(st|msa|img|rw)$/i.test(path)
+const localFor = (remote: string) => `${isImage(remote) ? imagesDir() : downloadsDir()}/${base(remote) || 'FILE'}`
+
+async function setView($: Dollar, i: Input): Promise<string> {
+  const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig']
+  const want = names.find(x => x === v(i.view).toLowerCase())
+  if (!want) return `view is one of ${names.join(', ')}`
+  await update($, view, () => want)
+  return `pane view: ${want}`
+}
+
+// ---------------------------------------------------------------- the table
+
+export const GROUPS: { key: string; title: string; first: string }[] = [
+  { key: 'cart', title: 'Cartridge and Booster (one app runs at a time)', first: 'status' },
+  { key: 'card', title: 'Card files: the GEMDRIVE folder, D: on the ST (DevOps or the File Manager running)', first: 'ls' },
+  { key: 'fm', title: 'File Manager: the whole card, floppy images on the card, downloads (File Manager running)', first: 'ls' },
+  { key: 'st', title: 'The Atari through the DevOps runner, and its drive A: (DevOps running)', first: 'status' },
+  { key: 'usb', title: 'USB floppy drive on this host', first: 'probe' },
+  { key: 'img', title: 'Floppy image files on this host', first: 'shelf' },
+  { key: 'menu', title: 'STUDIO boot menu (the master list is on this host; push and pull need a manage app)', first: 'show' },
+  { key: 'studio', title: 'Studio mode', first: '' },
+  { key: 'lib', title: 'Music software library', first: 'status' },
+  { key: 'midi', title: 'MIDI on this host', first: 'ports' },
+]
+
+export const SPECS: Spec[] = [
+  // ---- top level
+  { group: 'top', verb: 'status', usage: '', help: 'summary: cartridge mode, menu, library, drives, the running job, the last disk job' },
+  { group: 'top', verb: 'stop', usage: '', help: 'stop the running job (a program already started on the ST runs to its end)' },
+  { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
+  { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, the cartridge, the floppy paths' },
+  { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
+  { group: 'midi', verb: 'ports', usage: '', help: 'the raw MIDI ports ALSA shows on this host (amidi -l)' },
+
+  // ---- the cartridge and Booster
+  { group: 'cart', verb: 'status', usage: '', help: 'which app answers (devops | files | booster | offline) and what it reports' },
+  { group: 'cart', verb: 'launch', usage: 'APP', help: `Booster starts an app and the mod waits for it: ${Object.keys(APP_LABELS).join(' | ')} | a uuid`, pos: ['app'], need: ['app'] },
+  { group: 'cart', verb: 'back', usage: '', help: 'File Manager back to Booster without a key press (the ST resets)' },
+  { group: 'cart', verb: 'apps', usage: '', help: 'the apps installed on the card (Booster)' },
+  { group: 'cart', verb: 'catalog', usage: '', help: 'the public app catalog the cartridge installs from', plan: (() => ({ script: 'booster.py', args: ['catalog'], local: true })) },
+  { group: 'cart', verb: 'install', usage: 'APP', help: 'install an app from the catalog (Booster)', pos: ['app'], need: ['app'],
+    plan: (i => ({ script: 'booster.py', args: ['install', v(i.app)], slow: `install ${v(i.app)}` })) },
+  { group: 'cart', verb: 'update', usage: 'APP --yes', help: 'replace an installed app with the catalog\'s version (Booster)', pos: ['app'], need: ['app'],
+    confirm: 'replaces that installed app with the catalog\'s version',
+    plan: (i => ({ script: 'booster.py', args: ['update', v(i.app)], slow: `update ${v(i.app)}` })) },
+  { group: 'cart', verb: 'delete', usage: 'APP --yes', help: 'remove an installed app from the card (Booster)', pos: ['app'], need: ['app'],
+    confirm: 'removes that app from the card', plan: (i => ({ script: 'booster.py', args: ['delete', v(i.app), '--yes'] })) },
+  { group: 'cart', verb: 'info', usage: '', help: 'the device as Booster shows it: firmware, microSD, signal, saved settings, newer firmware offered or not',
+    plan: (() => ({ script: 'booster.py', args: ['info'] })) },
+  { group: 'cart', verb: 'wifi', usage: '', help: 'the WiFi networks of the cartridge\'s last scan (Booster)', plan: (() => ({ script: 'booster.py', args: ['wifi'] })) },
+  { group: 'cart', verb: 'set', usage: 'KEY VALUE --yes', help: 'change a saved setting: HOSTNAME, SD_BAUD_RATE_KB, WIFI_COUNTRY, WIFI_POWER, WIFI_RSSI (Booster; after a reboot)',
+    pos: ['key', 'value'], need: ['key', 'value'], confirm: 'changes a setting the cartridge keeps',
+    plan: (i => ({ script: 'booster.py', args: ['set', v(i.key), v(i.value), '--yes'] })) },
+  { group: 'cart', verb: 'reboot', usage: '--yes', help: 'restart the cartridge (Booster); it comes back at Booster', confirm: 'restarts the cartridge and with it whatever the ST runs',
+    plan: (() => ({ script: 'booster.py', args: ['reboot', '--yes'] })) },
+
+  // ---- card files (GEMDRIVE folder)
+  { group: 'card', verb: 'status', usage: '', help: 'which manage app serves the card, free space, upload limit', plan: (() => ({ script: 'card.py', args: ['status'] })) },
+  { group: 'card', verb: 'ls', usage: '[PATH]', help: 'list a folder (default /)', pos: ['remote'], plan: (i => ({ script: 'card.py', args: ['ls', v(i.remote, '/')] })) },
+  { group: 'card', verb: 'tree', usage: '[PATH]', help: 'every file under a folder, with a count and size', pos: ['remote'],
+    plan: (i => ({ script: 'card.py', args: ['tree', v(i.remote, '/')], slow: 'card tree', listings: false })) },
+  { group: 'card', verb: 'get', usage: 'REMOTE [LOCAL]', help: 'download a file (images land in floppies/, other files in from-card/, both under the data folder)', pos: ['remote', 'local'], need: ['remote'],
+    plan: (i => ({ script: 'card.py', args: ['get', v(i.remote), v(i.local, localFor(v(i.remote)))], slow: 'card download' })) },
+  { group: 'card', verb: 'put', usage: 'LOCAL [REMOTE]', help: 'upload a file, read it back and compare (an image defaults to /FLOPPIES/NAME.ST)', pos: ['local', 'remote'], need: ['local'],
+    plan: i => {
+      const local = v(i.local)
+      const remote = v(i.remote, isImage(local) ? `/FLOPPIES/${name83(local)}.ST` : '')
+      if (!remote) return 'card put needs REMOTE for a file that is not a floppy image'
+      return { script: 'card.py', args: ['put', local, remote, '--mkdirs', '--check'], slow: 'card upload', relist: { via: 'card', path: parent(remote) } }
+    } },
+  { group: 'card', verb: 'mkdir', usage: 'PATH', help: 'make a folder', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'card.py', args: ['mkdir', v(i.remote)], relist: { via: 'card', path: parent(v(i.remote)) } })) },
+  { group: 'card', verb: 'mv', usage: 'FROM TO', help: 'move or rename a file or folder', pos: ['remote', 'to'], need: ['remote', 'to'],
+    plan: (i => ({ script: 'card.py', args: ['mv', v(i.remote), v(i.to)], relist: { via: 'card', path: parent(v(i.to)) } })) },
+  { group: 'card', verb: 'remove', usage: 'PATH', help: 'delete a file or folder the careful way: every file is first copied to card-backups/ under the data folder and size-checked', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'card.py', args: ['remove', v(i.remote), '--backup', `${backupsDir()}/${stamp()}`], slow: 'card remove', listings: false, relist: { via: 'card', path: parent(v(i.remote)) } })) },
+  { group: 'card', verb: 'rm', usage: 'PATH --yes', help: 'delete one file with no backup', pos: ['remote'], need: ['remote'], confirm: 'deletes that file on the card with no backup',
+    plan: (i => ({ script: 'card.py', args: ['rm', v(i.remote)], relist: { via: 'card', path: parent(v(i.remote)) } })) },
+  { group: 'card', verb: 'rmdir', usage: 'PATH --yes', help: 'delete an empty folder', pos: ['remote'], need: ['remote'], confirm: 'deletes that folder on the card',
+    plan: (i => ({ script: 'card.py', args: ['rmdir', v(i.remote)], relist: { via: 'card', path: parent(v(i.remote)) } })) },
+  { group: 'card', verb: 'sync', usage: 'LOCALDIR REMOTEDIR [--dry]', help: 'upload a host folder (names mapped to 8.3), skipping files already there with the same size', pos: ['local', 'remote'], need: ['local', 'remote'],
+    plan: (i => ({ script: 'card.py', args: ['sync', v(i.local), v(i.remote), ...flag(i.dry, '--dry')], slow: 'card sync', listings: false })) },
+
+  // ---- File Manager (whole card)
+  { group: 'fm', verb: 'status', usage: '', help: 'is the File Manager answering, and its version', plan: (() => ({ script: 'files.py', args: ['status'] })) },
+  { group: 'fm', verb: 'ls', usage: '[PATH]', help: 'list a folder of the whole card (default /; long names allowed)', pos: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['ls', v(i.remote, '/')] })) },
+  { group: 'fm', verb: 'tree', usage: '[PATH]', help: 'every file under a folder of the card', pos: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['tree', v(i.remote, '/')], slow: 'card tree', listings: false })) },
+  { group: 'fm', verb: 'get', usage: 'REMOTE [LOCAL]', help: 'download a file (about 20 KB/s)', pos: ['remote', 'local'], need: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['get', v(i.remote), v(i.local, localFor(v(i.remote)))], slow: 'card download' })) },
+  { group: 'fm', verb: 'put', usage: 'LOCAL REMOTE', help: 'upload a file; its size is then confirmed in a listing', pos: ['local', 'remote'], need: ['local', 'remote'],
+    plan: (i => ({ script: 'files.py', args: ['put', v(i.local), v(i.remote), '--mkdirs'], slow: 'card upload', relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'mkdir', usage: 'PATH', help: 'make a folder (and its parents)', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['mkdir', v(i.remote)], relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'rm', usage: 'PATH [--recursive] --yes', help: 'delete a file, or a folder with everything in it; no backup', pos: ['remote'], need: ['remote'],
+    confirm: 'deletes on the card with no backup (anywhere on the card, the apps folder included)',
+    plan: (i => ({ script: 'files.py', args: ['rm', v(i.remote), ...flag(i.recursive, '--recursive')], relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'ren', usage: 'PATH NEWNAME', help: 'rename in place', pos: ['remote', 'name'], need: ['remote', 'name'],
+    plan: (i => ({ script: 'files.py', args: ['ren', v(i.remote), v(i.name)], relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'attr', usage: 'PATH [--hidden 0|1] [--readonly 0|1]', help: 'set or clear the hidden and read-only attributes', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['attr', v(i.remote), ...(i.hidden === undefined ? [] : ['--hidden', i.hidden ? '1' : '0']), ...(i.readonly === undefined ? [] : ['--readonly', i.readonly ? '1' : '0'])] })) },
+  { group: 'fm', verb: 'copy', usage: 'SRC DSTFOLDER', help: 'copy a file or folder on the card', pos: ['remote', 'to'], need: ['remote', 'to'],
+    plan: (i => ({ script: 'files.py', args: ['copy', v(i.remote), v(i.to)], slow: 'card copy', relist: { via: 'files', path: v(i.to) } })) },
+  { group: 'fm', verb: 'move', usage: 'SRC DSTFOLDER', help: 'move a file or folder on the card', pos: ['remote', 'to'], need: ['remote', 'to'],
+    plan: (i => ({ script: 'files.py', args: ['move', v(i.remote), v(i.to)], slow: 'card move', relist: { via: 'files', path: v(i.to) } })) },
+  { group: 'fm', verb: 'imgls', usage: 'IMAGE [INNER]', help: 'look inside a .st or .st.rw image on the card: entries, geometry, free space', pos: ['image', 'inner'], need: ['image'],
+    plan: (i => ({ script: 'files.py', args: ['imgls', v(i.image), ...(i.inner ? [i.inner] : [])] })) },
+  { group: 'fm', verb: 'imgget', usage: 'IMAGE INNER DSTFOLDER', help: 'copy a file or folder out of an image to the card', pos: ['image', 'inner', 'to'], need: ['image', 'inner', 'to'],
+    plan: (i => ({ script: 'files.py', args: ['imgget', v(i.image), v(i.inner), v(i.to)], slow: 'image copy', relist: { via: 'files', path: v(i.to) } })) },
+  { group: 'fm', verb: 'imgput', usage: 'SRC IMAGE [INNER]', help: 'copy a card file into a .st.rw image', pos: ['remote', 'image', 'inner'], need: ['remote', 'image'],
+    plan: (i => ({ script: 'files.py', args: ['imgput', v(i.remote), v(i.image), ...(i.inner ? [i.inner] : [])], slow: 'image copy' })) },
+  { group: 'fm', verb: 'imgrm', usage: 'IMAGE INNER [--recursive] --yes', help: 'delete inside a .st.rw image', pos: ['image', 'inner'], need: ['image', 'inner'],
+    confirm: 'deletes inside that image with no backup',
+    plan: (i => ({ script: 'files.py', args: ['imgrm', v(i.image), v(i.inner), ...flag(i.recursive, '--recursive')] })) },
+  { group: 'fm', verb: 'imgren', usage: 'IMAGE INNER NEWNAME', help: 'rename inside a .st.rw image', pos: ['image', 'inner', 'name'], need: ['image', 'inner', 'name'],
+    plan: (i => ({ script: 'files.py', args: ['imgren', v(i.image), v(i.inner), v(i.name)] })) },
+  { group: 'fm', verb: 'mkst', usage: 'FOLDER NAME [360KB|720KB|1.44MB|2.88MB] [--label L] [--rw]', help: 'a blank image on the card (--rw: a .st.rw the Drives Emulator can write to)',
+    pos: ['folder', 'name', 'kind'], need: ['folder', 'name'],
+    plan: (i => ({ script: 'files.py', args: ['mkst', v(i.folder), v(i.name), v(i.kind, '720KB'), ...(i.label ? ['--label', i.label] : []), ...flag(i.rw, '--rw')], relist: { via: 'files', path: v(i.folder) } })) },
+  { group: 'fm', verb: 'convert', usage: 'PATH', help: '.msa to .st, or .st / .st.rw to .msa, next to the source', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['convert', v(i.remote)], slow: 'image convert', relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'stx', usage: 'PATH', help: 'a Pasti .stx: the preflight verdict, then .st when it can be converted', pos: ['remote'], need: ['remote'],
+    plan: (i => ({ script: 'files.py', args: ['stx', v(i.remote)], slow: 'stx convert', relist: { via: 'files', path: parent(v(i.remote)) } })) },
+  { group: 'fm', verb: 'unzip', usage: 'PATH DESTFOLDER', help: 'unpack a .zip on the card', pos: ['remote', 'to'], need: ['remote', 'to'],
+    plan: (i => ({ script: 'files.py', args: ['unzip', v(i.remote), v(i.to)], slow: 'card unzip', relist: { via: 'files', path: v(i.to) } })) },
+  { group: 'fm', verb: 'fetch', usage: 'URL FOLDER', help: 'the cartridge downloads a URL into a folder of the card (http only)', pos: ['url', 'folder'], need: ['url', 'folder'],
+    plan: (i => ({ script: 'files.py', args: ['fetch', v(i.url), v(i.folder)], slow: 'card fetch', relist: { via: 'files', path: v(i.folder) } })) },
+  { group: 'fm', verb: 'db', usage: 'WORDS...', help: 'search the Atari ST public floppy database by name (this host asks it)', rest: 'words', need: ['words'],
+    plan: (i => ({ script: 'files.py', args: ['db', ...v(i.words).split(/\s+/).filter(Boolean)], local: true })) },
+  { group: 'fm', verb: 'dbget', usage: 'DBPATH FOLDER', help: 'the cartridge downloads one database image (DBPATH from a db hit)', pos: ['dbpath', 'folder'], need: ['dbpath', 'folder'],
+    plan: (i => ({ script: 'files.py', args: ['dbget', v(i.dbpath), v(i.folder)], slow: 'card fetch', relist: { via: 'files', path: v(i.folder) } })) },
+
+  // ---- the Atari through DevOps
+  { group: 'st', verb: 'status', usage: '', help: 'DevOps: uptime, card space, the runner (active, busy, last program and exit code)', plan: (() => ({ script: 'sidecart.py', args: ['status'], timeoutMs: 40000 })) },
+  { group: 'st', verb: 'run', usage: 'PATH [COMMAND LINE]', help: 'run a program from the card on the ST and wait for its exit code (under whatever TOS is up: only `st image` and `st write` start EmuTOS first)', pos: ['path'], rest: 'cmdline', raw: true, need: ['path'],
+    plan: (i => ({ script: 'sidecart.py', args: ['exec', v(i.path), '--timeout', '240', ...(i.cmdline ? [i.cmdline] : [])], slow: 'atari run' })) },
+  { group: 'st', verb: 'log', usage: '[SECONDS]', help: 'follow the ST\'s debug output (default 30 s)', pos: ['seconds'],
+    plan: (i => ({ script: 'sidecart.py', args: ['log', String(Math.max(2, Math.min(600, Math.round(i.seconds ?? 30))))], slow: 'atari log' })) },
+  { group: 'st', verb: 'cd', usage: 'PATH', help: 'the folder the runner starts programs in', pos: ['path'], need: ['path'], plan: (i => ({ script: 'sidecart.py', args: ['cd', v(i.path)] })) },
+  { group: 'st', verb: 'res', usage: 'low|med', help: 'switch the ST\'s screen resolution', pos: ['rez'], need: ['rez'], plan: (i => ({ script: 'sidecart.py', args: ['res', v(i.rez)] })) },
+  { group: 'st', verb: 'meminfo', usage: '', help: 'the ST\'s memory as the runner reports it', plan: (() => ({ script: 'sidecart.py', args: ['meminfo'] })) },
+  { group: 'st', verb: 'adv', usage: '', help: 'state of the runner\'s advanced (VBL hook) mode', plan: (() => ({ script: 'sidecart.py', args: ['adv'] })) },
+  { group: 'st', verb: 'adv-meminfo', usage: '', help: 'the ST\'s memory through the VBL hook', plan: (() => ({ script: 'sidecart.py', args: ['adv-meminfo'] })) },
+  { group: 'st', verb: 'reset', usage: '--yes', help: 'cold reset the Atari', confirm: 'cold-resets the Atari: whatever runs on it is lost',
+    plan: (() => ({ script: 'sidecart.py', args: ['reset'], timeoutMs: 30000 })) },
+  { group: 'st', verb: 'jump', usage: 'ADDRESS --yes', help: 'make the ST continue at an address (VBL hook)', pos: ['address'], need: ['address'],
+    confirm: 'makes the ST continue at that address; it crashes when no code is there', plan: (i => ({ script: 'sidecart.py', args: ['jump', v(i.address), '--yes'] })) },
+  { group: 'st', verb: 'ramload', usage: 'LOCALFILE ADDRESS [--size N] --yes', help: 'copy a host file into the ST\'s RAM (VBL hook, 4 MB at most)', pos: ['local', 'address'], need: ['local', 'address'],
+    confirm: 'overwrites the ST\'s RAM at that address',
+    plan: (i => ({ script: 'sidecart.py', args: ['ramload', v(i.local), v(i.address), ...(i.size === undefined ? [] : ['--size', String(Math.round(i.size))]), '--yes'] })) },
+  { group: 'st', verb: 'image', usage: '[NAME]', help: 'read the floppy in drive A: into floppies/NAME.ST under the data folder (and /FLOPPIES/NAME.ST on the card)', pos: ['name'] },
+  { group: 'st', verb: 'write', usage: 'IMAGE [--format] [--noverify] --yes', help: 'write a .ST or .MSA (a host file or a card path) to the floppy in drive A:, each track read back; --format formats first (9 or 10 sectors)',
+    pos: ['image'], need: ['image'], confirm: 'replaces everything on the floppy in the Atari\'s drive A:' },
+
+  // ---- USB floppy drive
+  { group: 'usb', verb: 'probe', usage: '', help: 'the drive\'s identity and what it says about the disk in it' },
+  { group: 'usb', verb: 'image', usage: '[OUT.img]', help: 'read the disk track by track with retries into a raw image', pos: ['out'] },
+  { group: 'usb', verb: 'watch', usage: '[SECONDS]', help: 'log every change of the media report (density sensor test; default 120 s)', pos: ['seconds'] },
+  { group: 'usb', verb: 'verify', usage: 'IMAGE', help: 'read the disk and compare it with an image, track by track (read-only)', pos: ['image'], need: ['image'] },
+  { group: 'usb', verb: 'write', usage: 'IMAGE [--noverify] --yes', help: 'write an image to the disk in the drive and read each track back (cannot format; the image must be exactly as big as the disk)',
+    pos: ['image'], need: ['image'], confirm: 'replaces everything on the disk in the USB drive' },
+
+  // ---- image files on this host
+  { group: 'img', verb: 'shelf', usage: '[FOLDER]', help: 'the images in a folder, newest first (default: floppies/ under the data folder)', pos: ['folder'] },
+  { group: 'img', verb: 'info', usage: 'IMAGE', help: 'geometry, filesystem, free space, label, sha256; says whether the 1040ST\'s drive can take it', pos: ['image'], need: ['image'],
+    plan: (i => ({ script: 'stdisk.py', args: ['info', v(i.image)] })) },
+  { group: 'img', verb: 'ls', usage: 'IMAGE', help: 'every file on the image', pos: ['image'], need: ['image'], plan: (i => ({ script: 'stdisk.py', args: ['ls', v(i.image)] })) },
+  { group: 'img', verb: 'new', usage: 'OUT.ST [--kind 720|360|800|400|820|410] [--label NAME]', help: 'a blank Atari disk image (never overwrites)', pos: ['out'], need: ['out'],
+    plan: (i => ({ script: 'stdisk.py', args: ['new', v(i.out), '--kind', v(i.kind, '720'), ...(i.label ? ['--label', i.label] : [])] })) },
+  { group: 'img', verb: 'add', usage: 'IMAGE FILE... [--to /DIR]', help: 'copy host files onto an image (8.3 names)', pos: ['image'], rest: 'files', need: ['image', 'files'],
+    plan: (i => ({ script: 'stdisk.py', args: ['add', v(i.image), ...(i.files ?? []), ...(i.to ? ['--to', i.to] : [])] })) },
+  { group: 'img', verb: 'extract', usage: 'IMAGE OUTDIR', help: 'copy every file off an image into a new or empty folder', pos: ['image', 'out'], need: ['image', 'out'],
+    plan: (i => ({ script: 'stdisk.py', args: ['extract', v(i.image), '--out', v(i.out)] })) },
+  { group: 'img', verb: 'rm', usage: 'IMAGE /PATH --yes', help: 'delete one file on an image', pos: ['image', 'inner'], need: ['image', 'inner'],
+    confirm: 'deletes that file inside the image with no backup', plan: (i => ({ script: 'stdisk.py', args: ['rm', v(i.image), v(i.inner)] })) },
+  { group: 'img', verb: 'mkdir', usage: 'IMAGE /DIR', help: 'make a folder on an image', pos: ['image', 'inner'], need: ['image', 'inner'], plan: (i => ({ script: 'stdisk.py', args: ['mkdir', v(i.image), v(i.inner)] })) },
+  { group: 'img', verb: 'msa2st', usage: 'IN.MSA OUT.ST', help: 'decode an MSA archive to a raw image', pos: ['image', 'out'], need: ['image', 'out'], plan: (i => ({ script: 'stdisk.py', args: ['msa2st', v(i.image), v(i.out)] })) },
+  { group: 'img', verb: 'st2msa', usage: 'IN.ST OUT.MSA', help: 'pack a raw image as MSA (decoded back and compared before it is kept)', pos: ['image', 'out'], need: ['image', 'out'], plan: (i => ({ script: 'stdisk.py', args: ['st2msa', v(i.image), v(i.out)] })) },
+  { group: 'img', verb: 'compare', usage: 'A B', help: 'byte compare two images; names the first differing track', pos: ['image', 'other'], need: ['image', 'other'], plan: (i => ({ script: 'stdisk.py', args: ['compare', v(i.image), v(i.other)] })) },
+
+  // ---- STUDIO menu and boot disk
+  { group: 'menu', verb: 'show', usage: '[--card]', help: 'the menu list; --card also fetches the card\'s copy and compares' },
+  { group: 'menu', verb: 'add', usage: 'Label=D:\\DIR\\PROG.PRG', help: 'append an entry (9 at most; label up to 39 characters, path up to 63, any drive but C:)', rest: 'entry', raw: true, need: ['entry'] },
+  { group: 'menu', verb: 'set', usage: 'N Label=D:\\DIR\\PROG.PRG', help: 'replace entry N', pos: ['index'], rest: 'entry', raw: true, need: ['index', 'entry'] },
+  { group: 'menu', verb: 'rm', usage: 'N', help: 'remove entry N', pos: ['index'], need: ['index'] },
+  { group: 'menu', verb: 'wait', usage: 'SECONDS', help: 'the countdown before entry 1 starts by itself (0 = none)', pos: ['seconds'], need: ['seconds'] },
+  { group: 'menu', verb: 'push', usage: '', help: 'upload the list to /STUDIO.INF and read it back (the ST reads it at the next boot or menu return)' },
+  { group: 'menu', verb: 'pull', usage: '', help: 'replace the list on this host with the card\'s copy (the old one is kept as .bak)' },
+  { group: 'studio', verb: 'build', usage: '', help: 'rebuild STUDIO.ST (mkstudio.sh) and push STUDIO.ST, STUDIO.PRG and STUDIO.INF, each read back', plan: (() => ({ script: 'studio.py', args: ['build'], slow: 'studio build' })) },
+  { group: 'studio', verb: 'start', usage: '', help: 'studio mode: Booster launches the Drives Emulator (then power-cycle the ST)' },
+
+  // ---- the library
+  { group: 'lib', verb: 'status', usage: '', help: 'the library on this host by category: titles, how many suit the rig, how many need mono' },
+  { group: 'lib', verb: 'titles', usage: '[FILTER]', help: 'titles with licence, rig fit, screen and program: a category (SEQ, TRACKER, CHIP, ...), any | d20 | juno | other, mono, shareware, part of a title, or all', pos: ['filter'] },
+  { group: 'lib', verb: 'programs', usage: '[CAT/]DIR', help: 'the programs of one title as D: paths, ready for a menu entry', pos: ['title'], need: ['title'],
+    plan: (i => ({ script: 'library.py', args: ['programs', v(i.title)], local: true })) },
+  { group: 'lib', verb: 'verify', usage: '[--fix] [--cat C] [--title DIR]', help: 'compare the library with the card; --fix uploads what is missing or differs',
+    plan: (i => ({ script: 'library.py', args: ['verify', ...flag(i.fix, '--fix'), ...(i.category ? ['--cat', i.category] : []), ...(i.title ? ['--title', i.title] : [])], slow: i.fix ? 'library verify + fix' : 'library verify', listings: false })) },
+]
+
+export const actionName = (sp: Spec): string => (sp.group === 'top' ? sp.verb : `${sp.group}_${sp.verb}`).replace(/-/g, '_')
+export const ACTIONS: string[] = SPECS.map(actionName)
+
+// ---------------------------------------------------------------- help
+
+export function helpText(group?: string): string {
+  const g = aliasOf((group ?? '').toLowerCase())
+  const line = (sp: Spec) => `/atari ${sp.group === 'top' ? '' : `${sp.group} `}${sp.verb}${sp.usage ? ` ${sp.usage}` : ''}   ${sp.help}`
+  const top = ['/atari   open the Atari 1040ST pane', ...SPECS.filter(sp => sp.group === 'top').map(line)]
+  const blocks = GROUPS.filter(x => !g || x.key === g).map(x => [x.title, ...SPECS.filter(sp => sp.group === x.key).map(sp => `  ${line(sp)}`)].join('\n'))
+  const tail = 'Anything that deletes, overwrites a disk or restarts a device needs --yes (the tool: confirm: true); the pane has no button for those. ' +
+    'Paths with spaces go in quotes. The tool takes the same verbs as actions: cart_status, st_write, img_new, ...'
+  return (g ? blocks : [top.join('\n'), ...blocks]).concat(tail).join('\n\n')
+}
+
+// ---------------------------------------------------------------- the /atari command line
+
+const GROUP_ALIASES: Record<string, string> = {
+  cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
+  runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
+}
+function aliasOf(word: string): string {
+  return GROUP_ALIASES[word] ?? ''
+}
+
+const BOOL_FLAGS: Record<string, Field> = {
+  yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
+}
+const VALUE_FLAGS: Record<string, Field> = {
+  label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
+}
+const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size'])
+const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
+
+function tokenize(line: string): string[] {
+  const out: string[] = []
+  const re = /"([^"]*)"|'([^']*)'|(\S+)/g
+  let m = re.exec(line)
+  while (m !== null) {
+    out.push(m[1] ?? m[2] ?? m[3] ?? '')
+    m = re.exec(line)
+  }
+  return out
+}
+
+function put(input: Record<string, unknown>, field: Field, text: string) {
+  if (NUMBERS.has(field)) input[field] = Number(text)
+  else if (BOOLEANS.has(field)) input[field] = text === '1' || text.toLowerCase() === 'true' || text.toLowerCase() === 'yes'
+  else input[field] = text
+}
+
+/** The words after a verb as the fields its spec names. */
+function parseArgs(sp: Spec, words: string[]): Input {
+  const input: Record<string, unknown> = {}
+  const pos = sp.pos ?? []
+  const rest: string[] = []
+  let at = 0
+  for (let k = 0; k < words.length; k++) {
+    const w = words[k] ?? ''
+    const inRest = at >= pos.length && sp.rest !== undefined
+    if (w.startsWith('--') && !(inRest && sp.raw)) {
+      const name = w.slice(2).toLowerCase()
+      const b = BOOL_FLAGS[name]
+      const val = VALUE_FLAGS[name]
+      if (b) { input[b] = true; continue }
+      if (val && k + 1 < words.length) { put(input, val, words[k + 1] ?? ''); k++; continue }
+    }
+    const field = pos[at]
+    if (field !== undefined) { put(input, field, w); at++ } else if (sp.rest !== undefined) rest.push(w)
+  }
+  if (sp.rest !== undefined && rest.length) input[sp.rest] = sp.rest === 'files' ? rest : rest.join(' ')
+  return input as Input
+}
+
+function missing(sp: Spec, i: Input): Field[] {
+  return (sp.need ?? []).filter(f => {
+    const x = i[f]
+    return x === undefined || x === '' || (typeof x === 'number' && Number.isNaN(x)) || (Array.isArray(x) && x.length === 0)
+  })
+}
+
+/** Run one action with its checks: the fields it needs, and a spoken yes for anything destructive. */
+export async function act($: Dollar, sp: Spec, i: Input): Promise<string> {
+  const name = `/atari ${sp.group === 'top' ? '' : `${sp.group} `}${sp.verb}`
+  const lacking = missing(sp, i)
+  if (lacking.length) return `${name} needs ${lacking.join(', ')}. Usage: ${name} ${sp.usage}`
+  if (sp.confirm && i.confirm !== true) {
+    return `${name} ${sp.confirm}. Nothing was done. Repeat it with --yes (the tool: confirm: true) once the user has asked for exactly that.`
+  }
+  if (sp.confirm) await note($, `${name.slice(7)}: confirmed, running`, 'warn')
+  if (sp.plan) {
+    const p = sp.plan(i)
+    return typeof p === 'string' ? p : runPlan($, p)
+  }
+  return perform($, actionName(sp), i)
+}
+
+/** The actions that are more than one worker call. */
+async function perform($: Dollar, action: string, i: Input): Promise<string> {
+  switch (action) {
+    case 'status': return summary($)
+    case 'stop': return stopRunning($)
+    case 'view': return setView($, i)
+    case 'rig': return rigText()
+    case 'help': return helpText(i.group)
+    case 'midi_ports': return midiPorts($)
+    case 'cart_status': return cartStatus($)
+    case 'cart_launch': return cartLaunch($, v(i.app))
+    case 'cart_back': return cartBack($)
+    case 'cart_apps': return boosterApps($)
+    case 'st_image': return atariImage($, i.name)
+    case 'st_write': return atariWrite($, v(i.image), i.format === true, i.noverify === true)
+    case 'usb_probe': return usbProbe($)
+    case 'usb_image': return usbImage($, i.out)
+    case 'usb_watch': return usbWatch($, i.seconds ?? 120)
+    case 'usb_verify': return usbVerify($, v(i.image))
+    case 'usb_write': return usbWrite($, v(i.image), i.noverify === true)
+    case 'img_shelf': return imageShelf($, i.folder)
+    case 'menu_show': return menuRun($, i.card ? ['show', '--card'] : ['show'])
+    case 'menu_add': return menuRun($, ['add', v(i.entry)])
+    case 'menu_set': return menuRun($, ['set', String(i.index), v(i.entry)])
+    case 'menu_rm': return menuRun($, ['rm', String(i.index)])
+    case 'menu_wait': return menuRun($, ['wait', String(Math.round(i.seconds ?? 0))])
+    case 'menu_push': return menuRun($, ['push'], 120000)
+    case 'menu_pull': return menuRun($, ['pull'], 120000)
+    case 'studio_start': return cartLaunch($, 'studio')
+    case 'lib_status': return libStatus($)
+    case 'lib_titles': return libStatus($, v(i.filter, 'all'))
+    default: return `the action ${action} has no handler (a fault in the mod's table)`
+  }
+}
+
+export function findSpec(action: string): Spec | undefined {
+  const want = action.replace(/-/g, '_')
+  return SPECS.find(sp => actionName(sp) === want)
+}
+
+/** `/atari WORDS`: a top-level verb, or a group and one of its verbs. Returns undefined for the bare command. */
+export async function command($: Dollar, line: string): Promise<string | undefined> {
+  const words = tokenize(line.trim())
+  const head = (words[0] ?? '').toLowerCase()
+  if (!head) return undefined
+  const top = SPECS.find(sp => sp.group === 'top' && sp.verb === head)
+  if (top) return act($, top, parseArgs(top, words.slice(1)))
+  const group = aliasOf(head)
+  if (!group) return `unknown word "${head}".\n\n${helpText()}`
+  const first = GROUPS.find(g => g.key === group)?.first ?? ''
+  const verb = (words[1] ?? first).toLowerCase()
+  if (!verb) return helpText(group)
+  // `/atari cart devops` reads as `cart launch devops`
+  if (group === 'cart' && (APP_LABELS[verb] || /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(verb))) return cartLaunch($, verb)
+  const sp = SPECS.find(x => x.group === group && x.verb === verb)
+  if (!sp) return `unknown ${group} verb "${verb}".\n\n${helpText(group)}`
+  return act($, sp, parseArgs(sp, words.slice(2)))
+}

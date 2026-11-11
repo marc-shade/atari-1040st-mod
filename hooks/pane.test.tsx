@@ -1,0 +1,334 @@
+// Tests of the Atari 1040ST mod against recorded worker output.
+//
+// Gaps / not covered: no test here reaches the cartridge, the ST or a floppy drive; the worker lines below were
+// captured from the real workers (dates on each) and trimmed. Disk jobs (track map, write, compare) are not driven.
+import type { On } from 'claude-code'
+import { expect, test } from 'claude-code/testing'
+
+const PANE = {
+  plugin: 'atari-1040st',
+  component: 'Pane',
+  requestId: 'atari-1040st',
+  props: { title: 'Atari 1040ST', isFocused: false, bodyColumns: 110, placement: 'dock', scroll: { offset: 0, bodyRows: 70 }, view: {} },
+} as const
+
+const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 170 } } as const
+// The recorded lines carry a documentation address and a neutral home folder in place of the machine they came from.
+const HOST = '192.0.2.10'
+const TOOL = 'mcp__atari-1040st__atari'
+
+// floppylab.py probe: the TEAC drive with a 2HD disk in it (captured 2026-10-24, same shape on 2026-11-10).
+const PROBE_LINE = JSON.stringify({
+  ev: 'probe', ok: true, dev: '/dev/sdc',
+  drive: { scsi_vendor: 'TEAC', scsi_model: 'USB UF000x', vendor: '0644', product: '0000', usb_path: '3-1', usb_speed: '12' },
+  media: { media: 'formatted', label: '2HD 1440 KiB', density: 'HD', blocks: 2880, write_protect: false,
+    geometry: { cylinders: 80, heads: 2, spt: 18, bps: 512 } },
+  kernel_blocks: 2880,
+})
+
+// sidecart.py status against md-devops v1.1.0 (captured 2026-10-24).
+const SIDECART_LINE = JSON.stringify({
+  ev: 'sidecart', ok: true, host: HOST, ip: HOST, version: 'v1.1.0', uptime_s: 1847,
+  wifi: { link_up: true, power_save: 16, rejoins: 0, unreachable: 0 }, heap_free: 40984, crash_count: 0,
+  volume: { total_b: 62501421056, free_b: 62213193728, fs: 'EXFAT', error: null },
+  runner: { active: true, busy: false, cwd: '', last_command: null, last_path: null, last_exit_code: null },
+})
+
+const LISTING_LINE = JSON.stringify({
+  ev: 'listing', path: '/', mode: 'devops',
+  entries: [{ name: 'FLOPPIES', size: 0, is_dir: true }, { name: 'SOFTWARE', size: 0, is_dir: true }, { name: 'STUDIO.INF', size: 843, is_dir: false }],
+})
+
+type Mode = 'devops' | 'files' | 'booster' | 'offline'
+
+// card.py detect: the four states, with the worker's own DETAIL sentences (read from card.py 2026-11-10).
+const DETAIL: Record<Mode, string> = {
+  devops: 'DevOps toolkit: manage mode (card files, runner: programs on the ST)',
+  files: 'File and Download manager: manage mode (whole card, images, downloads; can return to Booster by itself)',
+  booster: 'Booster: no app running; launch one (devops, files, studio, ...)',
+  offline: 'no network app answering: studio mode (Drives Emulator), another app without network, or the ST is off (timed out)',
+}
+const VERSION: Record<Mode, string | null> = { devops: 'v1.1.0', files: null, booster: 'v2.4.2', offline: null }
+const cartridgeLine = (mode: Mode) =>
+  JSON.stringify({ ev: 'cartridge', host: HOST, mode, version: VERSION[mode], detail: DETAIL[mode], uptime_s: mode === 'devops' ? 1847 : null })
+
+const APPS_LINES = [
+  JSON.stringify({ ev: 'app', uuid: '5a7827c7-6b1a-4d4a-bc96-99d08e81aaac', name: 'DevOps toolkit', version: 'v1.1.0', installed: true }),
+  JSON.stringify({ ev: 'app', uuid: '1805c20c-5b83-4ea1-9264-6fe13da448a0', name: 'Multidrive emulator', version: 'v1.2.0', installed: true }),
+  JSON.stringify({ ev: 'apps', host: HOST, count: 2 }),
+].join('\n')
+
+const LAUNCH_LINES = [
+  JSON.stringify({ ev: 'launch', host: HOST, uuid: '5a7827c7-6b1a-4d4a-bc96-99d08e81aaac', name: 'DevOps toolkit', status: 200 }),
+  cartridgeLine('devops'),
+].join('\n') + '\n'
+
+// studio.py menu show: three of the nine entries of the master list (captured 2026-11-10).
+const MENU_LINE = JSON.stringify({
+  ev: 'menu', file: '/home/user/atari-st/build/studio/STUDIO.INF', remote: '/STUDIO.INF', wait: 10, source: 'local',
+  entries: [
+    { n: 1, label: 'Cubase Lite', path: 'D:\\CUBLITE\\CB_LITE.PRG' },
+    { n: 2, label: 'D-20 Editor (Caged Artist)', path: 'D:\\SOFTWARE\\EDIT\\D110\\D10_EDIT.PRG' },
+    { n: 6, label: 'maxYMiser (chip tracker)', path: 'D:\\SOFTWARE\\CHIP\\MAXYMSR\\MYM_1MB.PRG' },
+  ],
+  card_same: null, card_error: null,
+})
+
+// library.py status: the totals and two of the nine categories, then the titles marked for the D-20 and the Juno-60
+// (captured 2026-11-10, fields the mod does not read left out).
+const title = (category: string, dir: string, name: string, licence: string, rig: string, program: string) =>
+  JSON.stringify({ ev: 'title', category, dir, title: name, licence, rig, screen: '', program })
+const LIBRARY_LINES = [
+  JSON.stringify({
+    ev: 'shelf', root: '/home/user/atari-st/software', titles: 72, files: 2733, bytes: 36489350,
+    categories: [
+      { category: 'SEQ', name: 'sequencers', titles: 13, files: 397, bytes: 7149680, rig: 13, other: 0, mono: 0 },
+      { category: 'EDIT', name: 'synth editors and librarians', titles: 20, files: 963, bytes: 13238321, rig: 4, other: 16, mono: 0 },
+    ],
+    held: [{ dir: 'MSTRKEY' }, { dir: 'ROLD10' }, { dir: 'GENPATCH' }],
+  }),
+  title('SEQ', 'COWARP', 'MIDI Arpeggiator 3.0 (Electronic Cow)', 'free', 'juno', 'D:\\SOFTWARE\\SEQ\\COWARP\\ARP.PRG'),
+  title('SEQ', 'PULSAR', 'Pulsar 2.15', 'free', 'juno', 'D:\\SOFTWARE\\SEQ\\PULSAR\\PULSAR.PRG'),
+  title('EDIT', 'D110', 'Caged Artist D-10/D-20 editor', 'free', 'd20', 'D:\\SOFTWARE\\EDIT\\D110\\D10_EDIT.PRG'),
+  title('EDIT', 'EXPLOR32', 'Explorer 32 v2.04', 'shareware', 'd20', 'D:\\SOFTWARE\\EDIT\\EXPLOR32\\EXPLORER.PRG'),
+  title('UTIL', 'DUMPIT', 'Dump It!', 'free', 'd20', 'D:\\SOFTWARE\\UTIL\\DUMPIT\\DUMP_IT.PRG'),
+].join('\n')
+
+// stdisk.py shelf: two of the fourteen images (captured 2026-11-10).
+const SHELF_LINE = JSON.stringify({
+  ev: 'disk_shelf', folder: '/home/user/atari-st/floppies', count: 2, bytes: 1474560,
+  images: [
+    { name: 'STUDIO.ST', bytes: 737280, mtime: 1794364399, geometry: '80x2x9', kind: 'st', density: 'DD' },
+    { name: 'RAMTOS14.ST', bytes: 737280, mtime: 1792926839, geometry: '80x2x9', kind: 'st', density: 'DD' },
+  ],
+})
+
+type Seen = { ran: string[]; spawned: string[] }
+
+// Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
+const SETTINGS_PATH = '/home/user/.config/atari-1040st/settings.env'
+
+function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
+  const seen: Seen = { ran: [], spawned: [] }
+  // The home folder, and the per-machine settings file: missing unless a test hands one in.
+  on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : undefined }))
+  on('fs.read', (_, e) => {
+    if (settings !== undefined && e.path === SETTINGS_PATH) return { value: settings }
+    return { deny: `no such file: ${e.path}` }
+  })
+  on('command.register', () => ({ value: { command: 'atari' } }))
+  on('tool.register', () => ({ value: { tool: TOOL } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.status', () => ({ value: undefined }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('ui.log', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('process.run', (_, e) => {
+    const argv = JSON.stringify(e)
+    seen.ran.push(argv)
+    let out = ''
+    if (argv.includes('floppylab.py')) out = PROBE_LINE
+    else if (argv.includes('card.py')) out = argv.includes('"detect"') ? cartridgeLine(mode) : LISTING_LINE
+    else if (argv.includes('booster.py')) out = APPS_LINES
+    else if (argv.includes('studio.py')) out = MENU_LINE
+    else if (argv.includes('sidecart.py')) out = SIDECART_LINE
+    else if (argv.includes('library.py')) out = LIBRARY_LINES
+    else if (argv.includes('stdisk.py')) out = SHELF_LINE
+    return { value: { exitCode: 0, stdout: out ? out + '\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
+  on('process.spawn', async function* (_, e) {
+    const argv = JSON.stringify(e)
+    seen.spawned.push(argv)
+    if (argv.includes('booster.py') && argv.includes('"launch"')) yield { stream: 'stdout' as const, text: LAUNCH_LINES }
+    return { value: { code: 0, signal: null } }
+  })
+  return seen
+}
+
+const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
+
+test('the Floppies view shows the drive, its media and the images the workers reported', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'usb probe', ...TYPED })
+  expect(ran.text).toMatch(/USB drive TEAC USB UF000x on \/dev\/sdc: 2HD 1440 KiB/)
+  expect((await $.command.run({ command: 'atari', args: 'img shelf', ...TYPED })).text).toMatch(/\/home\/user\/atari-st\/floppies: 2 images/)
+  expect((await $.command.run({ command: 'atari', args: 'view floppies', ...TYPED })).text).toBe('pane view: floppies')
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /USB UF000x/ }))?.text).toMatch(/TEAC USB UF000x/)
+    expect((await ui.find({ type: 'Text', text: /2HD 1440 KiB/ }))?.text).toMatch(/2HD 1440 KiB.*formatted, writable/)
+    expect((await ui.find({ type: 'Text', text: /RAMTOS14\.ST/ }))?.text).toMatch(/80x2x9/)
+    expect(await ui.find({ type: 'Text', text: /reachable through the DevOps runner/ })).toBeDefined()
+    await ui.unmount()
+  }
+})
+
+test('with DevOps running, cart status reports it and the Card view lists D:', async ($, on) => {
+  engine(on, 'devops')
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'cart status', ...TYPED })
+  expect(ran.text).toMatch(/cartridge 192\.0\.2\.10: devops v1\.1\.0/)
+  expect(ran.text).toMatch(/DevOps v1\.1\.0 at 192\.0\.2\.10, up 30:47; card EXFAT .* runner active/)
+  await $.command.run({ command: 'atari', args: 'view card', ...TYPED })
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /DevOps v1\.1\.0/ }))?.text).toMatch(/card folder \+ runner/)
+  expect((await ui.find({ type: 'Text', text: /GEMDRIVE folder/ }))?.text).toMatch(/3 entries/)
+  expect(await ui.find({ type: 'Text', text: /STUDIO\.INF/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('with the File Manager running, cart status names the way back to Booster', async ($, on) => {
+  engine(on, 'files')
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'cart', ...TYPED })
+  expect(ran.text).toMatch(/cartridge 192\.0\.2\.10: files: File and Download manager/)
+  expect(ran.text).toMatch(/Back to Booster: \/atari cart back/)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /File Manager/ }))?.text).toMatch(/k returns to Booster/)
+  await ui.unmount()
+})
+
+test('at Booster, cart status lists the apps, and cart devops launches DevOps', async ($, on) => {
+  const seen = engine(on, 'booster')
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'cart status', ...TYPED })
+  expect(ran.text).toMatch(/cartridge 192\.0\.2\.10: booster v2\.4\.2/)
+  expect(ran.text).toMatch(/Multidrive emulator +v1\.2\.0/)
+  expect(ran.text).toMatch(/Launch: \/atari cart launch devops \| files \| studio/)
+
+  let ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /Booster v2\.4\.2/ }))?.text).toMatch(/no app running: d DevOps, f File Manager, e studio mode/)
+  await ui.unmount()
+
+  const launched = await $.command.run({ command: 'atari', args: 'cart devops', ...TYPED })
+  expect(launched.text).toMatch(/Booster accepted the launch of DevOps toolkit \(http 200\)/)
+  expect(seen.spawned.length).toBe(1)
+  expect(seen.spawned[0]).toMatch(/booster\.py.*--host.*sidecart\.local.*launch.*devops.*--wait/)
+
+  ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /DevOps v1\.1\.0/ }))?.text).toMatch(/card folder \+ runner/)
+  await ui.unmount()
+})
+
+test('with nothing answering, cart status says offline and how Booster is reached', async ($, on) => {
+  engine(on, 'offline')
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'cart status', ...TYPED })
+  expect(ran.text).toMatch(/cartridge 192\.0\.2\.10: offline: no network app answering/)
+  expect(ran.text).toMatch(/press X on the ST/)
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /X on a setup screen reaches Booster/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('menu show lists the STUDIO entries and the Studio view shows them', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const ran = await $.command.run({ command: 'atari', args: 'menu show', ...TYPED })
+  expect(ran.text).toMatch(/STUDIO menu .*3 of 9 entries, entry 1 starts after 10 s; card copy not compared/)
+  expect(ran.text).toMatch(/1 {2}Cubase Lite +D:\\CUBLITE\\CB_LITE\.PRG/)
+
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect(await ui.find({ type: 'Text', text: /3 of 9 entries/ })).toBeDefined()
+    expect((await ui.find({ type: 'Text', text: /D-20 Editor/ }))?.text).toMatch(/D10_EDIT\.PRG/)
+    await ui.unmount()
+  }
+})
+
+test('nothing destructive runs without a yes: the command and the tool both refuse and start no process', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  const before = seen.ran.length
+
+  const usb = await $.command.run({ command: 'atari', args: 'usb write /home/user/atari-st/floppies/STUDIO.ST', ...TYPED })
+  expect(usb.text).toMatch(/replaces everything on the disk in the USB drive\. Nothing was done/)
+  const st = await $.command.run({ command: 'atari', args: 'st write /home/user/atari-st/floppies/STUDIO.ST --format', ...TYPED })
+  expect(st.text).toMatch(/replaces everything on the floppy in the Atari's drive A:\. Nothing was done/)
+  const gated = [
+    { action: 'st_reset' }, { action: 'cart_reboot' }, { action: 'card_rm', remote: '/STUDIO.INF' }, { action: 'usb_write', image: '/x.img' },
+    { action: 'cart_update', app: 'devops' }, { action: 'cart_delete', app: 'devops' }, { action: 'img_rm', image: '/x.st', inner: '/A.PRG' },
+  ]
+  for (const input of gated) {
+    const res = await $.tool.call({ tool: TOOL, ...input })
+    expect(String(res.result)).toMatch(/Nothing was done\. Repeat it with --yes/)
+  }
+  const missing = await $.tool.call({ tool: TOOL, action: 'st_write', confirm: true })
+  expect(String(missing.result)).toMatch(/\/atari st write needs image/)
+
+  expect(seen.spawned.length).toBe(0)
+  expect(seen.ran.slice(before).filter(a => /"write"|"reset"|"reboot"|"rm"|"update"|"delete"/.test(a)).length).toBe(0)
+})
+
+test('help covers every group, and neither help nor the rig card names a synth that is not here', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const help = (await $.command.run({ command: 'atari', args: 'help', ...TYPED })).text ?? ''
+  for (const verb of ['cart launch', 'card sync', 'fm mkst', 'st write', 'st image', 'usb verify', 'img st2msa', 'menu push', 'studio build', 'lib titles', 'midi ports']) {
+    expect(help).toContain(`/atari ${verb}`)
+  }
+  const rig = (await $.command.run({ command: 'atari', args: 'rig', ...TYPED })).text ?? ''
+  expect(rig).toContain('Roland D-20')
+  expect(rig).toContain('Roland Juno-60 (MIDI adapter)')
+  for (const text of [help, rig]) {
+    expect(text).not.toContain('D-110')
+    expect(text).not.toContain('MT-32')
+  }
+  const usb = await $.tool.call({ tool: TOOL, action: 'help', group: 'usb' })
+  expect(String(usb.result)).toContain('/atari usb probe')
+  expect(String(usb.result)).not.toContain('/atari cart launch')
+})
+
+test('the Rig view names what the library holds for the D-20 and the Juno-60; a view button switches the page', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const lib = await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  expect(lib.text).toMatch(/library \/home\/user\/atari-st\/software: 72 titles, 2733 files, 34\.8 MB; 3 more held back/)
+  const juno = await $.command.run({ command: 'atari', args: 'lib titles juno', ...TYPED })
+  expect(juno.text).toMatch(/2 titles for "juno"/)
+  expect((await $.command.run({ command: 'atari', args: 'view rig', ...TYPED })).text).toBe('pane view: rig')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /Roland Juno-60 \(MIDI adapter\)/ })).toBeDefined()
+  expect((await ui.find({ type: 'Text', text: /Pulsar 2\.15/ }))?.text).toMatch(/in the library for it: MIDI Arpeggiator 3\.0 \(Electronic Cow\), Pulsar 2\.15/)
+  expect((await ui.find({ type: 'Text', text: /Explorer 32/ }))?.text).toMatch(/Caged Artist D-10\/D-20 editor, Explorer 32 v2\.04 \(shareware\), Dump It!/)
+  await ui.press({ key: 'view-library' })
+  expect((await ui.find({ type: 'Text', text: /Music software/ }))?.text).toMatch(/72 titles, 2733 files, 34\.8 MB/)
+  await ui.unmount()
+})
+
+test('with no option and no settings file, the defaults stand: sidecart.local, ~/atari-st, the workers shipped with the mod', async ($, on) => {
+  const seen = engine(on, 'booster')
+  await $.session.start(START)
+  const status = await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  expect(status.text).toMatch(/settings \(defaults\): cartridge sidecart\.local, data folder \/home\/user\/atari-st, library \/home\/user\/atari-st\/software, workers \/\S+\/scripts$/m)
+  await $.command.run({ command: 'atari', args: 'img shelf', ...TYPED })
+  const shelf = seen.ran.filter(a => a.includes('stdisk.py')).pop() ?? ''
+  expect(shelf).toContain('/home/user/atari-st/floppies')
+  expect(shelf).toContain('"ATARI_HOME":"/home/user/atari-st"')
+  const detect = seen.ran.find(a => a.includes('card.py') && a.includes('"detect"')) ?? ''
+  expect(detect).toContain('"--host","sidecart.local"')
+})
+
+test('an option wins over the settings file, and the settings file over the defaults', { options: { host: '192.0.2.77' } }, async ($, on) => {
+  const file = '# this machine\nSIDECART_HOST=192.0.2.99\nATARI_HOME=/srv/atari/\nATARI_WORKERS="/opt/atari/scripts"\n\nnot a setting\n'
+  const seen = engine(on, 'booster', file)
+  await $.session.start(START)
+  const status = await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  expect(status.text).toMatch(/settings \(options and settings file\): cartridge 192\.0\.2\.77, data folder \/srv\/atari, library \/srv\/atari\/software, workers \/opt\/atari\/scripts$/m)
+  await $.command.run({ command: 'atari', args: 'img shelf', ...TYPED })
+  const shelf = seen.ran.filter(a => a.includes('stdisk.py')).pop() ?? ''
+  expect(shelf).toContain('/opt/atari/scripts/stdisk.py')
+  expect(shelf).toContain('/srv/atari/floppies')
+  expect(shelf).toContain('"ATARI_HOME":"/srv/atari"')
+  expect(shelf).toContain('"ATARI_LIBRARY":"/srv/atari/software"')
+  const detect = seen.ran.find(a => a.includes('card.py') && a.includes('"detect"')) ?? ''
+  expect(detect).toContain('"--host","192.0.2.77"')
+  expect(detect).toContain('"SIDECART_HOST":"192.0.2.77"')
+})

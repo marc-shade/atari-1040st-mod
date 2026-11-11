@@ -1,0 +1,127 @@
+// Atari 1040ST: the mod's entry. It registers the /atari command and the atari tool, opens the pane, and hands
+// every action to the table in actions.ts. The work itself is done by the Python workers under cfg.workers.
+//
+// Gaps / not covered: nothing here proves a worker's claim; the workers' own docstrings say what each one checks.
+// The pane has no button for anything that deletes, overwrites a disk or restarts a device: those need --yes on
+// the command or confirm: true on the tool. Factory reset and firmware upgrade of the cartridge are not offered.
+import type { Register } from 'claude-code'
+
+import { ACTIONS, GROUPS, act, command, findSpec, helpText } from './actions'
+import type { Input } from './actions'
+import { cartStatus, imageShelf, libStatus, menuRun, summary, usbProbe } from './domain'
+import { drawPane } from './pane'
+import { COMMAND, PANE, TITLE, TOOL, quietLog, settle } from './state'
+
+const TOOL_DESCRIPTION =
+  'Atari 1040ST: every control this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI) and its ' +
+  'SidecarTridge Multi-device cartridge. The cartridge runs one app at a time: Booster (app manager; launches the others), DevOps ' +
+  '(the card folder that is D: on the ST, plus the runner: programs on the ST, drive A:), the File Manager (the whole microSD card, ' +
+  'floppy images on it, downloads; it can return to Booster by itself), the Drives Emulator (studio mode: boots STUDIO.ST into the STUDIO ' +
+  'menu; no network, so it reads as offline). From DevOps or studio mode Booster needs a key on the ST (X on a setup screen). ' +
+  'Actions are GROUP_VERB: cart_* (status, launch, back, apps, catalog, install, update, delete, info, wifi, set, reboot), card_* (status, ls, ' +
+  'tree, get, put, mkdir, mv, remove, rm, rmdir, sync), fm_* (status, ls, tree, get, put, mkdir, rm, ren, attr, copy, move, imgls, imgget, ' +
+  'imgput, imgrm, imgren, mkst, convert, stx, unzip, fetch, db, dbget), st_* (status, run, log, cd, res, meminfo, adv, adv_meminfo, reset, ' +
+  'jump, ramload, image, write), usb_* (probe, image, watch, verify, write), img_* (shelf, info, ls, new, add, extract, rm, mkdir, msa2st, ' +
+  'st2msa, compare), menu_* (show, add, set, rm, wait, push, pull), studio_build, studio_start, lib_* (status, titles, programs, verify), ' +
+  'midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
+  'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
+  'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
+  'cartridge setting or resets a device refuses without confirm: true; pass it only when the user has asked for that exact action. ' +
+  'Not gated: card_remove (it copies every file to this host first), cart_launch / cart_back (switching the cartridge\'s app ' +
+  'restarts the ST as part of the switch), and uploads that replace a file of the same name on the card.'
+
+const FIELD_DOCS: Record<string, { type: string; description: string; items?: { type: string } }> = {
+  app: { type: 'string', description: 'cart_launch / install / update / delete: devops, files, studio, dongle, rom, debug, mdnet, or a uuid' },
+  key: { type: 'string', description: 'cart_set: HOSTNAME, SD_BAUD_RATE_KB, WIFI_COUNTRY, WIFI_POWER or WIFI_RSSI' },
+  value: { type: 'string', description: 'cart_set: the new value' },
+  confirm: { type: 'boolean', description: 'true to go ahead with an action that deletes, overwrites, replaces an app, changes a cartridge setting or resets a device' },
+  remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST)' },
+  to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image' },
+  local: { type: 'string', description: 'a file or folder on this host' },
+  name: { type: 'string', description: 'st_image: 8.3 stem of the image; fm_ren / fm_imgren: the new name; fm_mkst: the image\'s name' },
+  recursive: { type: 'boolean', description: 'fm_rm / fm_imgrm: a folder with everything in it' },
+  hidden: { type: 'boolean', description: 'fm_attr: set or clear the hidden attribute' },
+  readonly: { type: 'boolean', description: 'fm_attr: set or clear the read-only attribute' },
+  dry: { type: 'boolean', description: 'card_sync: only say what would be uploaded' },
+  image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a card path), on the card for fm_img*' },
+  inner: { type: 'string', description: 'a path inside an image' },
+  other: { type: 'string', description: 'img_compare: the second image' },
+  folder: { type: 'string', description: 'fm_mkst / fm_fetch / fm_dbget: the folder on the card; img_shelf: a folder on this host' },
+  kind: { type: 'string', description: 'fm_mkst: 360KB, 720KB, 1.44MB or 2.88MB; img_new: 720, 360, 800, 400, 820 or 410' },
+  label: { type: 'string', description: 'fm_mkst / img_new: the volume label' },
+  rw: { type: 'boolean', description: 'fm_mkst: make a .st.rw image the Drives Emulator can write to' },
+  url: { type: 'string', description: 'fm_fetch: an http URL the cartridge downloads' },
+  words: { type: 'string', description: 'fm_db: words every hit\'s name must hold' },
+  dbpath: { type: 'string', description: 'fm_dbget: the path of a fm_db hit' },
+  path: { type: 'string', description: 'st_run: the program on the card, such as /TOOLS/STIMAGE.TOS; st_cd: a folder' },
+  cmdline: { type: 'string', description: 'st_run: the program\'s command line' },
+  seconds: { type: 'number', description: 'st_log / usb_watch: how long; menu_wait: the countdown before entry 1 starts' },
+  rez: { type: 'string', description: 'st_res: low or med' },
+  address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
+  size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
+  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill' },
+  format: { type: 'boolean', description: 'st_write: format each track before writing it (9 or 10 sectors per track)' },
+  noverify: { type: 'boolean', description: 'st_write / usb_write: skip the read-back of each track' },
+  files: { type: 'array', items: { type: 'string' }, description: 'img_add: host files to copy onto the image' },
+  entry: { type: 'string', description: 'menu_add / menu_set: "Label=D:\\DIR\\PROG.PRG"' },
+  index: { type: 'number', description: 'menu_set / menu_rm: the entry number, 1 to 9' },
+  card: { type: 'boolean', description: 'menu_show: also fetch the card\'s copy and compare' },
+  fix: { type: 'boolean', description: 'lib_verify: upload what is missing or differs' },
+  category: { type: 'string', description: 'lib_verify: one category, such as SEQ' },
+  title: { type: 'string', description: 'lib_programs / lib_verify: one title, as DIR or CAT/DIR' },
+  filter: { type: 'string', description: 'lib_titles: a category, any | d20 | juno | other, mono, shareware, part of a title, or all' },
+  view: { type: 'string', description: 'view: studio, floppies, card, library or rig' },
+  group: { type: 'string', description: `help: one of ${GROUPS.map(g => g.key).join(', ')}` },
+}
+
+export const register: Register = (on, options) => {
+  // Where the cartridge, the data folder, the library and the workers are: settle() works it out once, from these
+  // options, the per-machine settings file and the defaults. Every hook waits for it before any worker runs.
+  on('session.start', async ($, e, next) => {
+    await settle($, options)
+    await $.command.register({
+      name: COMMAND,
+      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, floppies (drive A:, USB, images), the STUDIO menu and the music library',
+      argumentHint: 'status | cart | card | fm | st | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
+    })
+    await $.tool.register({
+      name: TOOL,
+      description: TOOL_DESCRIPTION,
+      inputSchema: { type: 'object', properties: { action: { type: 'string', enum: [...ACTIONS] }, ...FIELD_DOCS }, required: ['action'] },
+      isDeferred: false,
+    })
+    const started = await next(e)
+    // Fire and forget: the pane waits undrawn on a narrow terminal; these fill it. Each can outlive the session
+    // (a test's teardown, a reload); a late failure goes to the debug log.
+    void $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))
+    void cartStatus($).catch(err => quietLog($, `startup cartridge status: ${String(err)}`))
+    void menuRun($, ['show']).catch(err => quietLog($, `startup menu: ${String(err)}`))
+    void libStatus($).catch(err => quietLog($, `startup library: ${String(err)}`))
+    void imageShelf($).catch(err => quietLog($, `startup image shelf: ${String(err)}`))
+    void usbProbe($).catch(err => quietLog($, `startup usb probe: ${String(err)}`))
+    return started
+  })
+
+  // The matchers are literals so the engine's scan can read them: COMMAND, the tool's full name, PANE.
+  on('command.run', { command: 'atari' }, async ($, e) => {
+    await settle($, options)
+    const text = await command($, e.args).catch(err => `/atari failed: ${String(err)}`)
+    if (text !== undefined) return { text }
+    await $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))
+    return { text: `${TITLE} pane opened.\n${await summary($).catch(err => `summary failed: ${String(err)}`)}` }
+  })
+
+  on('tool.call', { tool: 'mcp__atari-1040st__atari' }, async ($, e) => {
+    await settle($, options)
+    const input = e as unknown as Input
+    const sp = findSpec(String(input.action ?? ''))
+    // The engine wants text (or content blocks) back from a plugin tool, not an object.
+    if (!sp) return { result: `unknown action "${String(input.action)}".\n\n${helpText()}` }
+    return { result: await act($, sp, input).catch(err => `${String(input.action)} failed: ${String(err)}`) }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: 'atari-1040st' }, async ($, e) => {
+    await settle($, options)
+    return drawPane($, e)
+  })
+}

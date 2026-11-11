@@ -1,0 +1,248 @@
+// Type contract of the atari-1040st mod: every value it keeps in $.state.
+
+/**
+ * Which app the cartridge runs, as far as the network can tell. `devops` answers the DevOps API
+ * (card folder + the runner), `files` is the File and Download manager (whole card, image tools,
+ * a network route back to Booster), `booster` is the app manager between apps, `offline` is
+ * anything without network: the Drives Emulator in studio mode, another app, or the ST off.
+ */
+export type CartridgeMode = 'devops' | 'files' | 'booster' | 'offline' | 'unknown'
+
+/** The page of the pane. */
+export type AtariView = 'studio' | 'floppies' | 'card' | 'library' | 'rig'
+
+/** How the host-side worker reaches the USB floppy's block device. */
+export type DiskRunner = 'direct' | 'sudo' | 'ssh-loopback' | 'none' | 'unknown'
+
+/** Which drive the track map shows: the USB drive on this host, or the Atari's own drive A:. */
+export type DiskSource = 'usb' | 'atari'
+
+/** What the track map is following. */
+export type DiskOp = 'read' | 'write' | 'verify'
+
+export type UsbDrive = {
+  dev: string
+  model: string
+  usbId: string
+  usbPath: string
+  speedMbps: string
+} | null
+
+export type DiskMedia = {
+  /** 'formatted' | 'unformatted' | 'none' | 'unknown' | 'error' as the drive reports it */
+  media: string
+  label: string
+  density?: 'HD' | 'DD'
+  blocks?: number
+  writeProtect: boolean | null
+  cylinders?: number
+  heads?: number
+  spt?: number
+  at: number
+} | null
+
+export type TrackState = 'pending' | 'active' | 'ok' | 'partial' | 'fail'
+
+export type DiskTrack = { s: TrackState; ok: number; total: number }
+
+/** The geometry and the kind of job the track map was last filled by. */
+export type DiskMap = {
+  op: DiskOp
+  source: DiskSource
+  cylinders: number
+  heads: number
+  spt: number
+} | null
+
+export type AtariJob = {
+  /** 'idle' or the name of the running job ('usb image', 'atari write', 'library verify', ...) */
+  kind: string
+  message: string
+  error?: string
+  /** true while the job fills the track map */
+  disk: boolean
+  phase: number
+  doneTracks: number
+  totalTracks: number
+  okSectors: number
+  totalSectors: number
+  elapsed: number
+  startedAt: number
+}
+
+/** The last finished disk job: an image read, a write or a compare. */
+export type DiskResult = {
+  op: DiskOp
+  source: DiskSource
+  /** 'complete' | 'partial' | 'identical' | 'different' */
+  verdict: string
+  okSectors: number
+  totalSectors: number
+  /** the image file on this host */
+  path: string
+  /** the image's path on the card, when the job put or read it there */
+  remote?: string
+  detail: string
+  listing: string[]
+  elapsed: number
+  at: number
+} | null
+
+export type LogLine = { t: number; text: string; level: 'info' | 'warn' | 'error' | 'ok' }
+
+/** What the DevOps API last reported (devops mode only). */
+export type DevopsState = {
+  host: string
+  ok: boolean
+  version?: string
+  uptimeS?: number
+  wifiUp?: boolean
+  freeB?: number
+  totalB?: number
+  fs?: string
+  runnerActive?: boolean
+  runnerBusy?: boolean
+  cwd?: string
+  lastCommand?: string
+  lastExit?: number | null
+  error?: string
+  at: number
+} | null
+
+export type CardEntry = { name: string; size: number; isDir: boolean }
+
+/** The last folder listing: `card` paths are the GEMDRIVE folder (D: on the ST), `files` paths the whole microSD card. */
+export type CardListing = {
+  path: string
+  via: 'card' | 'files'
+  entries: CardEntry[]
+  at: number
+} | null
+
+export type CartridgeApp = { uuid: string; name: string; version?: string }
+
+export type CartridgeState = {
+  host: string
+  mode: CartridgeMode
+  version?: string
+  detail: string
+  /** the apps installed on the card, when Booster listed them */
+  apps?: CartridgeApp[]
+  at: number
+} | null
+
+/** What Booster's pages said about the device (Booster only). */
+export type DeviceInfo = {
+  version?: string
+  sdCard?: string
+  signal?: string
+  hostname?: string
+  bootFeature?: string
+  sdBaudKb?: string
+  wifiPower?: string
+  wifiCountry?: string
+  dhcp?: string
+  newerFirmware: boolean | null
+  at: number
+} | null
+
+/** One line of the STUDIO boot menu: `Label=D:\DIR\PROG.PRG`. */
+export type StudioEntry = { n: number; label: string; path: string }
+
+export type StudioMenu = {
+  /** the master list on this host */
+  file: string
+  /** the copy STUDIO.PRG reads at boot */
+  remote: string
+  /** seconds before entry 1 starts by itself (0 = no countdown) */
+  wait: number
+  entries: StudioEntry[]
+  /** true when the card's copy has the same bytes, false when it differs, undefined when it was not fetched */
+  cardSame?: boolean
+  source: string
+  at: number
+} | null
+
+/** The last check of the music library against the card (library.py verify). */
+export type LibraryCheck = {
+  files: number
+  titles: number
+  listed: number
+  unlistable: number
+  byDownload: number
+  missing: number
+  mismatched: number
+  extra: number
+  fixedOk?: number
+  fixedFailed?: number
+  complete: boolean
+  fix: boolean
+  exit: number
+  scope: string
+  report?: string
+  at: number
+} | null
+
+export type ShelfCategory = {
+  category: string
+  name: string
+  titles: number
+  files: number
+  bytes: number
+  /** titles that suit the rig (1040ST, D-20, Juno-60) */
+  rig: number
+  /** titles for a synth that is not in the rig */
+  other: number
+  /** titles that need the mono monitor */
+  mono: number
+}
+
+/** The library as it sits on this host (library.py status). */
+export type LibraryShelf = {
+  root: string
+  titles: number
+  files: number
+  bytes: number
+  held: number
+  categories: ShelfCategory[]
+  /** titles the table marks for the D-20, and for the Juno-60, as "Title (licence)" */
+  d20: string[]
+  juno: string[]
+  at: number
+} | null
+
+/** The floppy images on this host (stdisk.py shelf). */
+export type ImageShelf = {
+  folder: string
+  count: number
+  images: { name: string; bytes: number; mtime: number; geometry?: string }[]
+  at: number
+} | null
+
+/** The MIDI ports ALSA shows on this host. */
+export type MidiPorts = { ports: string[]; error?: string; at: number } | null
+
+declare module 'claude-code' {
+  interface PluginState {
+    'atari-1040st': {
+      view: Shaped<AtariView>
+      cartridge: Shaped<CartridgeState>
+      device: Shaped<DeviceInfo>
+      devops: Shaped<DevopsState>
+      listing: Shaped<CardListing>
+      menu: Shaped<StudioMenu>
+      library: Shaped<LibraryCheck>
+      shelf: Shaped<LibraryShelf>
+      images: Shaped<ImageShelf>
+      midi: Shaped<MidiPorts>
+      drive: Shaped<UsbDrive>
+      media: Shaped<DiskMedia>
+      tracks: Shaped<DiskTrack[]>
+      map: Shaped<DiskMap>
+      job: Shaped<AtariJob>
+      result: Shaped<DiskResult>
+      runner: Shaped<DiskRunner>
+      log: Shaped<LogLine[]>
+    }
+  }
+}

@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.claude-plugin/types/
+*.log
+node_modules/
+/.claude/
+# built ST programs and disk images never belong in the repository
+*.TOS
+*.PRG
+*.b64
+*.ST
+*.MSA
+*.img

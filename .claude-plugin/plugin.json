@@ -1,0 +1,31 @@
+{
+  "name": "atari-1040st",
+  "version": "1.1.0",
+  "description": "Atari 1040ST: a live pane, the /atari command and the atari tool for a 1040ST music workstation (Roland D-20 and Juno-60 on MIDI). Runs every control a Linux host has over the ST and its SidecarTridge Multi-device: Booster and its apps, the card through DevOps or the File Manager, the DevOps runner, reading and writing floppies (the ST's drive A:, a USB drive, image files), the STUDIO boot menu and boot disk, and a music software library",
+  "author": { "name": "Marc Shade" },
+  "license": "MIT",
+  "repository": "https://github.com/marc-shade/atari-1040st-mod",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "host": {
+      "type": "string",
+      "title": "SidecarTridge address",
+      "description": "The cartridge's name or IP address on the LAN. Empty: SIDECART_HOST in ~/.config/atari-1040st/settings.env, else sidecart.local"
+    },
+    "home": {
+      "type": "string",
+      "title": "Data folder",
+      "description": "Folder on this host for floppy images (floppies/), files fetched from the card (from-card/), backups made before a card delete (card-backups/), built ST programs (tools/) and the boot disk recipe (build/). Empty: ATARI_HOME in the settings file, else ~/atari-st"
+    },
+    "library": {
+      "type": "string",
+      "title": "Software library folder",
+      "description": "Folder holding your Atari ST software library (CATEGORY/DIR8/files and a titles.tsv). Empty: ATARI_LIBRARY in the settings file, else software/ under the data folder"
+    },
+    "workers": {
+      "type": "string",
+      "title": "Worker scripts folder",
+      "description": "Folder holding the Python workers the mod runs. Empty: ATARI_WORKERS in the settings file, else the scripts/ folder shipped with the mod"
+    }
+  }
+}
