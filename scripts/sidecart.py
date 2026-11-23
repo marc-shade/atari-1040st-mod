@@ -338,11 +338,13 @@ def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
 LOST = "the program never returned: the runner is idle again with no exit code (the ST crashed or restarted)"
 
 
-def wait_exit(c, before, started, timeout, on_tick=None):
+def wait_exit(c, before, started, timeout, on_tick=None, stop=None):
     """Poll the runner until the exec that followed `before` reports an exit code. Returns the state, or None on
     timeout. A runner that was busy with the exec and is idle again without a finish time or an exit code has lost
     the program (seen 2026-11-23: STPROBE crashed, TOS restarted, the runner came back 65 s in); that state is
-    returned at once with "lost": True instead of waiting out the timeout."""
+    returned at once with "lost": True instead of waiting out the timeout. `stop` is asked after every poll that
+    brought no exit code; when it answers true the wait ends with {"stopped": True} (a program that announced it
+    will never return)."""
     seen_busy = False
     while time.time() - started < timeout:
         if on_tick:
@@ -354,12 +356,38 @@ def wait_exit(c, before, started, timeout, on_tick=None):
             r = None
         if r and r.get("last_finished_at_ms") != before.get("last_finished_at_ms") and r.get("last_exit_code") is not None:
             return r
+        if stop and stop():
+            return {"stopped": True}
         if r and r.get("busy"):
             seen_busy = True
         elif (r and seen_busy and r.get("last_command") == "PEXEC_EXEC" and r.get("last_finished_at_ms") is None
               and r.get("last_exit_code") is None):
             return {**r, "lost": True}
         time.sleep(0.5)
+    return None
+
+
+def wait_back(c, timeout, on_tick=None):
+    """After the ST restarted: wait until the runner is active and idle again and the ST answers meminfo. Returns
+    (seconds waited, meminfo), or None on timeout. The runner's state alone is the cartridge's view; meminfo is
+    answered by the ST, so it is the evidence that the ST's side of the runner is alive. It is a command to the
+    ST and is not sent while the runner is inactive or busy."""
+    started = time.time()
+    said = None
+    while time.time() - started < timeout:
+        if on_tick:
+            on_tick()
+        try:
+            r = c.runner()
+            if r.get("active") and not r.get("busy"):
+                return round(time.time() - started, 1), c.meminfo()
+            now = f"runner active={r.get('active')} busy={r.get('busy')}"
+        except ApiError as e:
+            now = str(e)
+        if now != said:
+            emit("log", text=f"waiting for the ST: {now}")
+            said = now
+        time.sleep(2)
     return None
 
 

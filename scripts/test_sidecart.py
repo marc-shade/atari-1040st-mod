@@ -47,6 +47,65 @@ class WaitExitTest(unittest.TestCase):
         r = self.wait([BEFORE, BUSY, DONE])
         self.assertEqual(r["last_exit_code"], 0)
 
+    def test_a_stop_condition_ends_the_wait_while_the_runner_is_still_busy(self):
+        polls = []
+        with mock.patch.object(sidecart.time, "sleep", lambda s: None):
+            r = sidecart.wait_exit(Runner([BUSY]), BEFORE, sidecart.time.time(), 30,
+                                   on_tick=lambda: polls.append(1), stop=lambda: len(polls) >= 3)
+        self.assertEqual(r, {"stopped": True})
+        self.assertEqual(len(polls), 3)
+
+    def test_an_exit_code_wins_over_the_stop_condition(self):
+        with mock.patch.object(sidecart.time, "sleep", lambda s: None):
+            r = sidecart.wait_exit(Runner([DONE]), BEFORE, sidecart.time.time(), 30, stop=lambda: True)
+        self.assertEqual(r["last_exit_code"], 0)
+
+
+class Back:
+    """A cartridge after the ST restarted: runner states in turn, and meminfo answers (or errors) in turn."""
+    def __init__(self, states, meminfos):
+        self.states, self.meminfos, self.asked = list(states), list(meminfos), 0
+
+    def runner(self):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def meminfo(self):
+        self.asked += 1
+        a = self.meminfos.pop(0) if len(self.meminfos) > 1 else self.meminfos[0]
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+
+NO_ANSWER = sidecart.ApiError(504, "gateway_timeout", "Runner did not respond within 10 s")
+
+
+class WaitBackTest(unittest.TestCase):
+    def wait(self, c, timeout=30):
+        with mock.patch.object(sidecart.time, "sleep", lambda s: None), mock.patch.object(sidecart, "emit", lambda *a, **k: None):
+            return sidecart.wait_back(c, timeout)
+
+    def test_the_st_is_back_when_the_runner_is_idle_and_meminfo_answers(self):
+        c = Back([BUSY, BUSY, LOST], [{"basepage": 0xFC0000}])
+        seconds, m = self.wait(c)
+        self.assertEqual(m, {"basepage": 0xFC0000})
+        self.assertGreaterEqual(seconds, 0)
+        self.assertEqual(c.asked, 1)          # meminfo is a command to the ST: not sent while the runner is busy
+
+    def test_an_idle_runner_whose_st_does_not_answer_is_not_back_yet(self):
+        c = Back([LOST], [NO_ANSWER, NO_ANSWER, {"basepage": 0xFC0000}])
+        seconds, m = self.wait(c)
+        self.assertEqual(m["basepage"], 0xFC0000)
+        self.assertEqual(c.asked, 3)
+
+    def test_an_inactive_runner_is_not_back(self):
+        c = Back([{"active": False, "busy": False}], [{"basepage": 0xFC0000}])
+        self.assertIsNone(self.wait(c, timeout=0.02))
+        self.assertEqual(c.asked, 0)
+
+    def test_none_when_the_st_never_answers(self):
+        self.assertIsNone(self.wait(Back([LOST], [NO_ANSWER]), timeout=0.02))
+
 
 if __name__ == "__main__":
     unittest.main()

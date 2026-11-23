@@ -6,11 +6,16 @@ ending with "P end lines=<n> sum=$<hex>" so a lost or changed byte is detected. 
 docs/superpowers/specs/2026-11-23-stprobe-design.md. Output is JSON Lines like the other workers.
 
 Usage:
-  stprobe.py [--host H] run [--level 1|2] [--midi S] [--screenshot] [--drive C] [--timeout S]
+  stprobe.py [--host H] run [--level 1|2] [--midi S] [--screenshot] [--drive C] [--timeout S] [--rom]
         DevOps with its runner active. Loads EmuTOS first when the ST runs ROM TOS (programs crash
         under the TOS 1.00 runner), uploads STPROBE.TOS when its size differs, runs it with the debug
         stream open, takes the report file when it checks out (else the debug copy), adds the
         cartridge's own status, stores the result and shows it.
+        --rom probes the OS the ST is running and starts no EmuTOS: STPROBE writes no file to the
+        card (under the TOS 1.00 runner the call after a card-file write crashes), the report comes
+        over the debug stream alone, and STPROBE ends with a cold reset of the ST (R=1) because its
+        return to DevOps crashes there. The worker then waits (--back S, default 120) until the
+        runner is idle and the ST answers again. No --screenshot in this mode: it is a card file.
   stprobe.py import FILE [--source NAME]        a report written in studio mode, by hand or in Hatari
   stprobe.py [--host H] pull [REMOTE] [--source NAME]
         fetch a report from the card through DevOps or the File Manager (default /STPROBE.TXT,
@@ -23,11 +28,14 @@ Usage:
 
 Store: $ATARI_HOME/probes/<UTC stamp>-<source>.json (raw lines, keys, meta), screenshots beside as PNG.
 Exit codes: 0 ok; 1 report damaged or incomplete; 2 device unreachable; 3 the API or runner refused;
-4 bad arguments or tool missing; 5 the probe failed on the ST; 6 timeout.
+4 bad arguments or tool missing; 5 the probe failed on the ST; 6 timeout, a program the runner lost, or
+(--rom) an ST that did not come back after its reset; 7 a worker error (the run log has the traceback).
 
 Gaps / not covered: the run path depends on DevOps's runner and GEMDRIVE on drive --drive (C by default);
 EmuTOS replaces the running OS for a runner probe, so os.* and vec.* describe EmuTOS there (rom.* still
-reads the ROM); only studio mode or Hatari probe a real TOS as the running OS.
+reads the ROM); studio mode, Hatari and run --rom probe a real TOS as the running OS. run --rom is proven
+against a scripted cartridge only (test_stprobe.RunModeTest); STPROBE's R=1 ending is proven in Hatari on
+TOS 1.04; whether the DevOps runner takes programs again after that reset on the real ST is not yet observed.
 """
 import binascii
 import glob
@@ -688,10 +696,16 @@ def cart_status(c):
     return out
 
 
-def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOOL_LOCAL, client=None):
+RESET_LOST = ("STPROBE restarted the ST as asked, but the ST did not come back within {wait:g} s: no idle runner "
+              "that answers. Press U at the DevOps setup menu if it is waiting there; otherwise switch the ST's "
+              "power off and on. The report is saved")
+
+
+def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOOL_LOCAL, client=None, rom=False,
+            back_wait=120):
     """Run STPROBE through the DevOps runner. Every run keeps a log in <store>/logs (see RunLog), named by a
     probe_log event before anything else happens; a worker error is caught, kept there with its traceback, and
-    returns 7."""
+    returns 7. rom: probe the running OS with no EmuTOS, no card file and a cold reset at the end (see _run)."""
     global _RUNLOG
     import sidecart
     log = RunLog(os.path.join(store, "logs", time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-run.jsonl"))
@@ -700,13 +714,13 @@ def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOO
         with open(tool_local, "rb") as f:
             tool_sha = hashlib.sha256(f.read()).hexdigest()
     log.write("start", host=host, level=level, midi=midi, screenshot=shot, drive=drive, timeout=timeout,
-              tool=tool_local, tool_sha256=tool_sha, argv=sys.argv, python=sys.version.split()[0])
+              rom=rom, back_wait=back_wait, tool=tool_local, tool_sha256=tool_sha, argv=sys.argv, python=sys.version.split()[0])
     _RUNLOG, sidecart.SINK = log, (lambda rec: log.write("event", event=rec))
     rc = None
     try:
         emit("probe_log", path=log.path)
         rc = _run(LoggedClient(client or sidecart.Client(host), log), log, host, level, midi, shot, drive, timeout,
-                  store, tool_local)
+                  store, tool_local, rom, back_wait)
         return rc
     except Exception as e:
         log.write("traceback", text=traceback.format_exc())
@@ -720,10 +734,19 @@ def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOO
         log.close()
 
 
-def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
+def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom=False, back_wait=120):
+    """rom: what was seen on the real 1040ST (TOS 1.00, md-devops v1.1.0) on 2026-11-23 decides this mode. Under
+    the ROM TOS runner STPROBE runs and its report arrives intact over the debug stream, but the GEMDOS call
+    after a card-file write crashes (10 bombs), and with no file its return to DevOps crashes (9 bombs). So the
+    ST gets O= (no file), no S=, and R=1: STPROBE resets the ST itself after its last trace marker, "reset".
+    That marker, not an exit code, is the expected end; then the worker waits for the ST to answer again."""
     import sidecart
     from sidecart import ApiError
     drive = (drive or "C").upper()[:1]
+    if rom and shot:
+        emit("error", where="args", error="no screenshot with --rom: it is a file the ST writes to the card, and under "
+             "the ROM TOS runner the call after a card-file write crashes; run without --rom for one")
+        return 4
     try:
         before = c.runner()
     except ApiError as e:
@@ -740,22 +763,24 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
     except FileNotFoundError as e:
         emit("error", where="tool", error=str(e))
         return 4
-    if not sidecart.ensure_emutos(c):
-        emit("error", where="emutos", error="the ST runs ROM TOS and EmuTOS could not be started (programs crash under the TOS 1.00 runner)")
-        return 3
-    for rel in (REPORT_REMOTE, SHOT_REMOTE):
-        try:
-            c.rm(rel)
-        except ApiError as e:
-            if e.status != 404:
-                emit("log", text=f"could not remove the old {rel}: {e}")
-
     def st_path(rel):
         return f"{drive}:" + rel.replace("/", "\\")
 
-    cmdline = f"L={level} M={midi} K=0 D=1 O={st_path(REPORT_REMOTE)} B={st_path(tool)}"
-    if shot:
-        cmdline += f" S={st_path(SHOT_REMOTE)}"
+    if rom:
+        cmdline = f"L={level} M={midi} K=0 D=1 O= B={st_path(tool)} R=1"
+    else:
+        if not sidecart.ensure_emutos(c):
+            emit("error", where="emutos", error="the ST runs ROM TOS and EmuTOS could not be started (programs crash under the TOS 1.00 runner)")
+            return 3
+        for rel in (REPORT_REMOTE, SHOT_REMOTE):
+            try:
+                c.rm(rel)
+            except ApiError as e:
+                if e.status != 404:
+                    emit("log", text=f"could not remove the old {rel}: {e}")
+        cmdline = f"L={level} M={midi} K=0 D=1 O={st_path(REPORT_REMOTE)} B={st_path(tool)}"
+        if shot:
+            cmdline += f" S={st_path(SHOT_REMOTE)}"
     tail = sidecart.DebugTail(c.host)
     tail.start()
     tail.opened.wait(10)
@@ -778,21 +803,34 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
             if m and m.group(1) == "step":
                 emit("probe_step", step=m.group(2))
 
-    r = sidecart.wait_exit(c, before, started, timeout, tick)
+    def resetting():
+        return rom and any(t.split(" ")[0] == "reset" for t in trace_lines(lines))
+
+    r = sidecart.wait_exit(c, before, started, timeout, tick, stop=resetting)
     for _ in range(15):          # debug bytes trail the exit code by up to a few seconds
         time.sleep(0.2)
         tick()
+    reset = None
+    if resetting():
+        # the ST is restarting: its memory is gone, so there is no basepage to free and no report file to fetch
+        emit("log", text=f"STPROBE sent its report and is restarting the ST; waiting up to {back_wait:g} s for it")
+        back = sidecart.wait_back(c, back_wait, tick)
+        reset = {"back_s": back[0] if back else None, "meminfo": back[1] if back else None, "waited_s": back_wait}
+        emit("probe_reset", back=bool(back), seconds=reset["back_s"], meminfo=reset["meminfo"])
     tail.stop()
     tick()
-    sidecart.finish(c)
-    exit_code = r.get("last_exit_code") if r else None
     file_text = None
-    try:
-        file_text = c.get(REPORT_REMOTE).decode("latin-1")
-    except ApiError as e:
-        emit("log", text=f"report file {REPORT_REMOTE}: {e}")
+    if reset is None:
+        sidecart.finish(c)
+        if not rom:
+            try:
+                file_text = c.get(REPORT_REMOTE).decode("latin-1")
+            except ApiError as e:
+                emit("log", text=f"report file {REPORT_REMOTE}: {e}")
+    exit_code = r.get("last_exit_code") if r else None
     choice = choose_copy(file_text, "\n".join(lines))
     meta = {"source": "runner", "host": host, "drive": drive, "cmdline": cmdline, "transport": choice["transport"],
+            "mode": "rom" if rom else "emutos", "reset": reset,
             "damaged": choice["damaged"], "exit_code": exit_code, "elapsed_s": round(time.time() - started, 1),
             "taken_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cartridge": cart_status(c),
             "debug_lines": len(lines), "file_bytes": len(file_text) if file_text else 0, "log": log.path}
@@ -812,6 +850,11 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
     _saved(path, load(path))
     if trace:
         emit("probe_trace", lines=trace)
+    if reset is not None:
+        if reset["back_s"] is None:
+            emit("error", where="reset", error=RESET_LOST.format(wait=back_wait))
+            return 6
+        return 1 if choice["damaged"] else 0
     if r is None:
         emit("error", where="exec", error=exit_missing(timeout, trace))
         return 6
@@ -851,7 +894,9 @@ def main(argv):
             if level not in (1, 2) or not 0 <= midi <= 60:
                 emit("error", error="--level is 1 or 2, --midi 0 to 60 seconds")
                 return 4
-            return cmd_run(host, level, midi, "--screenshot" in rest, drive, timeout)
+            back_wait = float(_opt(rest, "--back", "120"))
+            return cmd_run(host, level, midi, "--screenshot" in rest, drive, timeout, rom="--rom" in rest,
+                           back_wait=back_wait)
         if verb == "import" and rest:
             source = _opt(rest, "--source", "import")
             return cmd_import(os.path.abspath(rest[0]), source)

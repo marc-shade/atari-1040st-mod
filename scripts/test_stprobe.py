@@ -6,8 +6,10 @@ import json
 import os
 import struct
 import tempfile
+import threading
 import unittest
 import zlib
+from unittest import mock
 
 import stprobe
 
@@ -387,6 +389,151 @@ class RunLogTest(unittest.TestCase):
             recs = read_log(path)
             self.assertEqual([r["method"] for r in recs if r["log"] == "call"], ["runner"])
             self.assertTrue(any(r["log"] == "event" and r["event"]["ev"] == "error" for r in recs))
+
+
+class ScriptClient:
+    """Stands in for sidecart.Client for a whole run: each method answers from its list in turn (the last answer
+    repeats), an Exception in the list is raised, and the calls are kept. A method the script does not name is
+    one the run must not call: the AttributeError ends the run with 7."""
+    host = "192.0.2.10"
+
+    def __init__(self, script):
+        self.script = {k: list(v) if isinstance(v, list) else [v] for k, v in script.items()}
+        self.calls = []
+
+    def __getattr__(self, name):
+        if name in ("script", "calls") or name not in self.script:
+            raise AttributeError(name)
+        def call(*args, **kw):
+            self.calls.append((name, args))
+            seq = self.script[name]
+            a = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(a, Exception):
+                raise a
+            return a
+        return call
+
+    def named(self, name):
+        return [args for n, args in self.calls if n == name]
+
+
+class FakeTail:
+    """Stands in for sidecart.DebugTail: hands out the batches of debug lines, one per take()."""
+    feed = []
+
+    def __init__(self, host):
+        self.opened = threading.Event()
+        self.opened.set()
+        self.error = None
+        self.batches = [list(b) for b in FakeTail.feed]
+
+    def start(self):
+        pass
+
+    def stop(self):
+        pass
+
+    def take(self):
+        return self.batches.pop(0) if self.batches else []
+
+
+IDLE = {"active": True, "busy": False, "last_command": None, "last_exit_code": None, "last_finished_at_ms": None}
+LOADED = {"active": True, "busy": False, "last_command": "PEXEC_LOAD", "last_exit_code": None, "last_finished_at_ms": 500}
+BUSY = {"active": True, "busy": True, "last_command": "PEXEC_EXEC", "last_exit_code": None, "last_finished_at_ms": None}
+GONE = {"active": True, "busy": False, "last_command": "PEXEC_EXEC", "last_exit_code": None, "last_finished_at_ms": None}
+DONE = {"active": True, "busy": False, "last_command": "PEXEC_EXEC", "last_exit_code": 0, "last_finished_at_ms": 900}
+ROM = {"basepage": 0xFC0000, "membottom": 0xA000}
+REPORT = finish(SAMPLE).splitlines()
+
+
+class RunModeTest(unittest.TestCase):
+    """cmd_run end to end against a scripted cartridge: which command line the ST gets and what is expected back."""
+
+    def run_probe(self, script, feed, shot=False, **kw):
+        import sidecart
+        self.client = ScriptClient(script)
+        FakeTail.feed = feed
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as d:
+            tool = os.path.join(d, "STPROBE.TOS")
+            with open(tool, "wb") as f:
+                f.write(b"x" * 100)
+            with mock.patch.object(sidecart, "DebugTail", FakeTail), mock.patch.object(sidecart.time, "sleep", lambda s: None), \
+                    contextlib.redirect_stdout(out):
+                rc = stprobe.cmd_run("192.0.2.10", 2, 2, shot, "C", 30, store=os.path.join(d, "store"), tool_local=tool,
+                                     client=self.client, **kw)
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            saved = [e for e in events if e["ev"] == "probe_saved"]
+            doc = stprobe.load(saved[0]["path"]) if saved else None
+        return rc, events, doc
+
+    def script(self, runner, **more):
+        base = {"runner": runner, "ls": {"entries": [{"name": "STPROBE.TOS", "size": 100, "is_dir": False}]},
+                "load": (200, {"basepage": 0x1A000}), "exec_": (202, {}), "meminfo": ROM, "req": (200, {})}
+        return {**base, **more}
+
+    def test_rom_mode_asks_for_no_file_and_a_reset_and_waits_for_the_st_to_return(self):
+        # no get, rm or unload in the script: a report file fetched, or a basepage freed on a restarted ST, ends in 7
+        rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY, BUSY, BUSY, GONE]),
+                                         [REPORT + ["T report.done 0", "T exit 0", "T reset 0"]], rom=True)
+        self.assertEqual(rc, 0, events)
+        loads = self.client.named("load")
+        self.assertEqual([a[0] for a in loads], ["/TOOLS/STPROBE.TOS"])          # EmuTOS was not started
+        words = loads[0][1].split(" ")
+        self.assertIn("R=1", words)
+        self.assertIn("O=", words)                                                # no report file on the card
+        self.assertIn("D=1", words)
+        self.assertFalse([w for w in words if w.startswith("S=")])
+        self.assertEqual(doc["meta"]["mode"], "rom")
+        self.assertEqual(doc["meta"]["transport"], "debug")
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["meta"]["reset"]["meminfo"], ROM)
+        self.assertIsNotNone(doc["meta"]["reset"]["back_s"])
+        back = [e for e in events if e["ev"] == "probe_reset"]
+        self.assertEqual(len(back), 1)
+        self.assertTrue(back[0]["back"])
+        self.assertFalse([e for e in events if e["ev"] == "error"])
+
+    def test_rom_mode_says_so_when_the_st_does_not_return(self):
+        rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY]),
+                                         [REPORT + ["T exit 0", "T reset 0"]], rom=True, back_wait=0.02)
+        self.assertEqual(rc, 6)
+        self.assertTrue(doc["ok"])                                                # the report is kept all the same
+        self.assertIsNone(doc["meta"]["reset"]["back_s"])
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertEqual(err["where"], "reset")
+        self.assertIn("did not come back", err["error"])
+        self.assertIn("power", err["error"])
+
+    def test_rom_mode_without_the_reset_marker_is_a_lost_program(self):
+        # a crash, not the reset that was asked for: handled like any lost program, basepage freed as before
+        rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY, GONE], unload=(200, {"basepage": None})),
+                                         [REPORT + ["T exit 0"]], rom=True)
+        self.assertEqual(rc, 6)
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertEqual(err["where"], "exec")
+        self.assertIn('last trace marker was "exit 0"', err["error"])
+        self.assertFalse([e for e in events if e["ev"] == "probe_reset"])
+
+    def test_rom_mode_refuses_a_screenshot(self):
+        rc, events, doc = self.run_probe(self.script([IDLE]), [], shot=True, rom=True)
+        self.assertEqual(rc, 4)
+        self.assertIn("screenshot", [e for e in events if e["ev"] == "error"][-1]["error"])
+        self.assertEqual(self.client.named("load"), [])
+
+    def test_the_default_run_asks_for_the_report_file_and_returns_normally(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, rm=(200, {}), unload=(200, {"basepage": None}),
+                        get=finish(SAMPLE).encode("latin-1")),
+            [REPORT + ["T exit 0"]])
+        self.assertEqual(rc, 0, events)
+        words = self.client.named("load")[0][1].split(" ")
+        self.assertIn("O=C:\\TOOLS\\STPROBE.TXT", words)
+        self.assertNotIn("R=1", words)
+        self.assertEqual(doc["meta"]["transport"], "file")
+        self.assertEqual(doc["meta"]["mode"], "emutos")
+        self.assertEqual(len(self.client.named("unload")), 1)
 
 
 if __name__ == "__main__":
