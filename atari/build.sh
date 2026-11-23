@@ -37,8 +37,15 @@ $CC $CFLAGS -c "$here/crt0.S" -o "$obj/crt0.o"
 # proven; they carry the same latent risk.
 trap_safe=" stprobe "
 
+# A program named here starts by moving its supervisor stack into its own bss (crt0.S, OWN_SSTACK): TOS 1.00
+# hands every program the top of its boot stack, which a caller inside TOS's boot (the DevOps runner) is still
+# using. It links its own build of crt0; the other programs keep the plain one and stay byte-identical.
+own_sstack=" stprobe "
+$CC $CFLAGS -DOWN_SSTACK -c "$here/crt0.S" -o "$obj/own_sstack_crt0.o"
+
 build_one() {
-  local src=$1 name=$2 extra=() cflags=$CFLAGS
+  local src=$1 name=$2 extra=() cflags=$CFLAGS crt0="$obj/crt0.o"
+  [[ "$own_sstack" == *" $src "* ]] && crt0="$obj/own_sstack_crt0.o"
   [[ "$trap_safe" == *" $src "* ]] && cflags="$CFLAGS -fcall-used-d2 -fcall-used-a2"
   $CC $cflags -c "$here/$src.c" -o "$obj/$src.o"
   if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
@@ -50,8 +57,8 @@ build_one() {
     $CC $CFLAGS -c "$here/${src}_sys.S" -o "$obj/${src}_sys.o"
     extra=("$obj/${src}_sys.o")
   fi
-  $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$obj/crt0.o" "$obj/$src.o" "${extra[@]}"
-  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$obj/crt0.o" "$obj/$src.o" "${extra[@]}"
+  $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
+  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
   $OBJCOPY -O binary "$obj/$src.elf" "$obj/$src.bin"
   $OBJCOPY -O binary "$obj/${src}2.elf" "$obj/${src}2.bin"
   if ! cmp -s "$obj/$src.bin" "$obj/${src}2.bin"; then

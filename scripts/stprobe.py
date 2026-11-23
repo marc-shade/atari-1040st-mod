@@ -596,6 +596,9 @@ def summarize(doc, roms=None):
         cookies = [k(x) for x in sorted(keys, key=lambda s: (len(s), s)) if x.startswith("sys.cookie.")]
         out.append(f"  cookie jar: {', '.join(cookies) if cookies else 'none'} ({k('sys.cookies', '0')})")
         k("sys.hz_200"); k("sys.frclock"); k("sys.sshiftmd")
+        if "sys.ssp_start" in keys:
+            # TOS 1.00 answers $00004DB8 here, the top of its own boot stack (see crt0.S, OWN_SSTACK)
+            out.append(f"  supervisor stack at start {k('sys.ssp_start')}, moved to its own at {k('sys.ssp_own', '?')}")
     if "crash.record" in keys:
         out.extend(_crash_lines(k, keys))
     hooks = [x for x in sorted(keys) if x.startswith("vec.") or x.startswith("vblq.")]

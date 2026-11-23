@@ -64,6 +64,8 @@ extern i32 sv_readable(i32 addr, i32 word);
 extern i32 sv_cputype(void);
 extern i32 sv_loops(i32 ticks);
 extern i32 sv_coldreset(void);
+extern u32 _ssp_start;                  /* crt0.S, OWN_SSTACK */
+extern u8 _sstack_top[];
 extern i32 sv_copykb(void *src, void *dst, i32 ticks);
 extern void dbg_putc(i32 c);
 
@@ -531,6 +533,8 @@ static void sec_sys(void)
     kv_dec("sys.sshiftmd", sv_w[2]);
     kv_dec("sys.seekrate", sv_w[3]);
     kv_hex("sys.shell_p", sv_l[4], 8);
+    kv_hex("sys.ssp_start", _ssp_start, 8);         /* the supervisor stack TOS started us with (crt0.S) */
+    kv_hex("sys.ssp_own", (u32)_sstack_top, 8);     /* ours, in bss: where it has been since the first instructions */
     kv_dec("sys.hz_200", sv_l[7]);
     kv_dec("sys.frclock", sv_l[8]);
     kv_dec("sys.cookies", ncookies);

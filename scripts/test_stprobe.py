@@ -209,6 +209,13 @@ class SummaryTest(unittest.TestCase):
         doc = {"ok": True, "keys": {"speed.card_kbps": "41"}, "meta": {}}
         self.assertIn("card read 41 KB/s", "\n".join(stprobe.summarize(doc)))
 
+    def test_supervisor_stack_at_start_is_named(self):
+        # TOS 1.00 starts programs on the top of its boot stack ($4DB8); STPROBE reports that and where it moved to
+        doc = {"ok": True, "keys": {"sys.nflops": "1", "sys.ssp_start": "$00004DB8", "sys.ssp_own": "$0000F9DA"}, "meta": {}}
+        text = "\n".join(stprobe.summarize(doc))
+        self.assertIn("supervisor stack at start $00004DB8, moved to its own at $0000F9DA", text)
+        self.assertNotIn("Other keys", text)
+
 
 class CrashRecordTest(unittest.TestCase):
     """TOS's record of its last crash at $380, as STPROBE reports it, decoded by summarize."""

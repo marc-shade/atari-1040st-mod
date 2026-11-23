@@ -9,6 +9,25 @@
         .globl  _start
 _start:
         move.l  4(%sp),%a5              | basepage
+#ifdef OWN_SSTACK
+        | First of all, give this process a supervisor stack of its own. TOS 1.00 starts every program with
+        | the supervisor stack at $4DB8, the top of the stack TOS's boot code runs on. A caller that started
+        | us from there (a cartridge's init routine: the SidecarTridge DevOps runner) has its frames just
+        | below, and our interrupts and system calls would overwrite them: the caller then resumes on garbage
+        | when we return (bombs on the real 1040ST, 2026-11-23; test_stprobe_hatari.sh case tos100-cart).
+        | Super(0) enters supervisor mode on the user stack; Super(stack) leaves it again and sets the
+        | supervisor stack. What stays exposed is the time up to the first trap, a few instructions.
+        clr.l   -(%sp)
+        move.w  #0x20,-(%sp)            | Super(0): d0 = the supervisor stack TOS gave us
+        trap    #1
+        addq.l  #6,%sp
+        lea     _ssp_start(%pc),%a0
+        move.l  %d0,(%a0)
+        pea     _sstack_top(%pc)
+        move.w  #0x20,-(%sp)            | Super(stack): user mode again, supervisor stack in our bss
+        trap    #1
+        addq.l  #6,%sp
+#endif
         move.l  #0x100,%d0
         add.l   12(%a5),%d0             | p_tlen
         add.l   20(%a5),%d0             | p_dlen
@@ -341,3 +360,12 @@ __modsi3:
         .balign 4
 _stack: .space  8192
 _stack_top:
+#ifdef OWN_SSTACK
+        .globl  _ssp_start              | long: the supervisor stack pointer this process was started with
+_ssp_start:
+        .space  4
+        .globl  _sstack_top             | the top of our own supervisor stack
+_sstack:
+        .space  4096
+_sstack_top:
+#endif

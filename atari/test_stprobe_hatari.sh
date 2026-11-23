@@ -1,13 +1,15 @@
 #!/bin/bash
-# Build STPROBE.TOS and run it in Hatari (a 1 MB ST) four ways, then check every report:
+# Build STPROBE.TOS and run it in Hatari (a 1 MB ST) six ways, then check every report:
 #   emutos-args  EmuTOS, GEMDOS drive C:, started by RUNARGS.TOS with a full command line (level 2,
 #                report file, screenshot, card read test), a pattern disk in drive A:
 #   emutos-l1    the same at level 1: no guarded probes, no floppy read
 #   tos104       TOS 1.04, autostarted from C: with an empty command line (the studio-menu defaults)
 #   tos100       this ST's own TOS 1.00 dump, from the AUTO folder of a boot floppy (Hatari refuses
 #                GEMDOS drive + autostart below TOS 1.04), report written to the floppy
-#   tos104-reset TOS 1.04 with R=1: the probe must write its report and then cold-reset the ST itself (the way out
-#                under the DevOps runner on TOS 1.00, where a probe that returns crashes the ST)
+#   tos104-reset TOS 1.04 with R=1: the probe must write its report and then cold-reset the ST itself
+#   tos100-cart  this ST's TOS 1.00 again, the probe started the way the DevOps runner starts one: from a cartridge's
+#                init routine, in supervisor mode on TOS's boot stack (supcart.S). TOS 1.00 gives the program that
+#                same stack for its interrupts and system calls, so the caller's frames must come back unchanged
 #   test_stprobe_hatari.sh [WORKDIR]      reports and logs stay in WORKDIR (default $ATARI_HOME/build/stprobe-test)
 # Needs hatari, mtools (via scripts/stdisk.py) and the ROM images in $ATARI_HOME/roms.
 #
@@ -53,6 +55,8 @@ hatari_run() {   # NAME TOS [hatari args...]
       > "$work/$name-reset.ini"
     cat "$work/$name-stop.ini" >> "$work/$name-reset.ini"
   fi
+  # EXTRA_INI=<file>: more debugger lines for this run (the cartridge case's two stops)
+  [ -n "${EXTRA_INI:-}" ] && cat "$EXTRA_INI" >> "$work/$name.ini"
   HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
     --tos "$tos" --machine st --memsize 1 --monitor rgb \
     --fast-forward on --fastfdc on --fast-boot on --sound off --statusbar off \
@@ -89,6 +93,22 @@ cp "$probe" "$work/tools/STPROBE.PRG"
 py add "$img" "$work/tools/STPROBE.PRG" --to /AUTO
 hatari_run tos100 "$tos100" --disk-a "$img"
 py extract "$img" --out "$work/disk-tos100"
+
+# tos100-cart: the probe inside a test cartridge, started from its init routine. At the Pexec that starts the
+# probe and at the instruction after it, the run keeps the registers and the memory that holds TOS's boot stack.
+cart="$work/supcart"
+m68k-linux-gnu-gcc -m68000 "-DPRG=\"$probe\"" '-DCMDLINE="L=2 M=1 K=0 D=1 O="' -c "$here/supcart.S" -o "$cart.o" \
+  && m68k-linux-gnu-ld -Ttext=0xFA0000 -e init -o "$cart.elf" "$cart.o" \
+  && m68k-linux-gnu-objcopy -O binary "$cart.elf" "$cart.img" || { echo "FAIL build supcart"; exit 2; }
+truncate -s 131072 "$cart.img"
+: > "$work/tos100-cart-extra.ini"
+for s in before_exec back; do
+  addr=$(m68k-linux-gnu-nm "$cart.elf" | awk -v s="$s" '$3 == s { print substr($1, 3) }')
+  # the 68000 ignores an address's top byte, and TOS jumps to the init routine with the header's flag byte in it
+  printf 'b pc & $ffffff = $%s :trace :file %s\n' "$addr" "$work/tos100-cart-$s.ini" >> "$work/tos100-cart-extra.ini"
+  printf 'r\nsavebin %s $4000 $1000\n' "$work/tos100-cart-$s.bin" > "$work/tos100-cart-$s.ini"
+done
+EXTRA_INI="$work/tos100-cart-extra.ini" hatari_run tos100-cart "$tos100" --cartridge "$cart.img"
 
 /usr/bin/python3 -I - "$root/scripts" "$work" "$tos104" "$tos100" <<'EOF'
 import binascii, os, struct, sys
@@ -208,6 +228,52 @@ for name, (path, rom, level) in cases.items():
         print(f"FAIL {name} ({path}): " + "; ".join(problems))
     else:
         print(f"PASS {name}: {len(k)} keys, {len(rep['raw'])} lines, end line checks out")
-print(f"stprobe hatari tests: {len(cases) - fails} pass, {fails} fail")
+
+# tos100-cart writes no report (no disk that early in TOS's boot); what counts is the caller's stack. The run kept
+# memory $4000-$4FFF at the Pexec that starts the probe (before_exec) and at the instruction after it (back).
+# TOS 1.00's boot stack tops out at $4DB8 and the cartridge's init routine runs on it. The caller's frames reach
+# from its 16 bytes of Pexec arguments up to the top. The top 8 bytes are TOS's to reuse at every program start,
+# whatever the program does: it starts programs with all interrupts allowed, so the first instruction takes a
+# horizontal blank interrupt (a 6-byte frame), and TOS's handler for it saves one word (seen at $FC061E).
+import re
+name, problems = "tos100-cart", []
+BOOT_STACK_TOP, DUMP_BASE = 0x4DB8, 0x4000
+def dump(mark):
+    try:
+        return open(os.path.join(work, f"{name}-{mark}.bin"), "rb").read()
+    except OSError:
+        return None
+before, back = dump("before_exec"), dump("back")
+try:
+    sps = re.findall(r"\bA7 ([0-9A-F]{8})", open(os.path.join(work, name + ".out"), errors="replace").read())
+except OSError:
+    sps = []
+if before is None or not sps:
+    problems.append("the cartridge never started the probe")
+elif back is None:
+    problems.append("the probe did not return to the cartridge")
+else:
+    lo, hi = int(sps[0], 16) + 16, BOOT_STACK_TOP - 8
+    changed = [a for a in range(lo, hi) if before[a - DUMP_BASE] != back[a - DUMP_BASE]]
+    if not (DUMP_BASE < lo < hi):
+        problems.append(f"the cartridge's stack pointer ${sps[0]} is not on TOS 1.00's boot stack")
+    elif changed:
+        problems.append(f"{len(changed)} bytes of the caller's stack changed while the probe ran "
+                        f"(${changed[0]:04X} to ${changed[-1]:04X}, watched ${lo:04X} to ${hi - 1:04X})")
+try:
+    rec = open(os.path.join(work, f"{name}-crash.bin"), "rb").read()
+except OSError:
+    rec = b""
+if len(rec) != 0x6c:
+    problems.append("no dump of the crash record at $380")
+elif rec[:4] == b"\x12\x34\x56\x78":
+    problems.append(f"TOS recorded a crash: exception {rec[0x44]}, stack {rec[0x4c:0x6c].hex()}")
+if problems:
+    fails += 1
+    print(f"FAIL {name}: " + "; ".join(problems))
+else:
+    print(f"PASS {name}: the probe returned and the caller's stack (${lo:04X} to ${hi - 1:04X}) is unchanged")
+total = len(cases) + 1
+print(f"stprobe hatari tests: {total - fails} pass, {fails} fail")
 sys.exit(1 if fails else 0)
 EOF
