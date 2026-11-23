@@ -125,6 +125,12 @@ Store: `$ATARI_HOME/probes/<UTC stamp>-<source>.json`, holding the raw lines, th
 `meta` (source, time, transport, damaged, last step, exit code, cartridge status). Screenshots go next to
 it as PNG.
 
+- Every run stores DevOps's hook state (`GET /runner/adv`: installed, `vbl` or `etv_timer`) in the report's
+  `meta.hook`. A run that loses the ST (no exit code, a lost program, no return after `R=1`) or cannot start
+  EmuTOS asks once through `POST /runner/adv/meminfo`, which the ST answers from inside that interrupt; the
+  answer goes into `meta.alive` and the error text. Not known: whether the hook is still in its vector after a
+  given crash, so "no answer" does not prove the ST is dead.
+
 ## Tests
 
 - `scripts/test_stprobe.py` (unittest): parsing, the end-line check, damage detection, diff rules,

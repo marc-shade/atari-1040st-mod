@@ -473,6 +473,24 @@ def exit_lost(trace):
     return f"{sidecart.LOST}; {marker}; what arrived is saved"
 
 
+def hook_alive(c):
+    """Ask the ST from inside DevOps's interrupt hook. It answers while the runner's own loop does not (a program
+    hangs or loops, TOS shows bombs), as long as the ST still runs interrupts and the hook is still in its vector.
+    {"hook": True, "detail": <meminfo>} or {"hook": False, "detail": <why>}."""
+    from sidecart import ApiError
+    try:
+        return {"hook": True, "detail": c.adv_meminfo()}
+    except ApiError as e:
+        return {"hook": False, "detail": str(e)}
+
+
+def alive_text(alive):
+    if alive["hook"]:
+        return ("the ST still answers from DevOps's interrupt hook: its interrupts run, the runner's own loop "
+                "does not")
+    return f"the ST does not answer from DevOps's interrupt hook either ({alive['detail']})"
+
+
 def _kb(v):
     n = _num(v) if isinstance(v, str) else v
     return f"{int(n) // 1024} KB" if n is not None else "?"
@@ -763,6 +781,10 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
         emit("error", where="runner", error="runner busy: another command is in flight on the Atari")
         return 3
     try:
+        hook = c.adv()           # which interrupt DevOps's hook sits on (vbl or etv_timer): kept with the report
+    except ApiError as e:
+        hook = {"error": str(e)}
+    try:
         tool = sidecart.ensure_tool(c, tool_local, TOOL_REMOTE)
     except FileNotFoundError as e:
         emit("error", where="tool", error=str(e))
@@ -774,7 +796,8 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
         cmdline = f"L={level} M={midi} K=0 D=1 O= B={st_path(tool)} R=1"
     else:
         if not sidecart.ensure_emutos(c):
-            emit("error", where="emutos", error="the ST runs ROM TOS and EmuTOS could not be started (programs crash under the TOS 1.00 runner)")
+            emit("error", where="emutos", error="the ST runs ROM TOS and EmuTOS could not be started (programs crash "
+                 "under the TOS 1.00 runner); " + alive_text(hook_alive(c)), hook=hook)
             return 3
         for rel in (REPORT_REMOTE, SHOT_REMOTE):
             try:
@@ -832,9 +855,12 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
             except ApiError as e:
                 emit("log", text=f"report file {REPORT_REMOTE}: {e}")
     exit_code = r.get("last_exit_code") if r else None
+    # a run that lost the ST: one question through the interrupt hook tells a hung foreground from a dead machine
+    lost = reset["back_s"] is None if reset is not None else (r is None or bool(r.get("lost")))
+    alive = hook_alive(c) if lost else None
     choice = choose_copy(file_text, "\n".join(lines))
     meta = {"source": "runner", "host": host, "drive": drive, "cmdline": cmdline, "transport": choice["transport"],
-            "mode": "rom" if rom else "emutos", "reset": reset,
+            "mode": "rom" if rom else "emutos", "reset": reset, "hook": hook, "alive": alive,
             "damaged": choice["damaged"], "exit_code": exit_code, "elapsed_s": round(time.time() - started, 1),
             "taken_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cartridge": cart_status(c),
             "debug_lines": len(lines), "file_bytes": len(file_text) if file_text else 0, "log": log.path}
@@ -856,14 +882,14 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
         emit("probe_trace", lines=trace)
     if reset is not None:
         if reset["back_s"] is None:
-            emit("error", where="reset", error=RESET_LOST.format(wait=back_wait))
+            emit("error", where="reset", error=f"{RESET_LOST.format(wait=back_wait)}; {alive_text(alive)}")
             return 6
         return 1 if choice["damaged"] else 0
     if r is None:
-        emit("error", where="exec", error=exit_missing(timeout, trace))
+        emit("error", where="exec", error=f"{exit_missing(timeout, trace)}; {alive_text(alive)}")
         return 6
     if r.get("lost"):
-        emit("error", where="exec", error=exit_lost(trace))
+        emit("error", where="exec", error=f"{exit_lost(trace)}; {alive_text(alive)}")
         return 6
     if exit_code != 0:
         return 5

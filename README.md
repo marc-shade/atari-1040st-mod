@@ -119,7 +119,9 @@ when it is done, because on the 1040ST this was built for a program that returne
 crashed (Gaps has the cause and STPROBE's fix, which has not run on that ST yet). The worker then waits until the runner is idle and the ST answers again; on that 1040ST it did not
 (see Gaps), and the run ends with exit code 6 and the report saved. Every `probe run` keeps a log
 under `probes/logs` in the data folder: each call to the cartridge with its timing, every line the ST sent, and the
-traceback if the worker failed. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
+traceback if the worker failed. A run also records which interrupt DevOps's hook sits on (`vbl` or `etv_timer`), and
+when it loses the ST it asks once through that hook, so the error says whether the ST still runs interrupts or
+answers nothing at all. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
 line STPROBE marks each step of its way out, so a run that dies names the last step it reached.
 
 ## What is in this repository
@@ -143,7 +145,7 @@ public documentation and sources. The code here is an independent implementation
 ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
 folder, and TOS 1.00 started from a test cartridge the way the DevOps runner starts a program, where the caller's
 stack must come back unchanged; each run also checks that the probe left no crash record). `cd scripts && python3
--m unittest discover -p 'test_*.py'` runs 51 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
+-m unittest discover -p 'test_*.py'` runs 54 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
 logs, and a whole probe run in both modes against a scripted cartridge.
 
 ## Gaps / not covered

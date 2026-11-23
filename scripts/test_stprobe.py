@@ -450,6 +450,12 @@ BUSY = {"active": True, "busy": True, "last_command": "PEXEC_EXEC", "last_exit_c
 GONE = {"active": True, "busy": False, "last_command": "PEXEC_EXEC", "last_exit_code": None, "last_finished_at_ms": None}
 DONE = {"active": True, "busy": False, "last_command": "PEXEC_EXEC", "last_exit_code": 0, "last_finished_at_ms": 900}
 ROM = {"basepage": 0xFC0000, "membottom": 0xA000}
+HOOK = {"ok": True, "active": True, "installed": True, "hook_vector": "vbl"}
+
+
+def sidecart_error(status, code, message):
+    import sidecart
+    return sidecart.ApiError(status, code, message)
 REPORT = finish(SAMPLE).splitlines()
 
 
@@ -476,7 +482,8 @@ class RunModeTest(unittest.TestCase):
 
     def script(self, runner, **more):
         base = {"runner": runner, "ls": {"entries": [{"name": "STPROBE.TOS", "size": 100, "is_dir": False}]},
-                "load": (200, {"basepage": 0x1A000}), "exec_": (202, {}), "meminfo": ROM, "req": (200, {})}
+                "load": (200, {"basepage": 0x1A000}), "exec_": (202, {}), "meminfo": ROM, "req": (200, {}),
+                "adv": HOOK, "adv_meminfo": sidecart_error(504, "timeout", "the Atari did not answer")}
         return {**base, **more}
 
     def test_rom_mode_asks_for_no_file_and_a_reset_and_waits_for_the_st_to_return(self):
@@ -500,6 +507,32 @@ class RunModeTest(unittest.TestCase):
         self.assertEqual(len(back), 1)
         self.assertTrue(back[0]["back"])
         self.assertFalse([e for e in events if e["ev"] == "error"])
+        self.assertEqual(self.client.named("adv_meminfo"), [])                    # asked only when the ST is lost
+        self.assertIsNone(doc["meta"]["alive"])
+
+    def test_the_hook_vector_is_kept_with_the_report(self):
+        # DevOps's interrupt hook sits on vbl or etv_timer (a key at its setup menu flips it): each run records which
+        hook = dict(HOOK, hook_vector="etv_timer")
+        rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY, BUSY, BUSY, GONE], adv=hook),
+                                         [REPORT + ["T report.done 0", "T exit 0", "T reset 0"]], rom=True)
+        self.assertEqual(rc, 0, events)
+        self.assertEqual(doc["meta"]["hook"], hook)
+
+    def test_a_run_goes_on_when_the_hook_state_cannot_be_read(self):
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, BUSY, BUSY, GONE], adv=sidecart_error(404, "not_found", "no such route")),
+            [REPORT + ["T report.done 0", "T exit 0", "T reset 0"]], rom=True)
+        self.assertEqual(rc, 0, events)
+        self.assertIn("no such route", doc["meta"]["hook"]["error"])
+
+    def test_a_lost_program_says_when_the_st_still_answers_from_its_interrupt_hook(self):
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, GONE], unload=(200, {"basepage": None}), adv_meminfo=ROM),
+            [REPORT + ["T exit 0"]], rom=True)
+        self.assertEqual(rc, 6)
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertIn("still answers from DevOps's interrupt hook", err["error"])
+        self.assertEqual(doc["meta"]["alive"], {"hook": True, "detail": ROM})
 
     def test_rom_mode_says_so_when_the_st_does_not_return(self):
         rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY]),
@@ -511,6 +544,9 @@ class RunModeTest(unittest.TestCase):
         self.assertEqual(err["where"], "reset")
         self.assertIn("did not come back", err["error"])
         self.assertIn("power", err["error"])
+        self.assertIn("does not answer from DevOps's interrupt hook either", err["error"])
+        self.assertEqual(doc["meta"]["alive"]["hook"], False)
+        self.assertIn("did not answer", doc["meta"]["alive"]["detail"])
 
     def test_rom_mode_without_the_reset_marker_is_a_lost_program(self):
         # a crash, not the reset that was asked for: handled like any lost program, basepage freed as before
