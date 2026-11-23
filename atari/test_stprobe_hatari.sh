@@ -41,8 +41,8 @@ hatari_run() {   # NAME TOS [hatari args...]
     printf 'w $380 $12 $34 $56 $78\nw $3c4 $03 0 0 0\nw $3cc 0 $15 0 $0f $40 $4a $4a $79 $23 0 0 $0f $40 $4c\n' \
       > "$work/$name-plant.ini"
   fi
-  printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nquit 0\n' \
-    "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" > "$work/$name-stop.ini"
+  printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nsavebin %s $380 $6c\nquit 0\n' \
+    "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" "$work/$name-crash.bin" > "$work/$name-stop.ini"
   HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
     --tos "$tos" --machine st --memsize 1 --monitor rgb \
     --fast-forward on --fastfdc on --fast-boot on --sound off --statusbar off \
@@ -157,6 +157,20 @@ for name, (path, rom, level) in cases.items():
         want("PC $000F404C (RAM)" in "\n".join(stprobe.summarize(rep | {"meta": {}})), "summary of the planted record")
     else:
         want(k.get("crash.record") == "no", f"crash.record {k.get('crash.record')} after a cold boot")
+    # The report is written before the probe ends, so a crash on the way out would not show in it. TOS records a
+    # crash at $380; the run dumps that record when it stops, long after the probe has ended.
+    try:
+        rec = open(os.path.join(work, f"{name}-crash.bin"), "rb").read()
+    except OSError:
+        rec = b""
+    want(len(rec) == 0x6c, "no dump of the crash record at $380")
+    if len(rec) == 0x6c:
+        crashed = rec[:4] == b"\x12\x34\x56\x78"
+        if name == "emutos-l1":   # the planted record must still be the planted one
+            want(crashed and rec[0x44] == 3 and rec[0x4c:0x5a] == bytes.fromhex("0015000f404a4a792300000f404c"),
+                 f"the planted crash record changed: exception {rec[0x44]}, stack {rec[0x4c:0x5a].hex()}")
+        else:
+            want(not crashed, f"TOS recorded a crash after the probe ran: exception {rec[0x44]}, stack {rec[0x4c:0x6c].hex()}")
     if name != "tos100":
         want("drives.C" in k, "drives.C")
     if name == "emutos-args":

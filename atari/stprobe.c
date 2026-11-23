@@ -330,7 +330,11 @@ static i32 cputype;
 
 static i32 sv_level2(void)
 {
-    u16 save, r0, r1;
+    /* A plain ST stores 3 bits per colour; the 4th reads back as whatever the bus holds, so one write and read
+       can agree by chance (Hatari said "yes" on a plain ST once in about ten runs, 2026-11-23). An STE stores
+       all 4, so every one of these patterns must read back. */
+    static const u16 pat[8] = { 0x000, 0x888, 0x080, 0x808, 0x800, 0x088, 0x008, 0x880 };
+    u16 save, i;
     hw_snd = (u8)sv_readable(0xff8901, 0);
     hw_blit = (u8)sv_readable(0xff8a00, 1);
     hw_rtc = (u8)sv_readable(0xfffc21, 0);
@@ -339,12 +343,12 @@ static i32 sv_level2(void)
     hw_fpu = (u8)sv_readable(0xfffa40, 1);
     cputype = sv_cputype();
     save = RD16(0xff825e);
-    *(volatile u16 *)0xff825e = 0x0000;
-    r0 = RD16(0xff825e);
-    *(volatile u16 *)0xff825e = 0x0888;
-    r1 = RD16(0xff825e);
+    ste_pal = 1;
+    for (i = 0; i < 8; i++) {
+        *(volatile u16 *)0xff825e = pat[i];
+        if ((RD16(0xff825e) & 0x888) != pat[i]) ste_pal = 0;
+    }
     *(volatile u16 *)0xff825e = save;
-    ste_pal = (u8)(((r0 & 0x888) == 0) && ((r1 & 0x888) == 0x888));
     return 0;
 }
 
