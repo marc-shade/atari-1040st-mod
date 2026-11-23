@@ -115,8 +115,8 @@ takes a key on the ST (X on the app's setup screen).
 `probe run` has two modes. By default it starts EmuTOS when the ST runs its ROM TOS, lets STPROBE write its report
 (and a screenshot, if asked) to the card and return to DevOps. `probe run --rom` probes the ROM TOS that is running:
 no EmuTOS, no file on the card, the report over the cartridge's debug stream alone, and STPROBE restarts the ST
-when it is done, because on the 1040ST this was built for a program that returns to DevOps under TOS 1.00 crashes
-(see Gaps). The worker then waits until the runner is idle and the ST answers again; on that 1040ST it did not
+when it is done, because on the 1040ST this was built for a program that returned to DevOps under TOS 1.00
+crashed (Gaps has the cause and STPROBE's fix, which has not run on that ST yet). The worker then waits until the runner is idle and the ST answers again; on that 1040ST it did not
 (see Gaps), and the run ends with exit code 6 and the report saved. Every `probe run` keeps a log
 under `probes/logs` in the data folder: each call to the cartridge with its timing, every line the ST sent, and the
 traceback if the worker failed. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
@@ -139,10 +139,11 @@ public documentation and sources. The code here is an independent implementation
 ## Tests
 
 `claude plugin test .` runs 14 tests of the mod against recorded worker output. `atari/test_hatari.sh`,
-`atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE five
+`atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE six
 ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
-folder; each run also checks that the probe left no crash record). `cd scripts && python3 -m unittest discover -p
-'test_*.py'` runs 50 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
+folder, and TOS 1.00 started from a test cartridge the way the DevOps runner starts a program, where the caller's
+stack must come back unchanged; each run also checks that the probe left no crash record). `cd scripts && python3
+-m unittest discover -p 'test_*.py'` runs 51 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
 logs, and a whole probe run in both modes against a scripted cartridge.
 
 ## Gaps / not covered
@@ -163,8 +164,17 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   with the EmuTOS step switched off, each delivered an intact report over the debug stream (the ROM checksum
   equals the ROM dump, the card read rate was measured). None of them returned to DevOps. With a report file, the
   operating system call after the card-file write crashed (10 bombs seen). With no file, the return to DevOps
-  crashed (9 bombs seen). Under Hatari the same endings are clean on EmuTOS, TOS 1.04 and TOS 1.00, so the fault is in the
-  runner's environment; its cause is not found.
+  crashed (9 bombs seen).
+- The cause of those crashes, found under Hatari with that ST's ROM dump and a test cartridge (`atari/supcart.S`):
+  TOS 1.00 starts every program with its supervisor stack at $4DB8, the top of the stack TOS's own boot code runs
+  on. A caller that starts a program from inside the boot, as a cartridge's init routine does, has its own frames
+  just below, and the program's interrupts and system calls overwrite them (86 bytes changed in the test; TOS 1.04
+  did the same at $378A, EmuTOS did not). STPROBE now moves its supervisor stack into its own memory as its first
+  step, and the test passes. Not shown yet: that build on the real ST, and that the fix also ends the crash after
+  a card-file write. The test cartridge is not the DevOps firmware. The first instructions of the program, up to
+  its first system call, still run on the shared stack.
+- Only STPROBE has that fix. STIMAGE, STWRITE and the other programs start on the stack TOS gives them; they are
+  used under EmuTOS, where the test showed no overlap.
 - `probe run --rom` ran once on the real ST (2026-11-23, from a fresh power-on): the report arrived intact and
   STPROBE reached its reset, but the ST did not answer the runner again within 180 s, while the cartridge kept
   reporting the runner as active. So this mode gets the report and still leaves the ST needing its power switch.

@@ -40,7 +40,8 @@ compares runs gives three things:
 - Clean-room code only; built with the repo's own toolchain (`atari/build.sh`, Fedora m68k gcc, `-mpcrel`,
   position independent, no libc).
 - Must run on a 1 MB ST under TOS 1.00, TOS 1.04 (RAM, studio mode) and EmuTOS.
-- Under the DevOps runner on ROM TOS 1.00, programs crash inside GEMDRIVE (seen 2026-10-24), so the
+- Under the DevOps runner on ROM TOS 1.00, programs crash on their way back (seen 2026-10-24; cause found
+  2026-11-23, see Gaps: TOS 1.00 starts a program on its caller's supervisor stack), so the
   runner path loads EmuTOS first, as `st image` already does. The ROM header is still read, so the report
   shows both the ROM TOS and the running OS.
 - md-devops v1.1.0 GEMDRIVE bugs: Fread over 4,096 bytes overruns the buffer (#22), odd-sized reads go
@@ -132,6 +133,9 @@ it as PNG.
 - `atari/test_stprobe_hatari.sh`: builds the probe and runs it in Hatari under EmuTOS and TOS 1.04
   (GEMDOS drive, autostart) and under Marc's TOS 1.00 dump (AUTO folder on a floppy image), then checks
   each report's end line and known facts (1 MB, 68000, the ROM version and CRC of the image used).
+  A sixth case, `tos100-cart`, starts the probe from a test cartridge (`atari/supcart.S`) the way the DevOps
+  runner does (supervisor mode, inside TOS's boot, Pexec 5 then Pexec 4) and requires the caller's stack,
+  from its Pexec arguments up to 8 bytes below the boot stack's top, to be unchanged when the probe returns.
 
 ## Left to the builder
 
@@ -153,8 +157,23 @@ which vectors are listed.
 - Real ST, 2026-11-23 (TOS 1.00 in ROM, 1 MB, md-devops v1.1.0): three runs under the ROM TOS runner
   delivered intact reports over the debug channel, and none returned to DevOps: the GEMDOS call after a
   card-file write crashed (10 bombs seen), and with no file the return to DevOps crashed (9 bombs seen). The first fault's program
-  counter is lost: TOS's handler faulted again and overwrote the record at $380. Hatari shows clean exits
-  on EmuTOS, TOS 1.04 and TOS 1.00, so the cause is in the runner environment and is not found.
+  counter is lost: TOS's handler faulted again and overwrote the record at $380.
+- Cause, found 2026-11-23 in Hatari with the ST's ROM dump: TOS 1.00 sets every new program's supervisor
+  stack to $4DB8 (`move.l #$4DB8,(a0)` at $FC82C6), the top of its own boot stack (`lea $4DB8,sp` at $FC0280
+  and $FC0C0C). The DevOps runner is a cartridge init routine that loops on that boot stack and calls Pexec
+  from it, so a program's interrupts, traps and Supexec calls push over the runner's frames and over the
+  context GEMDOS saved for it. Measured with the test cartridge and the unfixed probe: 86 bytes of the
+  caller's stack changed and its saved registers came back wrong. The same test on TOS 1.04 changed 14 bytes
+  of the saved registers (programs start at $378A there); EmuTOS changed none (programs start at $7FE0,
+  the caller ran at $EA2).
+- Fix, in `crt0.S` behind `OWN_SSTACK` and linked into STPROBE only (`build.sh`, `own_sstack`): the first
+  instructions call `Super(0)` and then `Super(top of a 4 KB stack in bss)`, which leaves the program in user
+  mode with a supervisor stack of its own. The report carries `sys.ssp_start` and `sys.ssp_own`. With it
+  the test shows no change below the top 8 bytes, which TOS itself reuses at every program start (the
+  6-byte start frame, and one word saved by its horizontal blank handler at $FC061E). Not covered: the
+  instructions before the first `Super` returns still run on the shared stack; the build has not run on
+  the real ST; the test cartridge has no GEMDRIVE hook, so the crash after a card-file write is not
+  reproduced and its cure by this fix is expected, not shown.
 - `run --rom` and `R=1` follow from that. `R=1` passes in Hatari on TOS 1.04; `run --rom` passes against
   a scripted cartridge. One run on the real ST (2026-11-23 14:44 EST, from a fresh power-on, log
   `20261123-194414-run.jsonl`): intact report, every trace line through `reset 0` at 17.9 s, the runner
