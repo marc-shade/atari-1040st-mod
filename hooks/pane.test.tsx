@@ -123,6 +123,12 @@ const PROBE_RUN_LINES = [
   JSON.stringify({ ev: 'probe_report', path: `${STORE}/20261123-140000-runner.json`, lines: ['STPROBE report 20261123-140000 from runner (format 1, level 1, intact)'] }),
 ].join('\n') + '\n'
 
+// A worker that dies: its run log is named on stdout, its traceback is on stderr, the exception on the last line.
+const PROBE_CRASH_OUT = JSON.stringify({ ev: 'probe_log', path: `${STORE}/logs/20261123-140000-run.jsonl` }) + '\n'
+const PROBE_CRASH_ERR = ['Traceback (most recent call last):',
+  ...Array.from({ length: 6 }, (_, i) => `  File "/data/projects/atari-1040st/scripts/sidecart.py", line ${300 + i}, in launch\n    status, d = c.load(path, cmdline)`),
+  'sidecart.ApiError: 504 gateway_timeout: Runner did not respond within 10 s', ''].join('\n')
+
 type Seen = { ran: string[]; spawned: string[] }
 
 // Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
@@ -161,6 +167,11 @@ function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
     const argv = JSON.stringify(e)
     seen.spawned.push(argv)
     if (argv.includes('booster.py') && argv.includes('"launch"')) yield { stream: 'stdout' as const, text: LAUNCH_LINES }
+    if (argv.includes('stprobe.py') && argv.includes('"run"') && argv.includes('"--midi","9"')) {
+      yield { stream: 'stdout' as const, text: PROBE_CRASH_OUT }
+      yield { stream: 'stderr' as const, text: PROBE_CRASH_ERR }
+      return { value: { code: 1, signal: null } }
+    }
     if (argv.includes('stprobe.py') && argv.includes('"run"')) yield { stream: 'stdout' as const, text: PROBE_RUN_LINES }
     return { value: { code: 0, signal: null } }
   })
@@ -375,4 +386,12 @@ test('probe list, show and diff read the stored reports; probe run is a job whos
   expect(lastProbe(seen.spawned)).toMatch(/stprobe\.py","--host","[^"]+","run","--level","1","--midi","5","--screenshot"\]/)
   expect(run).toMatch(/report stored: \/home\/user\/atari-st\/probes\/20261123-140000-runner\.json \(144 keys from runner via file\)/)
   expect(run).toMatch(/from runner \(format 1, level 1, intact\)/)
+})
+
+test('a job whose worker dies names its run log and ends with the exception, not the head of the traceback', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const out = (await $.command.run({ command: 'atari', args: 'probe run --midi 9', ...TYPED })).text ?? ''
+  expect(out).toContain('run log: /home/user/atari-st/probes/logs/20261123-140000-run.jsonl')
+  expect(out).toMatch(/exit 1: [^]*sidecart\.ApiError: 504 gateway_timeout: Runner did not respond within 10 s/)
 })

@@ -1,5 +1,7 @@
 """Tests for stprobe.py: report parsing and its loss check, picking the intact copy, diff rules,
 Degas screenshots to PNG, and the report store.  Run: cd scripts && python3 -m unittest test_stprobe -v"""
+import contextlib
+import io
 import json
 import os
 import struct
@@ -241,6 +243,84 @@ class StoreTest(unittest.TestCase):
             p = stprobe.save(d, stprobe.parse_report(finish(SAMPLE)), {"source": "../x y"}, stamp="20261123-120000")
             self.assertEqual(os.path.dirname(p), d)
             self.assertEqual(os.path.basename(p), "20261123-120000-x-y.json")
+
+
+class FakeClient:
+    """Stands in for sidecart.Client: answers from a table, raises what the table holds."""
+    host = "192.0.2.10"
+
+    def __init__(self, answers):
+        self.answers = answers
+
+    def __getattr__(self, name):
+        if name not in self.answers:
+            raise AttributeError(name)
+        def call(*args, **kw):
+            a = self.answers[name]
+            if isinstance(a, Exception):
+                raise a
+            return a
+        return call
+
+
+def read_log(path):
+    with open(path) as f:
+        return [json.loads(line) for line in f]
+
+
+class RunLogTest(unittest.TestCase):
+    def test_calls_are_logged_with_args_time_and_result_or_error(self):
+        import sidecart
+        with tempfile.TemporaryDirectory() as d:
+            log = stprobe.RunLog(os.path.join(d, "logs", "x-run.jsonl"))
+            c = stprobe.LoggedClient(FakeClient({"meminfo": {"basepage": 0xFC0000},
+                                                 "load": sidecart.ApiError(504, "gateway_timeout", "Runner did not respond within 10 s")}), log)
+            self.assertEqual(c.meminfo(), {"basepage": 0xFC0000})
+            with self.assertRaises(sidecart.ApiError):
+                c.load("/TOOLS/EMUTOS.PRG", "")
+            self.assertEqual(c.host, "192.0.2.10")
+            log.close()
+            calls = [r for r in read_log(log.path) if r["log"] == "call"]
+            self.assertEqual([r["method"] for r in calls], ["meminfo", "load"])
+            self.assertEqual(calls[0]["result"], {"basepage": 0xFC0000})
+            self.assertIn("ms", calls[0])
+            self.assertEqual(calls[1]["args"], ["/TOOLS/EMUTOS.PRG", ""])
+            self.assertEqual((calls[1]["status"], calls[1]["code"]), (504, "gateway_timeout"))
+            self.assertIn("Runner did not respond", calls[1]["error"])
+
+    def test_bytes_are_summarized_not_dumped(self):
+        self.assertEqual(stprobe.brief(b"\x00" * 5000), "<5000 bytes>")
+        self.assertEqual(stprobe.brief((200, {"data": b"ab"})), [200, {"data": "<2 bytes>"}])
+
+    def test_a_worker_crash_returns_7_and_keeps_the_traceback(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = stprobe.cmd_run("192.0.2.10", 2, 2, False, "C", 30, store=d,
+                                     client=FakeClient({"runner": TypeError("'<' not supported between instances of 'NoneType' and 'int'")}))
+            self.assertEqual(rc, 7)
+            events = [json.loads(line) for line in out.getvalue().splitlines()]
+            err = [e for e in events if e["ev"] == "error"][-1]
+            self.assertIn("TypeError", err["error"])
+            logs = [e for e in events if e["ev"] == "probe_log"]
+            self.assertEqual(len(logs), 1)
+            recs = read_log(logs[0]["path"])
+            tb = [r for r in recs if r["log"] == "traceback"]
+            self.assertEqual(len(tb), 1)
+            self.assertIn("TypeError", tb[0]["text"])
+            self.assertIn("error", [r["event"]["ev"] for r in recs if r["log"] == "event"])   # the printed events are in the log too
+
+    def test_a_refused_run_is_logged_too(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                rc = stprobe.cmd_run("192.0.2.10", 2, 2, False, "C", 30, store=d,
+                                     client=FakeClient({"runner": {"active": False, "busy": False}}))
+            self.assertEqual(rc, 3)
+            path = [json.loads(line) for line in out.getvalue().splitlines() if '"probe_log"' in line][0]["path"]
+            recs = read_log(path)
+            self.assertEqual([r["method"] for r in recs if r["log"] == "call"], ["runner"])
+            self.assertTrue(any(r["log"] == "event" and r["event"]["ev"] == "error" for r in recs))
 
 
 if __name__ == "__main__":

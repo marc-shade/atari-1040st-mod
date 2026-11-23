@@ -31,12 +31,14 @@ reads the ROM); only studio mode or Hatari probe a real TOS as the running OS.
 """
 import binascii
 import glob
+import hashlib
 import json
 import os
 import re
 import struct
 import sys
 import time
+import traceback
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -59,8 +61,79 @@ MEASURED = {"video.vbl_per_s", "midi.bytes", "midi.active_sensing", "midi.clock"
 MEASURED_PREFIX = ("speed.",)
 
 
+_RUNLOG = None      # the RunLog of the run in progress; every event printed also goes into it
+
+
 def emit(ev, **fields):
-    print(json.dumps({"ev": ev, "t": round(time.time(), 3), **fields}), flush=True)
+    rec = {"ev": ev, "t": round(time.time(), 3), **fields}
+    print(json.dumps(rec), flush=True)
+    if _RUNLOG:
+        _RUNLOG.write("event", event=rec)
+
+
+# ---------------------------------------------------------------- run log
+
+def brief(x):
+    """A value as it goes into a run log: bytes become their length, so an upload stays one short line."""
+    if isinstance(x, (bytes, bytearray)):
+        return f"<{len(x)} bytes>"
+    if isinstance(x, dict):
+        return {str(k): brief(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [brief(v) for v in x]
+    if x is None or isinstance(x, (bool, int, float, str)):
+        return x
+    return repr(x)
+
+
+class RunLog:
+    """A run's log on this host: one JSON object per line ({"log": kind, "t": ...}), flushed as written, so a
+    worker that dies still leaves everything up to its last call. Kinds: start, call, event, debug, traceback, end."""
+
+    def __init__(self, path):
+        self.path = path
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        self.f = open(path, "a", encoding="utf-8")
+
+    def write(self, kind, **fields):
+        if self.f:
+            self.f.write(json.dumps({"log": kind, "t": round(time.time(), 3), **fields}) + "\n")
+            self.f.flush()
+
+    def close(self):
+        if self.f:
+            self.f.close()
+            self.f = None
+
+
+class LoggedClient:
+    """A sidecart.Client whose every method call goes into the run log: its arguments, how long it took, and its
+    result, or its error with the HTTP status and the device's error code. Plain attributes pass through."""
+
+    def __init__(self, client, log):
+        self._client, self._log = client, log
+
+    def __getattr__(self, name):
+        attr = getattr(self._client, name)
+        if not callable(attr):
+            return attr
+
+        def call(*args, **kw):
+            rec = {"method": name, "args": brief(list(args))}
+            if kw:
+                rec["kw"] = brief(kw)
+            t0 = time.monotonic()
+            try:
+                result = attr(*args, **kw)
+            except Exception as e:
+                rec.update(ms=round((time.monotonic() - t0) * 1000), exc=type(e).__name__, error=str(e),
+                           status=getattr(e, "status", None), code=getattr(e, "code", None))
+                self._log.write("call", **rec)
+                raise
+            rec.update(ms=round((time.monotonic() - t0) * 1000), result=brief(result))
+            self._log.write("call", **rec)
+            return result
+        return call
 
 
 # ---------------------------------------------------------------- reports
@@ -543,10 +616,41 @@ def cart_status(c):
     return out
 
 
-def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOOL_LOCAL):
+def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOOL_LOCAL, client=None):
+    """Run STPROBE through the DevOps runner. Every run keeps a log in <store>/logs (see RunLog), named by a
+    probe_log event before anything else happens; a worker error is caught, kept there with its traceback, and
+    returns 7."""
+    global _RUNLOG
+    import sidecart
+    log = RunLog(os.path.join(store, "logs", time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-run.jsonl"))
+    tool_sha = None
+    if os.path.exists(tool_local):
+        with open(tool_local, "rb") as f:
+            tool_sha = hashlib.sha256(f.read()).hexdigest()
+    log.write("start", host=host, level=level, midi=midi, screenshot=shot, drive=drive, timeout=timeout,
+              tool=tool_local, tool_sha256=tool_sha, argv=sys.argv, python=sys.version.split()[0])
+    _RUNLOG, sidecart.SINK = log, (lambda rec: log.write("event", event=rec))
+    rc = None
+    try:
+        emit("probe_log", path=log.path)
+        rc = _run(LoggedClient(client or sidecart.Client(host), log), log, host, level, midi, shot, drive, timeout,
+                  store, tool_local)
+        return rc
+    except Exception as e:
+        log.write("traceback", text=traceback.format_exc())
+        emit("error", where="worker", error=f"{type(e).__name__}: {e}", log=log.path,
+             hint="the run log holds the traceback and every call to the cartridge")
+        rc = 7
+        return rc
+    finally:
+        log.write("end", rc=rc)
+        _RUNLOG, sidecart.SINK = None, None
+        log.close()
+
+
+def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
     import sidecart
     from sidecart import ApiError
-    c = sidecart.Client(host)
     drive = (drive or "C").upper()[:1]
     try:
         before = c.runner()
@@ -597,6 +701,7 @@ def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOO
     def tick():
         for line in tail.take():
             lines.append(line)
+            log.write("debug", line=line)
             m = LINE.match(line.rstrip("\r"))
             if m and m.group(1) == "step":
                 emit("probe_step", step=m.group(2))
@@ -618,7 +723,7 @@ def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOO
     meta = {"source": "runner", "host": host, "drive": drive, "cmdline": cmdline, "transport": choice["transport"],
             "damaged": choice["damaged"], "exit_code": exit_code, "elapsed_s": round(time.time() - started, 1),
             "taken_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cartridge": cart_status(c),
-            "debug_lines": len(lines), "file_bytes": len(file_text) if file_text else 0}
+            "debug_lines": len(lines), "file_bytes": len(file_text) if file_text else 0, "log": log.path}
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
     if shot:
         try:

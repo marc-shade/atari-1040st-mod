@@ -181,15 +181,17 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
 
 /** Run a child as a stream and hand each JSON event to `onEvent`; holds the one job slot until the child ends. */
 export async function stream($: Dollar, kind: string, dev: Device, argv: string[],
-  onEvent: (ev: Ev) => Promise<void>): Promise<{ code: number | null }> {
+  onEvent: (ev: Ev) => Promise<void>): Promise<{ code: number | null; stderr: string }> {
   const child = $.process.spawn({ argv, env: workerEnv() })
   let stopped = false
   slot.running = { kind, device: dev, stop: () => { stopped = true; void child.return(undefined as never) } }
   let buffer = ''
+  let stderr = ''
   let code: number | null = null
   try {
     for await (const chunk of child) {
       if (chunk.stream !== 'stdout') {
+        stderr = (stderr + chunk.text).slice(-20000)   // the end holds a traceback's exception
         if (chunk.text.trim()) await note($, chunk.text.trim().slice(0, 200), 'warn')
         continue
       }
@@ -205,7 +207,7 @@ export async function stream($: Dollar, kind: string, dev: Device, argv: string[
   } finally {
     if (slot.running?.kind === kind) slot.running = null
   }
-  return { code }
+  return { code, stderr }
 }
 
 export function busyText(): string {
@@ -223,6 +225,7 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
   $.ui.status(`atari: ${kind}`)
   const events: Ev[] = []
   let code: number | null = null
+  let stderr = ''
   let error: string | undefined
   try {
     const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args)
@@ -248,6 +251,7 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
       if (onEvent) await onEvent(ev)
     })
     code = ended.code
+    stderr = ended.stderr
   } catch (err) {
     error = `${script} could not run: ${String(err)}`
     events.push({ ev: 'error', error })
@@ -256,7 +260,7 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
     await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', message: error ? `${kind} failed` : `${kind} ended${code ? ` (exit ${code})` : ''}`, error })).catch(() => undefined)
     try { $.ui.status(undefined) } catch { /* host gone */ }
   }
-  return { events, code, stderr: '' }
+  return { events, code, stderr }
 }
 
 export async function currentMode($: Dollar): Promise<CartridgeMode> {

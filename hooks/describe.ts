@@ -183,6 +183,7 @@ export function describe(ev: Ev): string[] {
     case 'verify_done': return [`disk and image are ${s(ev.verdict)}: ${n(ev.same_sectors)}/${n(ev.total_sectors)} sectors the same, ${n(ev.differing_sectors)} differing, ${n(ev.unread_sectors)} unread (${clock(n(ev.elapsed))})`]
     // ---- STPROBE reports
     case 'probe_step': return []
+    case 'probe_log': return [`run log: ${s(ev.path)}`]
     case 'probe_saved': return [`report stored: ${s(ev.path)} (${n(ev.keys)} keys from ${s(ev.source, '?')} via ${s(ev.transport, '?')})` +
       (ev.ok === true ? '' : `; DAMAGED: ${arr(ev.problems).map(x => s(x)).join('; ')}${ev.last_step ? `; last step reached: ${s(ev.last_step)}` : ''}`)]
     case 'probe_report': case 'probe_diff': return arr(ev.lines).map(x => s(x))
@@ -200,7 +201,8 @@ export type Ran = { events: Ev[]; code: number | null; stderr: string }
 export function render(ran: Ran, cap = 300): string {
   const lines = ran.events.flatMap(describe).filter(l => l.length > 0)
   const failedQuietly = ran.code !== 0 && ran.code !== null && !ran.events.some(e => String(e.ev).endsWith('error'))
-  if (failedQuietly && ran.stderr.trim()) lines.push(`exit ${ran.code}: ${ran.stderr.trim().slice(0, 300)}`)
+  // A traceback ends with the exception, so a worker that died is shown by the end of what it wrote to stderr.
+  if (failedQuietly && ran.stderr.trim()) lines.push(`exit ${ran.code}: ${ran.stderr.trim().split('\n').slice(-8).join('\n').slice(-800)}`)
   if (lines.length === 0) {
     lines.push(ran.code === 0 ? 'done (the worker reported nothing)' : ran.code === 4 ? 'the worker refused these arguments (exit 4)' : `the worker ended with exit ${String(ran.code)}`)
   }

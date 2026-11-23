@@ -106,11 +106,17 @@ RUNNER_OFF = ("runner inactive: it starts by itself about 20 s after the DevOps 
               "(or at once with [U] on the Atari)")
 
 
+# A caller that keeps a run log sets SINK to a function of one event; every event printed here also goes to it.
+SINK = None
+
+
 def emit(ev, **fields):
     fields["ev"] = ev
     fields["t"] = round(time.time(), 3)
     sys.stdout.write(json.dumps(fields) + "\n")
     sys.stdout.flush()
+    if SINK:
+        SINK(dict(fields))
 
 
 class ApiError(Exception):
