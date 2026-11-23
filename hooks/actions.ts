@@ -24,7 +24,7 @@ export type Input = {
   out?: string; format?: boolean; noverify?: boolean; files?: string[]; other?: string
   entry?: string; index?: number; card?: boolean
   fix?: boolean; category?: string; title?: string; filter?: string
-  level?: number; screenshot?: boolean; report?: string; all?: boolean; source?: string
+  level?: number; screenshot?: boolean; rom?: boolean; report?: string; all?: boolean; source?: string
   view?: string; group?: string
 }
 type Field = Exclude<keyof Input, 'action'>
@@ -293,9 +293,9 @@ export const SPECS: Spec[] = [
     pos: ['image'], need: ['image'], confirm: 'replaces everything on the floppy in the Atari\'s drive A:' },
 
   // ---- STPROBE
-  { group: 'probe', verb: 'run', usage: '[--level 1|2] [--midi SECONDS] [--screenshot]',
-    help: 'run STPROBE.TOS through the DevOps runner (EmuTOS is started first when ROM TOS is up, as for st image), store the report on this host and show it; level 2 (the default) adds guarded hardware reads, the CPU type and drive A:\'s boot sector',
-    plan: (i => ({ script: 'stprobe.py', args: ['run', '--level', String(i.level ?? 2), '--midi', String(Math.round(i.seconds ?? 2)), ...flag(i.screenshot, '--screenshot')], slow: 'probe run' })) },
+  { group: 'probe', verb: 'run', usage: '[--level 1|2] [--midi SECONDS] [--screenshot] [--rom]',
+    help: 'run STPROBE.TOS through the DevOps runner (EmuTOS is started first when ROM TOS is up, as for st image), store the report on this host and show it; level 2 (the default) adds guarded hardware reads, the CPU type and drive A:\'s boot sector; --rom probes the ROM TOS that is running: no EmuTOS, no file on the card, no screenshot, and STPROBE restarts the ST when it is done',
+    plan: (i => ({ script: 'stprobe.py', args: ['run', '--level', String(i.level ?? 2), '--midi', String(Math.round(i.seconds ?? 2)), ...flag(i.screenshot, '--screenshot'), ...flag(i.rom, '--rom')], slow: 'probe run' })) },
   { group: 'probe', verb: 'list', usage: '', help: 'the stored reports, oldest first: source, ROM and OS versions, top of RAM', plan: (() => ({ script: 'stprobe.py', args: ['list'], local: true })) },
   { group: 'probe', verb: 'show', usage: '[REPORT]', help: 'one report decoded section by section (REPORT: latest, -2, a source such as hatari-tos100, a stored name, or a file)', pos: ['report'],
     plan: (i => ({ script: 'stprobe.py', args: ['show', ...(i.report ? [i.report] : [])], local: true })) },
@@ -380,7 +380,7 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all',
+  screenshot: 'screenshot', all: 'all', rom: 'rom',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',

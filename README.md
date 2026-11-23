@@ -112,6 +112,15 @@ manage app; `probe list`, `show`, `diff` and `import` read this host only. A ver
 needs. Booster can start any app and the File Manager can return to Booster; leaving DevOps or the Drives Emulator
 takes a key on the ST (X on the app's setup screen).
 
+`probe run` has two modes. By default it starts EmuTOS when the ST runs its ROM TOS, lets STPROBE write its report
+(and a screenshot, if asked) to the card and return to DevOps. `probe run --rom` probes the ROM TOS that is running:
+no EmuTOS, no file on the card, the report over the cartridge's debug stream alone, and STPROBE restarts the ST
+when it is done, because on the 1040ST this was built for a program that returns to DevOps under TOS 1.00 crashes
+(see Gaps). The worker then waits until the runner is idle and the ST answers again. Every `probe run` keeps a log
+under `probes/logs` in the data folder: each call to the cartridge with its timing, every line the ST sent, and the
+traceback if the worker failed. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
+line STPROBE marks each step of its way out, so a run that dies names the last step it reached.
+
 ## What is in this repository
 
 - `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
@@ -128,10 +137,12 @@ public documentation and sources. The code here is an independent implementation
 
 ## Tests
 
-`claude plugin test .` runs 12 tests of the mod against recorded worker output. `atari/test_hatari.sh`,
-`atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE four
-ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.00 from an AUTO folder). `cd scripts && python3 -m
-unittest test_stprobe` tests the report parsing, loss check, diff rules, screenshots and store.
+`claude plugin test .` runs 14 tests of the mod against recorded worker output. `atari/test_hatari.sh`,
+`atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE five
+ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
+folder; each run also checks that the probe left no crash record). `cd scripts && python3 -m unittest discover -p
+'test_*.py'` runs 50 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
+logs, and a whole probe run in both modes against a scripted cartridge.
 
 ## Gaps / not covered
 
@@ -147,10 +158,24 @@ unittest test_stprobe` tests the report parsing, loss check, diff rules, screens
 - Factory reset and firmware upgrade of the cartridge are not offered; Booster's own page has them.
 - The cartridge's pages have no login. Keep it on a trusted LAN.
 - The Juno-60's MIDI adapter is not identified, so the Rig view says only what is known about it.
-- STPROBE has run under Hatari only. It has not run on the real ST, through the DevOps runner or from the STUDIO
-  menu, so the card read rate, the debug channel, GEMDRIVE paths and `probe pull`'s default path are untested.
-- A probe describes the OS that is running: EmuTOS under the DevOps runner, RAM TOS 1.04 in studio mode. Only a
-  boot floppy with STPROBE in its AUTO folder probes the ST's own TOS 1.00 as the running OS.
+- STPROBE on the real 1040ST (TOS 1.00, DevOps v1.1.0, 2026-11-23): three runs under ROM TOS, started by hand
+  with the EmuTOS step switched off, each delivered an intact report over the debug stream (the ROM checksum
+  equals the ROM dump, the card read rate was measured). None of them returned to DevOps. With a report file, the
+  operating system call after the card-file write crashed (10 bombs seen). With no file, the return to DevOps
+  crashed (9 bombs seen). Under Hatari the same endings are clean on EmuTOS, TOS 1.04 and TOS 1.00, so the fault is in the
+  runner's environment; its cause is not found.
+- `probe run --rom` is built on those runs and has not run on the real ST. It is proven against a scripted
+  cartridge, and STPROBE's own reset under Hatari on TOS 1.04. Not yet seen: whether DevOps's runner comes back
+  and takes programs after that reset.
+- The default `probe run` (EmuTOS first) failed on the real ST in every attempt that day: EmuTOS's load or start
+  never returned. None of those attempts began on a freshly powered ST, so this is undecided. The same step
+  worked for `st image` on 2026-10-24.
+- After such a crash the runner can report idle and answer, yet the next program load hangs. `st reset` and the
+  reset button often did not recover the ST; switching it off and on did.
+- No screenshot under ROM TOS: it is a card file the ST writes.
+- STPROBE has not run from the STUDIO menu on the real ST, so `probe pull`'s default path is untested.
+- A probe describes the OS that is running: EmuTOS under the default `probe run`, RAM TOS 1.04 in studio mode,
+  the ST's own TOS under `probe run --rom` or from a boot floppy with STPROBE in its AUTO folder.
 - The other C programs are built assuming an OS call keeps registers d2 and a2, which TOS does not promise.
   They work as tested; STPROBE is built without that assumption after TOS 1.00 broke it under Hatari.
 

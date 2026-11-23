@@ -81,8 +81,17 @@ damaged. `P step <name>` lines are progress markers, not report data.
 
 Options on the command line, space separated: `L=1|2` level (2), `M=<s>` MIDI listen seconds (2; 0 skips),
 `O=<path>` report file, `S=<path>` screenshot as a Degas file, `B=<path>` file to read for the card
-speed test, `D=1` emit on the debug channel, `K=<s>` pause after the screen summary (0 = none). An empty
-command line (studio menu, desktop, AUTO folder) means `L=2 M=2 O=STPROBE.TXT K=3`.
+speed test, `D=1` emit on the debug channel, `K=<s>` pause after the screen summary (0 = none), `R=1` end
+with a cold reset of the ST instead of returning to the caller. An empty command line (studio menu,
+desktop, AUTO folder) means `L=2 M=2 O=STPROBE.TXT K=3`. An empty `O=` writes no file.
+
+Added after the first runs on the real ST (2026-11-23):
+
+- `crash.*` keys report what TOS's exception handler left at $380 from an earlier crash (the magic, the
+  exception number, the registers, the user stack pointer and 16 stack words).
+- After the end line STPROBE sends `T <step> <value>` lines on the debug channel only (`report.done`,
+  `file.start`, `file.done`, `screen.done`, `mfree`, `mfree.done`, `exit`, and `reset` with `R=1`). They
+  are not report data; they tell the host how far the program got on its way out.
 
 Sections: `probe`, `rom`, `os`, `mem`, `sys` (system variables, cookies), `vec` and `vblq` (where the
 exception, trap, interrupt and system vectors point, with any XBRA chain), `cpu`, `video`, `ports`
@@ -97,6 +106,14 @@ exception, trap, interrupt and system vectors point, with any XBRA chain), `cpu`
   the ST runs ROM TOS; uploads `STPROBE.TOS` when its size differs; opens the debug stream; runs the probe
   (load, exec, wait, unload); prefers the report file when its count and sum check out, else the debug
   copy, marked damaged if neither checks out; adds the cartridge's own status; stores the result.
+- `run --rom [--back S]`: probes the ROM TOS that is running. No EmuTOS, `O=` empty, no screenshot,
+  `R=1`; the report is the debug copy; the `reset` trace line is the expected end, not an exit code; the
+  worker then waits (120 s by default) until the runner is active and idle and the ST answers `meminfo`,
+  and returns 6 if it does not.
+- Every `run` writes a log, `$ATARI_HOME/probes/logs/<UTC stamp>-run.jsonl`: the start parameters, each
+  call to the cartridge with arguments, time and result or error, every event, every debug line, and
+  the traceback of a worker error (exit code 7). A runner that is idle again with no exit code after
+  the exec is reported at once as a lost program, with the last trace line.
 - `import FILE [--source NAME]`: a report written in studio mode, by hand or in Hatari.
 - `pull [REMOTE]`: fetch a report from the card through a manage app and import it (default
   `/STPROBE.TXT`, where studio mode's D: writes it).
@@ -110,7 +127,8 @@ it as PNG.
 ## Tests
 
 - `scripts/test_stprobe.py` (unittest): parsing, the end-line check, damage detection, diff rules,
-  Degas to PNG.
+  Degas to PNG, the crash record, trace lines, run logs, and a whole run in both modes against a
+  scripted cartridge. `scripts/test_sidecart.py`: the waits on the runner against recorded states.
 - `atari/test_stprobe_hatari.sh`: builds the probe and runs it in Hatari under EmuTOS and TOS 1.04
   (GEMDOS drive, autostart) and under Marc's TOS 1.00 dump (AUTO folder on a floppy image), then checks
   each report's end line and known facts (1 MB, 68000, the ROM version and CRC of the image used).
@@ -132,3 +150,15 @@ which vectors are listed.
   the exception number, so `vec.*` classes the low 24 bits. A plain ST's palette has 3 bits per colour
   and the 4th read back differently between two Hatari runs, so `diff` compares 3 bits unless a report
   shows the STE palette.
+- Real ST, 2026-11-23 (TOS 1.00 in ROM, 1 MB, md-devops v1.1.0): three runs under the ROM TOS runner
+  delivered intact reports over the debug channel, and none returned to DevOps: the GEMDOS call after a
+  card-file write crashed (10 bombs seen), and with no file the return to DevOps crashed (9 bombs seen). The first fault's program
+  counter is lost: TOS's handler faulted again and overwrote the record at $380. Hatari shows clean exits
+  on EmuTOS, TOS 1.04 and TOS 1.00, so the cause is in the runner environment and is not found.
+- `run --rom` and `R=1` follow from that. `R=1` passes in Hatari on TOS 1.04 only; `run --rom` passes
+  against a scripted cartridge only. Not observed on the real ST: the reset itself, DevOps's runner
+  coming back after it, and a second program after that.
+- The default run (EmuTOS first) did not complete on the real ST that day; no attempt began on a freshly
+  powered ST, so it is undecided. The anti-goal "a probe that can hang or crash the ST in its default
+  mode" is therefore not met yet on this machine.
+- A screenshot needs a card file, so there is none under ROM TOS.

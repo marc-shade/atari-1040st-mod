@@ -74,6 +74,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   view: { type: 'string', description: 'view: studio, floppies, card, library or rig' },
   level: { type: 'number', description: 'probe_run: 1 (ROM, OS, memory, vectors, speed, video, ports, drives, MIDI) or 2 (the default: also guarded hardware reads, the CPU type, drive A:\'s boot sector)' },
   screenshot: { type: 'boolean', description: 'probe_run: also keep the ST\'s screen as a PNG beside the report' },
+  rom: { type: 'boolean', description: 'probe_run: probe the ROM TOS that is running instead of starting EmuTOS: no file on the card, no screenshot, and STPROBE restarts the ST when it is done' },
   report: { type: 'string', description: 'probe_show / probe_diff: a stored report: latest, -2, a source name such as hatari-tos100, a stored name, or a file' },
   all: { type: 'boolean', description: 'probe_diff: also compare timers, clocks and measured rates' },
   source: { type: 'string', description: 'probe_import / probe_pull: the name the report is stored under, such as studio or hatari-tos100' },

@@ -124,6 +124,18 @@ const PROBE_RUN_LINES = [
   JSON.stringify({ ev: 'probe_trace', lines: ['report.done 3037', 'file.start 3037', 'file.done 3037'] }),
 ].join('\n') + '\n'
 
+// stprobe.py run --rom: the report comes over the debug stream, STPROBE restarts the ST, the worker waits for it
+// (the event shapes of scripts/stprobe.py; no real ST has produced the probe_reset line yet).
+const PROBE_ROM_LINES = [
+  JSON.stringify({ ev: 'probe_reset', back: true, seconds: 34.5, meminfo: { basepage: 16515072, membottom: 40960 } }),
+  JSON.stringify({ ev: 'probe_saved', path: `${STORE}/20261123-150000-runner.json`, ok: true, problems: [], last_step: 'end', keys: 123, source: 'runner', transport: 'debug' }),
+  JSON.stringify({ ev: 'probe_trace', lines: ['report.done 3037', 'exit 0', 'reset 0'] }),
+].join('\n') + '\n'
+const PROBE_ROM_GONE_LINES = [
+  JSON.stringify({ ev: 'probe_reset', back: false, seconds: null, meminfo: null }),
+  JSON.stringify({ ev: 'error', where: 'reset', error: 'STPROBE restarted the ST as asked, but the ST did not come back within 120 s' }),
+].join('\n') + '\n'
+
 // A worker that dies: its run log is named on stdout, its traceback is on stderr, the exception on the last line.
 const PROBE_CRASH_OUT = JSON.stringify({ ev: 'probe_log', path: `${STORE}/logs/20261123-140000-run.jsonl` }) + '\n'
 const PROBE_CRASH_ERR = ['Traceback (most recent call last):',
@@ -172,6 +184,11 @@ function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
       yield { stream: 'stdout' as const, text: PROBE_CRASH_OUT }
       yield { stream: 'stderr' as const, text: PROBE_CRASH_ERR }
       return { value: { code: 1, signal: null } }
+    }
+    if (argv.includes('stprobe.py') && argv.includes('"run"') && argv.includes('"--rom"')) {
+      const gone = argv.includes('"--midi","7"')
+      yield { stream: 'stdout' as const, text: gone ? PROBE_ROM_GONE_LINES : PROBE_ROM_LINES }
+      return { value: { code: gone ? 6 : 0, signal: null } }
     }
     if (argv.includes('stprobe.py') && argv.includes('"run"')) yield { stream: 'stdout' as const, text: PROBE_RUN_LINES }
     return { value: { code: 0, signal: null } }
@@ -388,6 +405,22 @@ test('probe list, show and diff read the stored reports; probe run is a job whos
   expect(run).toMatch(/report stored: \/home\/user\/atari-st\/probes\/20261123-140000-runner\.json \(144 keys from runner via file\)/)
   expect(run).toMatch(/from runner \(format 1, level 1, intact\)/)
   expect(run).toContain('the ST after its report: report.done 3037, file.start 3037, file.done 3037')
+})
+
+test('probe run --rom reaches the worker, and the ST\'s restart is told in words', async ($, on) => {
+  const seen = engine(on)
+  const lastProbe = (calls: string[]) => [...calls].reverse().find(a => a.includes('stprobe.py')) ?? ''
+  await $.session.start(START)
+  const run = (await $.command.run({ command: 'atari', args: 'probe run --rom --level 1', ...TYPED })).text ?? ''
+  expect(lastProbe(seen.spawned)).toMatch(/stprobe\.py","--host","[^"]+","run","--level","1","--midi","2","--rom"\]/)
+  expect(run).toContain('the ST restarted and answers again after 34.5 s (OS header $FC0000)')
+  expect(run).toContain('123 keys from runner via debug')
+  // the tool takes the same switch
+  await $.tool.call({ tool: TOOL, action: 'probe_run', rom: true, seconds: 7 })
+  expect(lastProbe(seen.spawned)).toMatch(/"run","--level","2","--midi","7","--rom"\]/)
+  const gone = (await $.command.run({ command: 'atari', args: 'probe run --rom --midi 7', ...TYPED })).text ?? ''
+  expect(gone).toContain('the ST restarted and has not answered since')
+  expect(gone).toContain('did not come back within 120 s')
 })
 
 test('a job whose worker dies names its run log and ends with the exception, not the head of the traceback', async ($, on) => {
