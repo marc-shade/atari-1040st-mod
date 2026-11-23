@@ -184,6 +184,7 @@ export function describe(ev: Ev): string[] {
     // ---- STPROBE reports
     case 'probe_step': return []
     case 'probe_log': return [`run log: ${s(ev.path)}`]
+    case 'probe_trace': return [`the ST after its report: ${arr(ev.lines).map(x => s(x)).join(', ')}`]
     case 'probe_saved': return [`report stored: ${s(ev.path)} (${n(ev.keys)} keys from ${s(ev.source, '?')} via ${s(ev.transport, '?')})` +
       (ev.ok === true ? '' : `; DAMAGED: ${arr(ev.problems).map(x => s(x)).join('; ')}${ev.last_step ? `; last step reached: ${s(ev.last_step)}` : ''}`)]
     case 'probe_report': case 'probe_diff': return arr(ev.lines).map(x => s(x))

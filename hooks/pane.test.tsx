@@ -121,6 +121,7 @@ const PROBE_RUN_LINES = [
   JSON.stringify({ ev: 'probe_step', step: 'rom' }),
   JSON.stringify({ ev: 'probe_saved', path: `${STORE}/20261123-140000-runner.json`, ok: true, problems: [], last_step: 'end', keys: 144, source: 'runner', transport: 'file' }),
   JSON.stringify({ ev: 'probe_report', path: `${STORE}/20261123-140000-runner.json`, lines: ['STPROBE report 20261123-140000 from runner (format 1, level 1, intact)'] }),
+  JSON.stringify({ ev: 'probe_trace', lines: ['report.done 3037', 'file.start 3037', 'file.done 3037'] }),
 ].join('\n') + '\n'
 
 // A worker that dies: its run log is named on stdout, its traceback is on stderr, the exception on the last line.
@@ -386,6 +387,7 @@ test('probe list, show and diff read the stored reports; probe run is a job whos
   expect(lastProbe(seen.spawned)).toMatch(/stprobe\.py","--host","[^"]+","run","--level","1","--midi","5","--screenshot"\]/)
   expect(run).toMatch(/report stored: \/home\/user\/atari-st\/probes\/20261123-140000-runner\.json \(144 keys from runner via file\)/)
   expect(run).toMatch(/from runner \(format 1, level 1, intact\)/)
+  expect(run).toContain('the ST after its report: report.done 3037, file.start 3037, file.done 3037')
 })
 
 test('a job whose worker dies names its run log and ends with the exception, not the head of the traceback', async ($, on) => {

@@ -208,6 +208,55 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("card read 41 KB/s", "\n".join(stprobe.summarize(doc)))
 
 
+class CrashRecordTest(unittest.TestCase):
+    """TOS's record of its last crash at $380, as STPROBE reports it, decoded by summarize."""
+
+    def summary(self, keys):
+        return "\n".join(stprobe.summarize({"ok": True, "keys": keys, "meta": {}}))
+
+    def test_an_address_error_record_is_decoded(self):
+        # a 68000 bus/address error frame: function code, access address, instruction register, SR, PC
+        text = self.summary({"crash.record": "yes", "crash.exception": "3", "crash.usp": "$000F3F00",
+                             "crash.regs": " ".join(f"${i:08X}" for i in range(16)),
+                             "crash.stack": "$0015000F $404A4A79 $2300000F $404C0000 $00000000 $00000000 $00000000 $00000000"})
+        self.assertIn("exception 3 (address error)", text)
+        self.assertIn("PC $000F404C (RAM)", text)
+        self.assertIn("access address $000F404A", text)
+        self.assertIn("instruction $4A79", text)
+        self.assertIn("SR $2300", text)
+        self.assertIn("a7=$0000000F", text)
+        self.assertIn("USP $000F3F00", text)
+
+    def test_other_exceptions_have_the_short_frame(self):
+        text = self.summary({"crash.record": "yes", "crash.exception": "4",
+                             "crash.stack": "$270000FC $12340000 $00000000 $00000000 $00000000 $00000000 $00000000 $00000000"})
+        self.assertIn("exception 4 (illegal instruction)", text)
+        self.assertIn("PC $00FC1234 (ROM)", text)
+        self.assertIn("SR $2700", text)
+        self.assertNotIn("access address", text)
+
+    def test_no_record(self):
+        self.assertIn("crash record at $380: none", self.summary({"crash.record": "no"}))
+
+
+class TraceTest(unittest.TestCase):
+    """After its end line STPROBE marks each step to its exit as a T line on the debug channel."""
+
+    def test_trace_lines_are_the_t_lines(self):
+        lines = ["P step floppy", "P end lines=3 sum=$1", "T file.start 3037", "T file.done 3037", "junk", "T mfree 0"]
+        self.assertEqual(stprobe.trace_lines(lines), ["file.start 3037", "file.done 3037", "mfree 0"])
+
+    def test_t_lines_after_the_end_line_do_not_damage_the_report(self):
+        rep = stprobe.parse_report(finish(SAMPLE) + "T file.start 3037\nT exit 0\n")
+        self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_a_missing_exit_names_the_last_trace_marker(self):
+        self.assertEqual(stprobe.exit_missing(120, ["file.start 3037"]),
+                         'no exit code from the Atari within 120 s; the ST\'s last trace marker was "file.start 3037"; what arrived is saved')
+        self.assertEqual(stprobe.exit_missing(120, []),
+                         "no exit code from the Atari within 120 s, and no trace marker after the report; what arrived is saved")
+
+
 class StoreTest(unittest.TestCase):
     def test_save_list_and_resolve(self):
         with tempfile.TemporaryDirectory() as d:

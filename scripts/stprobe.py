@@ -394,6 +394,64 @@ def _dos_time(v):
     return f"{v >> 11:02d}:{v >> 5 & 63:02d}:{(v & 31) * 2:02d}" if v is not None else "?"
 
 
+EXCEPTIONS = {2: "bus error", 3: "address error", 4: "illegal instruction", 5: "division by zero", 6: "CHK",
+              7: "TRAPV", 8: "privilege violation", 9: "trace", 10: "line-A", 11: "line-F"}
+REGS = [f"d{i}" for i in range(8)] + [f"a{i}" for i in range(8)]
+
+
+def _where(a, phystop=0x400000):
+    """What an address points into, by its low 24 bits (all a 68000 drives)."""
+    a &= 0xFFFFFF
+    if 0xFC0000 <= a < 0xFF0000 or 0xE00000 <= a < 0xF00000:
+        return "ROM"
+    if 0xFA0000 <= a < 0xFC0000:
+        return "cartridge"
+    return "RAM" if a < phystop else "no RAM there"
+
+
+def _crash_lines(k, keys):
+    """TOS's record of its last crash ($380: the magic, D0-D7/A0-A7, exception number, USP, 16 words of the
+    supervisor stack, whose start is the 68000's exception frame). A warm reset keeps it; power-off clears it;
+    TOS does not date it, so it may come from any crash since power-on."""
+    if k("crash.record") != "yes":
+        return ["Crash record", "  crash record at $380: none"]
+    exc = int(k("crash.exception", "0") or 0)
+    words = []
+    for x in k("crash.stack").split():
+        v = int(x.lstrip("$"), 16)
+        words += [v >> 16, v & 0xFFFF]
+    phystop = _hex(keys, "mem.phystop") or 0x400000
+    out = ["Crash record (TOS, at $380; kept by a warm reset, undated)"]
+    head = f"  exception {exc} ({EXCEPTIONS.get(exc, 'other')})"
+    if exc in (2, 3) and len(words) >= 7:
+        pc, access = (words[5] << 16) | words[6], (words[1] << 16) | words[2]
+        head += (f": PC ${pc:08X} ({_where(pc, phystop)}), access address ${access:08X} ({_where(access, phystop)}), "
+                 f"instruction ${words[3]:04X}, SR ${words[4]:04X}, function code ${words[0] & 0x1F:02X}")
+    elif len(words) >= 3:
+        pc = (words[1] << 16) | words[2]
+        head += f": PC ${pc:08X} ({_where(pc, phystop)}), SR ${words[0]:04X}"
+    out.append(head)
+    regs = k("crash.regs").split()
+    if len(regs) == 16:
+        out.append("  " + " ".join(f"{n}={v}" for n, v in zip(REGS[:8], regs[:8])))
+        out.append("  " + " ".join(f"{n}={v}" for n, v in zip(REGS[8:], regs[8:])))
+    if "crash.usp" in keys:
+        out.append(f"  USP {k('crash.usp')}; stack {k('crash.stack')}")
+    return out
+
+
+def trace_lines(lines):
+    """The T lines STPROBE sends on the debug channel after its end line, each marking a step on its way out."""
+    return [line.rstrip("\r")[2:] for line in lines if line.startswith("T ")]
+
+
+def exit_missing(timeout, trace):
+    if trace:
+        return (f'no exit code from the Atari within {timeout:g} s; the ST\'s last trace marker was "{trace[-1]}"; '
+                "what arrived is saved")
+    return f"no exit code from the Atari within {timeout:g} s, and no trace marker after the report; what arrived is saved"
+
+
 def _kb(v):
     n = _num(v) if isinstance(v, str) else v
     return f"{int(n) // 1024} KB" if n is not None else "?"
@@ -517,6 +575,8 @@ def summarize(doc, roms=None):
         cookies = [k(x) for x in sorted(keys, key=lambda s: (len(s), s)) if x.startswith("sys.cookie.")]
         out.append(f"  cookie jar: {', '.join(cookies) if cookies else 'none'} ({k('sys.cookies', '0')})")
         k("sys.hz_200"); k("sys.frclock"); k("sys.sshiftmd")
+    if "crash.record" in keys:
+        out.extend(_crash_lines(k, keys))
     hooks = [x for x in sorted(keys) if x.startswith("vec.") or x.startswith("vblq.")]
     if hooks:
         out.append("Vectors and hooks (address, where it points, XBRA names)")
@@ -734,10 +794,14 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
                 f.write(png)
         except (ApiError, ValueError) as e:
             meta["screenshot_error"] = str(e)
+    trace = trace_lines(lines)
+    meta["trace"] = trace
     path = save(store, choice["report"], meta, stamp=stamp)
     _saved(path, load(path))
+    if trace:
+        emit("probe_trace", lines=trace)
     if r is None:
-        emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s; what arrived is saved")
+        emit("error", where="exec", error=exit_missing(timeout, trace))
         return 6
     if exit_code != 0:
         return 5

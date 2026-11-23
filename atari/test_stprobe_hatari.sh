@@ -30,10 +30,17 @@ probe="$work/tools/STPROBE.TOS"
 # TOS 1.00 report never reached the image). Just before quitting it dumps both ROM windows from the
 # emulated memory: Hatari patches a few bytes of TOS in memory (4 in each of TOS 1.00 and 1.04, seen
 # 2026-11-23), so the probe's rom.crc32 is checked against what the emulated ST really holds.
+# PLANT_AT=<vbl>: at that VBL, before the probe starts, write a made-up crash record into $380 (an address error
+# at PC $F404C reading $F404A, as TOS would save it), so the crash.* keys are checked on a record, not only on none.
 hatari_run() {   # NAME TOS [hatari args...]
   local name=$1 tos=$2
   shift 2
   printf 'b VBL > 6000 :once :file %s\n' "$work/$name-stop.ini" > "$work/$name.ini"
+  if [ -n "${PLANT_AT:-}" ]; then
+    printf 'b VBL > %s :once :file %s\n' "$PLANT_AT" "$work/$name-plant.ini" >> "$work/$name.ini"
+    printf 'w $380 $12 $34 $56 $78\nw $3c4 $03 0 0 0\nw $3cc 0 $15 0 $0f $40 $4a $4a $79 $23 0 0 $0f $40 $4c\n' \
+      > "$work/$name-plant.ini"
+  fi
   printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nquit 0\n' \
     "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" > "$work/$name-stop.ini"
   HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
@@ -59,7 +66,7 @@ hd_case() {      # NAME TOS CMDLINE  (empty CMDLINE: autostart the probe itself)
 }
 
 hd_case emutos-args "$emutos" 'L=2 M=1 K=0 O=C:\REPORT.TXT S=C:\SHOT.SCR B=C:\STPROBE.TOS'
-hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
+PLANT_AT=40 hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
 hd_case tos104 "$tos104" ''
 
 img="$work/disk-tos100.st"
@@ -144,6 +151,12 @@ for name, (path, rom, level) in cases.items():
     else:
         want(not [x for x in k if x.startswith(("hw.", "floppy."))] and "cpu.type" not in k and "video.ste_palette" not in k,
              "level 1 ran a level 2 probe")
+    if name == "emutos-l1":   # the planted record (PLANT_AT)
+        want(k.get("crash.record") == "yes" and k.get("crash.exception") == "3", f"crash.record {k.get('crash.record')} exception {k.get('crash.exception')}")
+        want(k.get("crash.stack", "").startswith("$0015000F $404A4A79 $2300000F $404C"), f"crash.stack {k.get('crash.stack')}")
+        want("PC $000F404C (RAM)" in "\n".join(stprobe.summarize(rep | {"meta": {}})), "summary of the planted record")
+    else:
+        want(k.get("crash.record") == "no", f"crash.record {k.get('crash.record')} after a cold boot")
     if name != "tos100":
         want("drives.C" in k, "drives.C")
     if name == "emutos-args":

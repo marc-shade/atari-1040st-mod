@@ -178,6 +178,17 @@ static void endl(void)
     emitraw();
 }
 
+/* After the end line: "T <what> <value>" on the debug channel only, one per step on the way out, so a host can
+   tell where an ST stopped that never reported its exit. The report parser reads only P lines. */
+static void trace(const char *what, i32 v)
+{
+    u16 i;
+    if (!dbg_on) return;
+    ln = 0; ls("T "); ls(what); lc(' '); lsdec(v);
+    for (i = 0; i < ln; i++) dbg_putc((u8)lb[i]);
+    dbg_putc('\n');
+}
+
 static void step(const char *name)
 {
     key("step"); ln--; lc(' '); ls(name); endl();
@@ -218,6 +229,7 @@ static u32 vecval[NVECS + 1];
 static u32 vecxbra[NVECS + 1][MAXXBRA + 1];   /* ids, then the final target in the last used slot */
 static u8 vecnx[NVECS + 1];
 static u32 resvalid, resvector;
+static u32 crashrec[27];    /* $380..$3EB: TOS's record of its last crash (see sec_sys) */
 static u16 nvbls;
 static u32 vblq[16], vblqx[16][MAXXBRA + 1];
 static u8 vblqn[16];
@@ -264,6 +276,7 @@ static i32 sv_snapshot(void)
     sv_b[0] = RD8(0x484);     /* conterm */
     resvalid = RD32(0x426);
     resvector = RD32(0x42a);
+    for (i = 0; i < 27; i++) crashrec[i] = RD32(0x380UL + 4UL * i);
     for (i = 0; i < NVECS; i++) {
         vecval[i] = RD32((u32)VECS[i].addr);
         vecnx[i] = in_ram(vecval[i]) ? walk_xbra(vecval[i], vecxbra[i]) : 0;
@@ -517,6 +530,20 @@ static void sec_sys(void)
     for (i = 0; i < ncookies; i++) {
         keyn("sys.cookie.", i); lid(cookies[i * 2]); lc(' '); lhex(cookies[i * 2 + 1], 8); endl();
     }
+    /* On an exception TOS saves the CPU state from $380: the magic $12345678, D0-D7, A0-A7, the exception
+       number in the top byte of $3C4, USP, then 16 words of supervisor stack, which start with the 68000's
+       exception frame. A warm reset keeps it, power-off clears it, and nothing dates it. */
+    kv_yes("crash.record", crashrec[0] == 0x12345678UL);
+    if (crashrec[0] == 0x12345678UL) {
+        kv_dec("crash.exception", crashrec[17] >> 24);
+        kv_hex("crash.usp", crashrec[18], 8);
+        key("crash.regs");
+        for (i = 1; i <= 16; i++) { if (i > 1) lc(' '); lhex(crashrec[i], 8); }
+        endl();
+        key("crash.stack");
+        for (i = 19; i < 27; i++) { if (i > 19) lc(' '); lhex(crashrec[i], 8); }
+        endl();
+    }
 }
 
 static void sec_vec(void)
@@ -768,9 +795,12 @@ i32 main(const u8 *cmd)
     ln = 0;
     ls("P end lines="); ldec(nlines); ls(" sum="); lhex(lsum, 8);
     emitraw();
+    trace("report.done", (i32)outn);
     say("\r\n");
     if (use_file) {
+        trace("file.start", (i32)outn);
         w = write_all(opt_out, (const u8 *)out, outn, 0, 0);
+        trace("file.done", w);
         if (w < 0) rc = 2;
     }
     if (overflow) rc = 3;
@@ -781,11 +811,16 @@ i32 main(const u8 *cmd)
     if (use_file) { say(w < 0 ? ", NOT written to " : ", written to "); say(opt_out); }
     if (overflow) say(", BUFFER FULL: truncated");
     say("\r\n");
+    trace("screen.done", 0);
     if (pause_s) {
         kio = (u32)xb_iorec(1);
         xb_supexec(sv_pause);
         if (key_hit) while (gd_cconis()) gd_cnecin();
     }
-    gd_mfree((i32)out);
+    trace("mfree", (i32)out);
+    w = gd_mfree((i32)out);
+    out = 0;
+    trace("mfree.done", w);
+    trace("exit", rc);
     return rc;
 }
