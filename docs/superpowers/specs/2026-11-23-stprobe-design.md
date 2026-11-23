@@ -155,9 +155,15 @@ which vectors are listed.
   card-file write crashed (10 bombs seen), and with no file the return to DevOps crashed (9 bombs seen). The first fault's program
   counter is lost: TOS's handler faulted again and overwrote the record at $380. Hatari shows clean exits
   on EmuTOS, TOS 1.04 and TOS 1.00, so the cause is in the runner environment and is not found.
-- `run --rom` and `R=1` follow from that. `R=1` passes in Hatari on TOS 1.04 only; `run --rom` passes
-  against a scripted cartridge only. Not observed on the real ST: the reset itself, DevOps's runner
-  coming back after it, and a second program after that.
+- `run --rom` and `R=1` follow from that. `R=1` passes in Hatari on TOS 1.04; `run --rom` passes against
+  a scripted cartridge. One run on the real ST (2026-11-23 14:44 EST, from a fresh power-on, log
+  `20261123-194414-run.jsonl`): intact report, every trace line through `reset 0` at 17.9 s, the runner
+  shown idle at that same poll, then `meminfo` unanswered (504) for 180 s while the cartridge reported
+  `active: true`. The screen was not recorded, so it is not known whether the ST hung in the reset, sat
+  at DevOps's setup menu, or reached the desktop without the runner. An ST-only reset is therefore not a
+  way back to a working runner on this machine; only a power-cycle is known to be.
+- Seen in that report and not explained: DevOps's hook ($F5D58) sat in `etv_timer` with `vec.vbl` in ROM,
+  where the morning's report had it in `vec.vbl`.
 - The default run (EmuTOS first) did not complete on the real ST that day; no attempt began on a freshly
   powered ST, so it is undecided. The anti-goal "a probe that can hang or crash the ST in its default
   mode" is therefore not met yet on this machine.

@@ -33,9 +33,10 @@ Exit codes: 0 ok; 1 report damaged or incomplete; 2 device unreachable; 3 the AP
 
 Gaps / not covered: the run path depends on DevOps's runner and GEMDRIVE on drive --drive (C by default);
 EmuTOS replaces the running OS for a runner probe, so os.* and vec.* describe EmuTOS there (rom.* still
-reads the ROM); studio mode, Hatari and run --rom probe a real TOS as the running OS. run --rom is proven
-against a scripted cartridge only (test_stprobe.RunModeTest); STPROBE's R=1 ending is proven in Hatari on
-TOS 1.04; whether the DevOps runner takes programs again after that reset on the real ST is not yet observed.
+reads the ROM); studio mode, Hatari and run --rom probe a real TOS as the running OS. run --rom is tested
+against a scripted cartridge (test_stprobe.RunModeTest) and STPROBE's R=1 ending in Hatari on TOS 1.04. Its
+one run on the real ST (2026-11-23) delivered the report and reached the reset, but the ST did not answer
+the runner again within 180 s: there the run ends with 6 and the ST needs its power switch.
 """
 import binascii
 import glob

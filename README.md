@@ -116,7 +116,8 @@ takes a key on the ST (X on the app's setup screen).
 (and a screenshot, if asked) to the card and return to DevOps. `probe run --rom` probes the ROM TOS that is running:
 no EmuTOS, no file on the card, the report over the cartridge's debug stream alone, and STPROBE restarts the ST
 when it is done, because on the 1040ST this was built for a program that returns to DevOps under TOS 1.00 crashes
-(see Gaps). The worker then waits until the runner is idle and the ST answers again. Every `probe run` keeps a log
+(see Gaps). The worker then waits until the runner is idle and the ST answers again; on that 1040ST it did not
+(see Gaps), and the run ends with exit code 6 and the report saved. Every `probe run` keeps a log
 under `probes/logs` in the data folder: each call to the cartridge with its timing, every line the ST sent, and the
 traceback if the worker failed. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
 line STPROBE marks each step of its way out, so a run that dies names the last step it reached.
@@ -164,9 +165,11 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   operating system call after the card-file write crashed (10 bombs seen). With no file, the return to DevOps
   crashed (9 bombs seen). Under Hatari the same endings are clean on EmuTOS, TOS 1.04 and TOS 1.00, so the fault is in the
   runner's environment; its cause is not found.
-- `probe run --rom` is built on those runs and has not run on the real ST. It is proven against a scripted
-  cartridge, and STPROBE's own reset under Hatari on TOS 1.04. Not yet seen: whether DevOps's runner comes back
-  and takes programs after that reset.
+- `probe run --rom` ran once on the real ST (2026-11-23, from a fresh power-on): the report arrived intact and
+  STPROBE reached its reset, but the ST did not answer the runner again within 180 s, while the cartridge kept
+  reporting the runner as active. So this mode gets the report and still leaves the ST needing its power switch.
+  What the ST's screen showed was not recorded. The same reset passes under Hatari on TOS 1.04, where no
+  cartridge is modelled.
 - The default `probe run` (EmuTOS first) failed on the real ST in every attempt that day: EmuTOS's load or start
   never returned. None of those attempts began on a freshly powered ST, so this is undecided. The same step
   worked for `st image` on 2026-10-24.
