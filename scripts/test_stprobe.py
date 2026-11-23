@@ -238,6 +238,17 @@ class CrashRecordTest(unittest.TestCase):
     def test_no_record(self):
         self.assertIn("crash record at $380: none", self.summary({"crash.record": "no"}))
 
+    def test_a_stack_at_the_top_of_ram_is_not_read_as_a_frame(self):
+        # the record the real ST held on 2026-11-23: the supervisor stack 8 bytes below the top of 1 MB, so most
+        # of the 16 saved words were read from beyond RAM
+        text = self.summary({"mem.phystop": "$00100000", "crash.record": "yes", "crash.exception": "2", "crash.usp": "$00004D60",
+                             "crash.regs": "$000F8000 $00000009 $0006FFFF $88FB0800 $00FA2804 $0000FFFF $0000FFFF $00000000 "
+                                           "$000FC880 $00FC0CE4 $000FC880 $000F7000 $00004D58 $00000000 $000F8002 $000FFFF8",
+                             "crash.stack": "$4E7600E0 $00E04E75 $4E754E75 $4E754E75 $4E754E75 $4E754E75 $4E754E75 $4E754E75"})
+        self.assertIn("exception 2 (bus error)", text)
+        self.assertNotIn("PC $4E754E75", text)
+        self.assertIn("supervisor stack at $000FFFF8, 8 bytes below the top of RAM: the saved stack is not a whole exception frame", text)
+
 
 class TraceTest(unittest.TestCase):
     """After its end line STPROBE marks each step to its exit as a T line on the debug channel."""
@@ -249,6 +260,12 @@ class TraceTest(unittest.TestCase):
     def test_t_lines_after_the_end_line_do_not_damage_the_report(self):
         rep = stprobe.parse_report(finish(SAMPLE) + "T file.start 3037\nT exit 0\n")
         self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_a_lost_program_names_the_last_trace_marker(self):
+        import sidecart
+        self.assertEqual(stprobe.exit_lost(["file.start 3371", "file.done 0"]),
+                         sidecart.LOST + '; the ST\'s last trace marker was "file.done 0"; what arrived is saved')
+        self.assertEqual(stprobe.exit_lost([]), sidecart.LOST + "; no trace marker after the report; what arrived is saved")
 
     def test_a_missing_exit_names_the_last_trace_marker(self):
         self.assertEqual(stprobe.exit_missing(120, ["file.start 3037"]),

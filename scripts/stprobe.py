@@ -423,7 +423,14 @@ def _crash_lines(k, keys):
     phystop = _hex(keys, "mem.phystop") or 0x400000
     out = ["Crash record (TOS, at $380; kept by a warm reset, undated)"]
     head = f"  exception {exc} ({EXCEPTIONS.get(exc, 'other')})"
-    if exc in (2, 3) and len(words) >= 7:
+    regs = k("crash.regs").split()
+    ssp = int(regs[15].lstrip("$"), 16) if len(regs) == 16 else None
+    need = 14 if exc in (2, 3) else 6          # bytes of the 68000's frame for this exception
+    if ssp is not None and ssp < phystop < ssp + need:
+        # TOS copied 16 words from the stack pointer; past the top of RAM there is no memory to read
+        head += (f": supervisor stack at ${ssp:08X}, {phystop - ssp} bytes below the top of RAM: the saved stack is "
+                 "not a whole exception frame, so no PC")
+    elif exc in (2, 3) and len(words) >= 7:
         pc, access = (words[5] << 16) | words[6], (words[1] << 16) | words[2]
         head += (f": PC ${pc:08X} ({_where(pc, phystop)}), access address ${access:08X} ({_where(access, phystop)}), "
                  f"instruction ${words[3]:04X}, SR ${words[4]:04X}, function code ${words[0] & 0x1F:02X}")
@@ -431,7 +438,6 @@ def _crash_lines(k, keys):
         pc = (words[1] << 16) | words[2]
         head += f": PC ${pc:08X} ({_where(pc, phystop)}), SR ${words[0]:04X}"
     out.append(head)
-    regs = k("crash.regs").split()
     if len(regs) == 16:
         out.append("  " + " ".join(f"{n}={v}" for n, v in zip(REGS[:8], regs[:8])))
         out.append("  " + " ".join(f"{n}={v}" for n, v in zip(REGS[8:], regs[8:])))
@@ -450,6 +456,12 @@ def exit_missing(timeout, trace):
         return (f'no exit code from the Atari within {timeout:g} s; the ST\'s last trace marker was "{trace[-1]}"; '
                 "what arrived is saved")
     return f"no exit code from the Atari within {timeout:g} s, and no trace marker after the report; what arrived is saved"
+
+
+def exit_lost(trace):
+    import sidecart
+    marker = f'the ST\'s last trace marker was "{trace[-1]}"' if trace else "no trace marker after the report"
+    return f"{sidecart.LOST}; {marker}; what arrived is saved"
 
 
 def _kb(v):
@@ -802,6 +814,9 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local):
         emit("probe_trace", lines=trace)
     if r is None:
         emit("error", where="exec", error=exit_missing(timeout, trace))
+        return 6
+    if r.get("lost"):
+        emit("error", where="exec", error=exit_lost(trace))
         return 6
     if exit_code != 0:
         return 5

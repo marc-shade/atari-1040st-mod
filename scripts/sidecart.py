@@ -335,8 +335,15 @@ def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
     return False
 
 
+LOST = "the program never returned: the runner is idle again with no exit code (the ST crashed or restarted)"
+
+
 def wait_exit(c, before, started, timeout, on_tick=None):
-    """Poll the runner until the exec that followed `before` reports an exit code. Returns the state or None on timeout."""
+    """Poll the runner until the exec that followed `before` reports an exit code. Returns the state, or None on
+    timeout. A runner that was busy with the exec and is idle again without a finish time or an exit code has lost
+    the program (seen 2026-11-23: STPROBE crashed, TOS restarted, the runner came back 65 s in); that state is
+    returned at once with "lost": True instead of waiting out the timeout."""
+    seen_busy = False
     while time.time() - started < timeout:
         if on_tick:
             on_tick()
@@ -347,6 +354,11 @@ def wait_exit(c, before, started, timeout, on_tick=None):
             r = None
         if r and r.get("last_finished_at_ms") != before.get("last_finished_at_ms") and r.get("last_exit_code") is not None:
             return r
+        if r and r.get("busy"):
+            seen_busy = True
+        elif (r and seen_busy and r.get("last_command") == "PEXEC_EXEC" and r.get("last_finished_at_ms") is None
+              and r.get("last_exit_code") is None):
+            return {**r, "lost": True}
         time.sleep(0.5)
     return None
 
@@ -636,6 +648,9 @@ def cmd_exec(c, path, cmdline, timeout):
     finish(c)
     if r is None:
         emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s")
+        return 6
+    if r.get("lost"):
+        emit("error", where="exec", error=LOST)
         return 6
     emit("runner_exit", path=norm_path(path), exit_code=r.get("last_exit_code"), elapsed=round(time.time() - started, 1))
     return 0 if r.get("last_exit_code") == 0 else 1
