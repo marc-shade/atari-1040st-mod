@@ -24,6 +24,7 @@ export type Input = {
   out?: string; format?: boolean; noverify?: boolean; files?: string[]; other?: string
   entry?: string; index?: number; card?: boolean
   fix?: boolean; category?: string; title?: string; filter?: string
+  level?: number; screenshot?: boolean; report?: string; all?: boolean; source?: string
   view?: string; group?: string
 }
 type Field = Exclude<keyof Input, 'action'>
@@ -51,7 +52,7 @@ type Spec = {
 
 export const RIG: { key: string; title: string; lines: string[] }[] = [
   { key: 'st', title: 'Atari 1040ST', lines: [
-    'TOS 1.00 in ROM, 1 MB of RAM (a 4 MB kit is on order), one internal 3.5" double-density drive, colour monitor only:',
+    'TOS 1.00 in ROM (six socketed chips), 1 MB of RAM (the 4 MB kit will not be fitted), one internal 3.5" double-density drive, colour monitor only:',
     'titles that need the mono monitor cannot run here (the library marks them).',
     'Drive A: 720 KB = 80 cylinders x 2 heads x 9 sectors, MFM, FAT12. A raw sector dump of such a disk is a .ST image.',
     'Studio mode boots /FLOPPIES/STUDIO.ST from the cartridge: TOS 1.04 is loaded into RAM, then the STUDIO menu starts',
@@ -111,6 +112,7 @@ const NEEDS: Partial<Record<Script, string>> = {
   'card.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
   'studio.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
   'library.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'stprobe.py': 'probe run needs DevOps with its runner active: at Booster, /atari cart launch devops; probe pull needs DevOps or the File Manager.',
   'booster.py': 'Booster must be up: from the File Manager /atari cart back; from DevOps or studio mode press X on the ST\'s setup screen.',
 }
 
@@ -151,6 +153,7 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'card', title: 'Card files: the GEMDRIVE folder, D: on the ST (DevOps or the File Manager running)', first: 'ls' },
   { key: 'fm', title: 'File Manager: the whole card, floppy images on the card, downloads (File Manager running)', first: 'ls' },
   { key: 'st', title: 'The Atari through the DevOps runner, and its drive A: (DevOps running)', first: 'status' },
+  { key: 'probe', title: 'STPROBE: what the ST reports about itself (run needs DevOps; list, show, diff and import read this host)', first: 'list' },
   { key: 'usb', title: 'USB floppy drive on this host', first: 'probe' },
   { key: 'img', title: 'Floppy image files on this host', first: 'shelf' },
   { key: 'menu', title: 'STUDIO boot menu (the master list is on this host; push and pull need a manage app)', first: 'show' },
@@ -289,6 +292,20 @@ export const SPECS: Spec[] = [
   { group: 'st', verb: 'write', usage: 'IMAGE [--format] [--noverify] --yes', help: 'write a .ST or .MSA (a host file or a card path) to the floppy in drive A:, each track read back; --format formats first (9 or 10 sectors)',
     pos: ['image'], need: ['image'], confirm: 'replaces everything on the floppy in the Atari\'s drive A:' },
 
+  // ---- STPROBE
+  { group: 'probe', verb: 'run', usage: '[--level 1|2] [--midi SECONDS] [--screenshot]',
+    help: 'run STPROBE.TOS through the DevOps runner (EmuTOS is started first when ROM TOS is up, as for st image), store the report on this host and show it; level 2 (the default) adds guarded hardware reads, the CPU type and drive A:\'s boot sector',
+    plan: (i => ({ script: 'stprobe.py', args: ['run', '--level', String(i.level ?? 2), '--midi', String(Math.round(i.seconds ?? 2)), ...flag(i.screenshot, '--screenshot')], slow: 'probe run' })) },
+  { group: 'probe', verb: 'list', usage: '', help: 'the stored reports, oldest first: source, ROM and OS versions, top of RAM', plan: (() => ({ script: 'stprobe.py', args: ['list'], local: true })) },
+  { group: 'probe', verb: 'show', usage: '[REPORT]', help: 'one report decoded section by section (REPORT: latest, -2, a source such as hatari-tos100, a stored name, or a file)', pos: ['report'],
+    plan: (i => ({ script: 'stprobe.py', args: ['show', ...(i.report ? [i.report] : [])], local: true })) },
+  { group: 'probe', verb: 'diff', usage: '[A] [B] [--all]', help: 'what changed from A (default -2) to B (default latest); timers, clocks and rates within 5% are skipped unless --all', pos: ['report', 'other'],
+    plan: (i => ({ script: 'stprobe.py', args: ['diff', ...(i.report || i.other ? [v(i.report, '-2')] : []), ...(i.other ? [i.other] : []), ...flag(i.all, '--all')], local: true })) },
+  { group: 'probe', verb: 'import', usage: 'FILE [--source NAME]', help: 'store a report file from this host (one a studio-mode run wrote, copied off, or one from Hatari)', pos: ['local'], need: ['local'],
+    plan: (i => ({ script: 'stprobe.py', args: ['import', v(i.local), '--source', v(i.source, 'import')], local: true })) },
+  { group: 'probe', verb: 'pull', usage: '[REMOTE] [--source NAME]', help: 'fetch a report from the card (default /STPROBE.TXT, where a run from the STUDIO menu writes it) and store it', pos: ['remote'],
+    plan: (i => ({ script: 'stprobe.py', args: ['pull', ...(i.remote ? [i.remote] : []), '--source', v(i.source, 'studio')] })) },
+
   // ---- USB floppy drive
   { group: 'usb', verb: 'probe', usage: '', help: 'the drive\'s identity and what it says about the disk in it' },
   { group: 'usb', verb: 'image', usage: '[OUT.img]', help: 'read the disk track by track with retries into a raw image', pos: ['out'] },
@@ -355,6 +372,7 @@ export function helpText(group?: string): string {
 const GROUP_ALIASES: Record<string, string> = {
   cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
   runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
+  probe: 'probe', stprobe: 'probe',
 }
 function aliasOf(word: string): string {
   return GROUP_ALIASES[word] ?? ''
@@ -362,11 +380,13 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
+  screenshot: 'screenshot', all: 'all',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
+  level: 'level', midi: 'seconds', source: 'source',
 }
-const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size'])
+const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level'])
 const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
 
 function tokenize(line: string): string[] {

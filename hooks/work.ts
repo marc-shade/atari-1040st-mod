@@ -19,10 +19,10 @@ const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null a
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 
-export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py'
+export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py'
 
 /** The workers that talk to the cartridge: each takes --host first. */
-const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py'])
+const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py', 'stprobe.py'])
 
 export function isNetworked(script: Script): boolean {
   return NETWORKED.has(script)

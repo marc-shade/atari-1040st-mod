@@ -23,6 +23,7 @@ const TOOL_DESCRIPTION =
   'imgput, imgrm, imgren, mkst, convert, stx, unzip, fetch, db, dbget), st_* (status, run, log, cd, res, meminfo, adv, adv_meminfo, reset, ' +
   'jump, ramload, image, write), usb_* (probe, image, watch, verify, write), img_* (shelf, info, ls, new, add, extract, rm, mkdir, msa2st, ' +
   'st2msa, compare), menu_* (show, add, set, rm, wait, push, pull), studio_build, studio_start, lib_* (status, titles, programs, verify), ' +
+  'probe_* (run, list, show, diff, import, pull: STPROBE, what the ST reports about itself, stored on this host), ' +
   'midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
@@ -35,7 +36,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   key: { type: 'string', description: 'cart_set: HOSTNAME, SD_BAUD_RATE_KB, WIFI_COUNTRY, WIFI_POWER or WIFI_RSSI' },
   value: { type: 'string', description: 'cart_set: the new value' },
   confirm: { type: 'boolean', description: 'true to go ahead with an action that deletes, overwrites, replaces an app, changes a cartridge setting or resets a device' },
-  remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST)' },
+  remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST); probe_pull: the report (default /STPROBE.TXT)' },
   to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image' },
   local: { type: 'string', description: 'a file or folder on this host' },
   name: { type: 'string', description: 'st_image: 8.3 stem of the image; fm_ren / fm_imgren: the new name; fm_mkst: the image\'s name' },
@@ -45,7 +46,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   dry: { type: 'boolean', description: 'card_sync: only say what would be uploaded' },
   image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a card path), on the card for fm_img*' },
   inner: { type: 'string', description: 'a path inside an image' },
-  other: { type: 'string', description: 'img_compare: the second image' },
+  other: { type: 'string', description: 'img_compare: the second image; probe_diff: the second report (default latest)' },
   folder: { type: 'string', description: 'fm_mkst / fm_fetch / fm_dbget: the folder on the card; img_shelf: a folder on this host' },
   kind: { type: 'string', description: 'fm_mkst: 360KB, 720KB, 1.44MB or 2.88MB; img_new: 720, 360, 800, 400, 820 or 410' },
   label: { type: 'string', description: 'fm_mkst / img_new: the volume label' },
@@ -55,7 +56,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   dbpath: { type: 'string', description: 'fm_dbget: the path of a fm_db hit' },
   path: { type: 'string', description: 'st_run: the program on the card, such as /TOOLS/STIMAGE.TOS; st_cd: a folder' },
   cmdline: { type: 'string', description: 'st_run: the program\'s command line' },
-  seconds: { type: 'number', description: 'st_log / usb_watch: how long; menu_wait: the countdown before entry 1 starts' },
+  seconds: { type: 'number', description: 'st_log / usb_watch: how long; menu_wait: the countdown before entry 1 starts; probe_run: how long to listen on MIDI in (default 2, 0 to 60)' },
   rez: { type: 'string', description: 'st_res: low or med' },
   address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
   size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
@@ -71,6 +72,11 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   title: { type: 'string', description: 'lib_programs / lib_verify: one title, as DIR or CAT/DIR' },
   filter: { type: 'string', description: 'lib_titles: a category, any | d20 | juno | other, mono, shareware, part of a title, or all' },
   view: { type: 'string', description: 'view: studio, floppies, card, library or rig' },
+  level: { type: 'number', description: 'probe_run: 1 (ROM, OS, memory, vectors, speed, video, ports, drives, MIDI) or 2 (the default: also guarded hardware reads, the CPU type, drive A:\'s boot sector)' },
+  screenshot: { type: 'boolean', description: 'probe_run: also keep the ST\'s screen as a PNG beside the report' },
+  report: { type: 'string', description: 'probe_show / probe_diff: a stored report: latest, -2, a source name such as hatari-tos100, a stored name, or a file' },
+  all: { type: 'boolean', description: 'probe_diff: also compare timers, clocks and measured rates' },
+  source: { type: 'string', description: 'probe_import / probe_pull: the name the report is stored under, such as studio or hatari-tos100' },
   group: { type: 'string', description: `help: one of ${GROUPS.map(g => g.key).join(', ')}` },
 }
 
@@ -82,7 +88,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: COMMAND,
       description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, floppies (drive A:, USB, images), the STUDIO menu and the music library',
-      argumentHint: 'status | cart | card | fm | st | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
+      argumentHint: 'status | cart | card | fm | st | probe | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,

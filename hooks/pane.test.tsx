@@ -103,6 +103,26 @@ const SHELF_LINE = JSON.stringify({
   ],
 })
 
+// stprobe.py list, show and diff over the Hatari reference reports, and the end of a run (captured 2026-11-23,
+// lines trimmed, the store moved to the neutral home folder).
+const STORE = '/home/user/atari-st/probes'
+const PROBE_LIST_LINES = [
+  JSON.stringify({ ev: 'probe_entry', path: `${STORE}/20261123-130013-hatari-tos100.json`, stamp: '20261123-130013', source: 'hatari-tos100', ok: true, keys: 129, rom: '$0100', os: '$0100', phystop: '$00100000' }),
+  JSON.stringify({ ev: 'probe_entry', path: `${STORE}/20261123-130013-hatari-tos104.json`, stamp: '20261123-130013', source: 'hatari-tos104', ok: true, keys: 131, rom: '$0104', os: '$0104', phystop: '$00100000' }),
+  JSON.stringify({ ev: 'probe_list', count: 2, store: STORE }),
+].join('\n')
+const PROBE_SHOW_LINE = JSON.stringify({ ev: 'probe_report', path: `${STORE}/20261123-130013-hatari-tos100.json`, lines: [
+  'STPROBE report 20261123-130013 from hatari-tos100 (format 1, level 2, intact)', 'ROM',
+  '  TOS 1.00 of 1985-11-20, USA, NTSC 60 Hz; at $00FC0000, 192 KB', '  crc32 $8197042E (no ROM image on this host matches)'] })
+const PROBE_DIFF_LINE = JSON.stringify({ ev: 'probe_diff', lines: [
+  '20261123-130013-hatari-tos104.json -> 20261123-130013-hatari-tos100.json: 43 difference(s) (volatile keys skipped, measured values within 5% ignored)',
+  '  - drives.C total=268435456 free=268435456 cluster=1024', '  drives.current: C -> A'] })
+const PROBE_RUN_LINES = [
+  JSON.stringify({ ev: 'probe_step', step: 'rom' }),
+  JSON.stringify({ ev: 'probe_saved', path: `${STORE}/20261123-140000-runner.json`, ok: true, problems: [], last_step: 'end', keys: 144, source: 'runner', transport: 'file' }),
+  JSON.stringify({ ev: 'probe_report', path: `${STORE}/20261123-140000-runner.json`, lines: ['STPROBE report 20261123-140000 from runner (format 1, level 1, intact)'] }),
+].join('\n') + '\n'
+
 type Seen = { ran: string[]; spawned: string[] }
 
 // Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
@@ -134,12 +154,14 @@ function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
     else if (argv.includes('sidecart.py')) out = SIDECART_LINE
     else if (argv.includes('library.py')) out = LIBRARY_LINES
     else if (argv.includes('stdisk.py')) out = SHELF_LINE
+    else if (argv.includes('stprobe.py')) out = argv.includes('"list"') ? PROBE_LIST_LINES : argv.includes('"show"') ? PROBE_SHOW_LINE : PROBE_DIFF_LINE
     return { value: { exitCode: 0, stdout: out ? out + '\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.spawn', async function* (_, e) {
     const argv = JSON.stringify(e)
     seen.spawned.push(argv)
     if (argv.includes('booster.py') && argv.includes('"launch"')) yield { stream: 'stdout' as const, text: LAUNCH_LINES }
+    if (argv.includes('stprobe.py') && argv.includes('"run"')) yield { stream: 'stdout' as const, text: PROBE_RUN_LINES }
     return { value: { code: 0, signal: null } }
   })
   return seen
@@ -331,4 +353,26 @@ test('an option wins over the settings file, and the settings file over the defa
   const detect = seen.ran.find(a => a.includes('card.py') && a.includes('"detect"')) ?? ''
   expect(detect).toContain('"--host","192.0.2.77"')
   expect(detect).toContain('"SIDECART_HOST":"192.0.2.77"')
+})
+
+test('probe list, show and diff read the stored reports; probe run is a job whose flags reach the worker', async ($, on) => {
+  const seen = engine(on)
+  // the startup's own workers run in the background, so look for the last stprobe.py call, not the last call
+  const lastProbe = (calls: string[]) => [...calls].reverse().find(a => a.includes('stprobe.py')) ?? ''
+  await $.session.start(START)
+  const list = (await $.command.run({ command: 'atari', args: 'probe', ...TYPED })).text ?? ''
+  expect(list).toMatch(/20261123-130013\s+hatari-tos100\s+intact\s+ROM \$0100\s+OS \$0100\s+top of RAM \$00100000\s+129 keys/)
+  expect(list).toMatch(/2 report\(s\) in \/home\/user\/atari-st\/probes/)
+  expect((await $.command.run({ command: 'atari', args: 'probe show hatari-tos100', ...TYPED })).text).toMatch(/TOS 1\.00 of 1985-11-20/)
+  expect(lastProbe(seen.ran)).toMatch(/stprobe\.py","--host","[^"]+","show","hatari-tos100"\]/)
+  expect((await $.command.run({ command: 'atari', args: 'probe diff hatari-tos104 hatari-tos100 --all', ...TYPED })).text).toMatch(/43 difference\(s\)/)
+  expect(lastProbe(seen.ran)).toMatch(/"diff","hatari-tos104","hatari-tos100","--all"\]/)
+  // the tool with only the second report: the first defaults to the one before the latest
+  await $.tool.call({ tool: TOOL, action: 'probe_diff', other: 'hatari-tos100' })
+  expect(lastProbe(seen.ran)).toMatch(/"diff","-2","hatari-tos100"\]/)
+
+  const run = (await $.command.run({ command: 'atari', args: 'probe run --level 1 --midi 5 --screenshot', ...TYPED })).text ?? ''
+  expect(lastProbe(seen.spawned)).toMatch(/stprobe\.py","--host","[^"]+","run","--level","1","--midi","5","--screenshot"\]/)
+  expect(run).toMatch(/report stored: \/home\/user\/atari-st\/probes\/20261123-140000-runner\.json \(144 keys from runner via file\)/)
+  expect(run).toMatch(/from runner \(format 1, level 1, intact\)/)
 })

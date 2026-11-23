@@ -6,7 +6,7 @@
 # floppy A:) and RUNARGS.TOS (test helper: starts a program with a command line
 # read from a file, since Hatari's --auto cannot pass one). Named explicitly it
 # also builds STUDIO.PRG (studio), POSTMORT.TOS (postmort), BOARDPRB.TOS
-# (boardprb), RESERVE.PRG (reserve) and TOP4MB.PRG (top4mb).
+# (boardprb), RESERVE.PRG (reserve), TOP4MB.PRG (top4mb) and STPROBE.TOS (stprobe).
 # Needs: dnf install gcc-m68k-linux-gnu binutils-m68k-linux-gnu
 # Proves position independence by linking each program at two bases and
 # comparing the binaries, and refuses a build that needs a GOT.
@@ -30,15 +30,28 @@ CFLAGS="-m68000 -mpcrel -Os -ffreestanding -fno-builtin -fno-common -fno-tree-lo
 
 $CC $CFLAGS -c "$here/crt0.S" -o "$obj/crt0.o"
 
+# TOS traps may change d0-d2/a0-a2 (the Atari calling convention), but GCC's m68k convention expects
+# d2/a2 to survive a call, and the stubs in crt0.S do not save them. A program named here is compiled
+# to treat d2/a2 as scratch. STPROBE needs it: TOS 1.00's Iorec loads a2, and the probe then jumped
+# through the clobbered a2 (seen in Hatari, 2026-11-23). The older programs are left as built and
+# proven; they carry the same latent risk.
+trap_safe=" stprobe "
+
 build_one() {
-  local src=$1 name=$2
-  $CC $CFLAGS -c "$here/$src.c" -o "$obj/$src.o"
+  local src=$1 name=$2 extra=() cflags=$CFLAGS
+  [[ "$trap_safe" == *" $src "* ]] && cflags="$CFLAGS -fcall-used-d2 -fcall-used-a2"
+  $CC $cflags -c "$here/$src.c" -o "$obj/$src.o"
   if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
     echo "$src.o needs a GOT; -mpcrel did not take" >&2
     exit 1
   fi
-  $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$obj/crt0.o" "$obj/$src.o"
-  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$obj/crt0.o" "$obj/$src.o"
+  # a program with its own stubs (<src>_sys.S) links them after crt0, so other programs stay byte-identical
+  if [ -f "$here/${src}_sys.S" ]; then
+    $CC $CFLAGS -c "$here/${src}_sys.S" -o "$obj/${src}_sys.o"
+    extra=("$obj/${src}_sys.o")
+  fi
+  $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$obj/crt0.o" "$obj/$src.o" "${extra[@]}"
+  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$obj/crt0.o" "$obj/$src.o" "${extra[@]}"
   $OBJCOPY -O binary "$obj/$src.elf" "$obj/$src.bin"
   $OBJCOPY -O binary "$obj/${src}2.elf" "$obj/${src}2.bin"
   if ! cmp -s "$obj/$src.bin" "$obj/${src}2.bin"; then
@@ -67,6 +80,7 @@ for p in "${progs[@]}"; do
     boardprb) build_one boardprb BOARDPRB.TOS ;;
     reserve) build_one reserve RESERVE.PRG ;;
     top4mb) build_one top4mb TOP4MB.PRG ;;
-    *) echo "unknown program $p (stimage, stwrite, runargs, studio, postmort, boardprb, reserve, top4mb)" >&2; exit 2 ;;
+    stprobe) build_one stprobe STPROBE.TOS ;;
+    *) echo "unknown program $p (stimage, stwrite, runargs, studio, postmort, boardprb, reserve, top4mb, stprobe)" >&2; exit 2 ;;
   esac
 done

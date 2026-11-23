@@ -1,0 +1,164 @@
+#!/bin/bash
+# Build STPROBE.TOS and run it in Hatari (a 1 MB ST) four ways, then check every report:
+#   emutos-args  EmuTOS, GEMDOS drive C:, started by RUNARGS.TOS with a full command line (level 2,
+#                report file, screenshot, card read test), a pattern disk in drive A:
+#   emutos-l1    the same at level 1: no guarded probes, no floppy read
+#   tos104       TOS 1.04, autostarted from C: with an empty command line (the studio-menu defaults)
+#   tos100       this ST's own TOS 1.00 dump, from the AUTO folder of a boot floppy (Hatari refuses
+#                GEMDOS drive + autostart below TOS 1.04), report written to the floppy
+#   test_stprobe_hatari.sh [WORKDIR]      reports and logs stay in WORKDIR (default $ATARI_HOME/build/stprobe-test)
+# Needs hatari, mtools (via scripts/stdisk.py) and the ROM images in $ATARI_HOME/roms.
+#
+# Gaps / not covered: Hatari has no SidecarTridge, so the debug channel (D=1), GEMDRIVE and the DevOps
+# runner path are not exercised here; MIDI input is always silent; the CPU, copy and card rates are
+# Hatari's, not the ST's.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+home=${ATARI_HOME:-$HOME/atari-st}
+work=${1:-$home/build/stprobe-test}
+emutos=/usr/share/hatari/tos.img
+tos104=${TOS104:-$home/roms/tos104us.img}
+tos100=${TOS100:-$home/roms/tos100-own-1040st-20261025.img}
+rm -rf "$work"
+mkdir -p "$work/home" "$work/tools"
+bash "$here/build.sh" "$work/tools" stprobe runargs || { echo "FAIL build"; exit 2; }
+probe="$work/tools/STPROBE.TOS"
+
+# Each run stops through Hatari's debugger after 6000 VBLs instead of --run-vbls: that exit ejects the
+# floppy, which is when Hatari writes a changed disk back to its image file (--run-vbls skips it, so the
+# TOS 1.00 report never reached the image). Just before quitting it dumps both ROM windows from the
+# emulated memory: Hatari patches a few bytes of TOS in memory (4 in each of TOS 1.00 and 1.04, seen
+# 2026-11-23), so the probe's rom.crc32 is checked against what the emulated ST really holds.
+hatari_run() {   # NAME TOS [hatari args...]
+  local name=$1 tos=$2
+  shift 2
+  printf 'b VBL > 6000 :once :file %s\n' "$work/$name-stop.ini" > "$work/$name.ini"
+  printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nquit 0\n' \
+    "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" > "$work/$name-stop.ini"
+  HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
+    --tos "$tos" --machine st --memsize 1 --monitor rgb \
+    --fast-forward on --fastfdc on --fast-boot on --sound off --statusbar off \
+    --log-file "$work/$name.log" --log-level info --parse "$work/$name.ini" "$@" \
+    < /dev/null > "$work/$name.out" 2>&1
+  echo "hatari $name rc=$?"
+}
+
+hd_case() {      # NAME TOS CMDLINE  (empty CMDLINE: autostart the probe itself)
+  local name=$1 tos=$2 cmd=$3 hd="$work/hd-$1"
+  mkdir -p "$hd"
+  cp "$probe" "$hd/STPROBE.TOS"
+  /usr/bin/python3 -I "$here/mkdisk.py" "$work/disk-$name.st" --pattern >/dev/null || exit 2
+  if [ -n "$cmd" ]; then
+    cp "$work/tools/RUNARGS.TOS" "$hd/RUNARGS.TOS"
+    printf 'C:\\STPROBE.TOS\r\n%s\r\n' "$cmd" > "$hd/RUNARGS.TXT"
+    hatari_run "$name" "$tos" --disk-a "$work/disk-$name.st" --harddrive "$hd" --auto 'C:\RUNARGS.TOS'
+  else
+    hatari_run "$name" "$tos" --disk-a "$work/disk-$name.st" --harddrive "$hd" --auto 'C:\STPROBE.TOS'
+  fi
+}
+
+hd_case emutos-args "$emutos" 'L=2 M=1 K=0 O=C:\REPORT.TXT S=C:\SHOT.SCR B=C:\STPROBE.TOS'
+hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
+hd_case tos104 "$tos104" ''
+
+img="$work/disk-tos100.st"
+py() { /usr/bin/python3 -I "$root/scripts/stdisk.py" "$@" >> "$work/stdisk.log" 2>&1 || { echo "FAIL stdisk $*"; exit 2; }; }
+py new "$img" --kind 720 --label PROBE
+py mkdir "$img" /AUTO
+cp "$probe" "$work/tools/STPROBE.PRG"
+py add "$img" "$work/tools/STPROBE.PRG" --to /AUTO
+hatari_run tos100 "$tos100" --disk-a "$img"
+py extract "$img" --out "$work/disk-tos100"
+
+/usr/bin/python3 -I - "$root/scripts" "$work" "$tos104" "$tos100" <<'EOF'
+import binascii, os, struct, sys
+sys.path.insert(0, sys.argv[1])
+import stprobe
+work, tos104, tos100 = sys.argv[2:5]
+
+def find(top, name):
+    for d, _, files in os.walk(top):
+        for f in files:
+            if f.upper() == name:
+                return os.path.join(d, f)
+    return None
+
+def rom_version(path):
+    data = open(path, "rb").read()
+    return f"${struct.unpack('>H', data[2:4])[0]:04X}"
+
+def emulated_rom_crc(name, base):
+    """crc32 of the ROM window the run dumped from emulated memory, or None."""
+    size = {"$00FC0000": 0x30000, "$00E00000": 0x40000}.get(base)
+    path = os.path.join(work, f"{name}-rom-{base[3:].lower()}.bin")
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    return f"${binascii.crc32(data[:size]) & 0xFFFFFFFF:08X}" if size and len(data) >= size else None
+
+cases = {
+    "emutos-args": (os.path.join(work, "hd-emutos-args", "REPORT.TXT"), None, 2),
+    "emutos-l1": (os.path.join(work, "hd-emutos-l1", "REPORT.TXT"), None, 1),
+    "tos104": (find(os.path.join(work, "hd-tos104"), "STPROBE.TXT"), tos104, 2),
+    "tos100": (find(os.path.join(work, "disk-tos100"), "STPROBE.TXT"), tos100, 2),
+}
+fails = 0
+for name, (path, rom, level) in cases.items():
+    problems = []
+    if not path or not os.path.exists(path):
+        print(f"FAIL {name}: no report written"); fails += 1
+        continue
+    rep = stprobe.parse_report(open(path, encoding="latin-1").read())
+    k = rep["keys"]
+    def want(cond, what):
+        if not cond:
+            problems.append(what)
+    want(rep["ok"], f"report not intact: {rep['problems']}")
+    want(k.get("probe.level") == str(level), f"probe.level {k.get('probe.level')}")
+    want(k.get("mem.phystop") == "$00100000", f"mem.phystop {k.get('mem.phystop')}")
+    want(int(k.get("speed.cpu_loops", "0")) > 0, "speed.cpu_loops")
+    want(int(k.get("speed.copy_kbps", "0")) > 0, "speed.copy_kbps")
+    want(45 <= int(k.get("video.vbl_per_s", "0")) <= 75, f"video.vbl_per_s {k.get('video.vbl_per_s')}")
+    want("vec.trap1" in k and "vec.vbl" in k, "vec.trap1 / vec.vbl")
+    # TOS 1.x keeps the exception number in a vector's top byte ($02FC0B0A); the 68000 ignores it
+    want(k.get("vec.bus", "").endswith(" rom") and k.get("vec.addr", "").endswith(" rom"),
+         f"vec.bus {k.get('vec.bus')} / vec.addr {k.get('vec.addr')} not classed rom")
+    want(k.get("midi.bytes") == "0", f"midi.bytes {k.get('midi.bytes')}")
+    want(k.get("sys.nflops") in ("1", "2"), f"sys.nflops {k.get('sys.nflops')}")
+    base = k.get("rom.base")
+    crc = emulated_rom_crc(name, base)
+    want(crc is not None and k.get("rom.crc32") == crc, f"rom.crc32 {k.get('rom.crc32')} != emulated ROM {crc} at {base}")
+    if rom:
+        want(base == "$00FC0000", f"rom.base {base}")
+        ver = rom_version(rom)
+        want(k.get("rom.version") == ver, f"rom.version {k.get('rom.version')} != {ver}")
+        want(k.get("os.in_ram") == "no", f"os.in_ram {k.get('os.in_ram')}")
+    if level == 2:
+        want(k.get("cpu.type") == "68000", f"cpu.type {k.get('cpu.type')}")
+        want(k.get("floppy.a.read") == "0", f"floppy.a.read {k.get('floppy.a.read')}")
+        want(k.get("floppy.a.sectors") == "1440", f"floppy.a.sectors {k.get('floppy.a.sectors')}")
+        want(k.get("hw.blitter") == "no" and k.get("hw.ste_sound") == "no", "hw.blitter / hw.ste_sound")
+        want(k.get("video.ste_palette") == "no", f"video.ste_palette {k.get('video.ste_palette')}")
+    else:
+        want(not [x for x in k if x.startswith(("hw.", "floppy."))] and "cpu.type" not in k and "video.ste_palette" not in k,
+             "level 1 ran a level 2 probe")
+    if name != "tos100":
+        want("drives.C" in k, "drives.C")
+    if name == "emutos-args":
+        want(int(k.get("speed.card_kbps", "0")) > 0, f"speed.card_kbps {k.get('speed.card_kbps')}")
+        shot = os.path.join(work, "hd-emutos-args", "SHOT.SCR")
+        try:
+            png = stprobe.degas_to_png(open(shot, "rb").read())
+            open(os.path.join(work, "emutos-args.png"), "wb").write(png)
+        except (OSError, ValueError) as e:
+            problems.append(f"screenshot: {e}")
+    if problems:
+        fails += 1
+        print(f"FAIL {name} ({path}): " + "; ".join(problems))
+    else:
+        print(f"PASS {name}: {len(k)} keys, {len(rep['raw'])} lines, end line checks out")
+print(f"stprobe hatari tests: {len(cases) - fails} pass, {fails} fail")
+sys.exit(1 if fails else 0)
+EOF

@@ -1,0 +1,209 @@
+| stprobe_sys.S: the extra GEMDOS, BIOS and XBIOS stubs STPROBE.TOS needs, its guarded CPU test and
+| its timing loops. Linked only into STPROBE.TOS, so the proven tools built from crt0.S stay
+| byte-identical. Same conventions as crt0.S: every C-visible stub takes 32-bit stack arguments
+| (declare them as long) and preserves d2-d7/a2-a6.
+
+        .text
+
+| ---- GEMDOS (trap #1) ----
+
+        .globl  gd_mfree                | long gd_mfree(void *block)
+gd_mfree:
+        move.l  4(%sp),-(%sp)
+        move.w  #0x49,-(%sp)
+        trap    #1
+        addq.l  #6,%sp
+        rts
+
+        .globl  gd_dfree                | long gd_dfree(long *info, long drive): drive 0 = current, 1 = A:
+gd_dfree:
+        move.w  10(%sp),-(%sp)          | drive (low word)
+        move.l  6(%sp),-(%sp)           | info
+        move.w  #0x36,-(%sp)
+        trap    #1
+        addq.l  #8,%sp
+        rts
+
+        .globl  gd_dgetdrv              | long gd_dgetdrv(void): 0 = A:
+gd_dgetdrv:
+        move.w  #0x19,-(%sp)
+        trap    #1
+        addq.l  #2,%sp
+        rts
+
+        .globl  gd_sversion             | long gd_sversion(void)
+gd_sversion:
+        move.w  #0x30,-(%sp)
+        trap    #1
+        addq.l  #2,%sp
+        rts
+
+        .globl  gd_tgetdate             | long gd_tgetdate(void)
+gd_tgetdate:
+        move.w  #0x2a,-(%sp)
+        trap    #1
+        addq.l  #2,%sp
+        rts
+
+        .globl  gd_tgettime             | long gd_tgettime(void)
+gd_tgettime:
+        move.w  #0x2c,-(%sp)
+        trap    #1
+        addq.l  #2,%sp
+        rts
+
+| ---- BIOS (trap #13) ----
+
+        .globl  bi_bconstat             | long bi_bconstat(long dev): -1 when a character waits
+bi_bconstat:
+        move.w  6(%sp),-(%sp)
+        move.w  #1,-(%sp)
+        trap    #13
+        addq.l  #4,%sp
+        rts
+
+        .globl  bi_bconin               | long bi_bconin(long dev)
+bi_bconin:
+        move.w  6(%sp),-(%sp)
+        move.w  #2,-(%sp)
+        trap    #13
+        addq.l  #4,%sp
+        rts
+
+        .globl  bi_bcostat              | long bi_bcostat(long dev): -1 when the device can take a character
+bi_bcostat:
+        move.w  6(%sp),-(%sp)
+        move.w  #8,-(%sp)
+        trap    #13
+        addq.l  #4,%sp
+        rts
+
+        .globl  bi_drvmap               | long bi_drvmap(void)
+bi_drvmap:
+        move.w  #10,-(%sp)
+        trap    #13
+        addq.l  #2,%sp
+        rts
+
+| ---- XBIOS (trap #14) ----
+
+        .globl  xb_physbase             | long xb_physbase(void)
+xb_physbase:
+        move.w  #2,-(%sp)
+        trap    #14
+        addq.l  #2,%sp
+        rts
+
+        .globl  xb_getrez               | long xb_getrez(void)
+xb_getrez:
+        move.w  #4,-(%sp)
+        trap    #14
+        addq.l  #2,%sp
+        rts
+
+        .globl  xb_gettime              | long xb_gettime(void): the keyboard processor's clock, DOS format
+xb_gettime:
+        move.w  #23,-(%sp)
+        trap    #14
+        addq.l  #2,%sp
+        rts
+
+        .globl  xb_iorec                | long xb_iorec(long dev): the input buffer record, 0 RS-232, 1 keyboard, 2 MIDI
+xb_iorec:
+        move.w  6(%sp),-(%sp)
+        move.w  #14,-(%sp)
+        trap    #14
+        addq.l  #4,%sp
+        rts
+
+        .globl  xb_giread               | long xb_giread(long reg): read one sound chip register (Giaccess)
+xb_giread:
+        move.w  6(%sp),%d0
+        and.w   #0x7f,%d0               | bit 7 clear = read
+        move.w  %d0,-(%sp)
+        clr.w   -(%sp)
+        move.w  #28,-(%sp)
+        trap    #14
+        addq.l  #6,%sp
+        and.l   #0xff,%d0
+        rts
+
+| ---- supervisor-only helpers (call from a Supexec function) ----
+
+| long sv_cputype(void): 0 for a 68000, 10 for a 68010, 20 for a 68020 or later. Tries MOVE from
+| CCR (68010 and later) and EXTB.L (68020 and later) with the illegal instruction vector pointed at
+| a local handler, interrupts masked. Uses only d0/d1/a0/a1.
+        .globl  sv_cputype
+sv_cputype:
+        move.w  %sr,-(%sp)
+        ori.w   #0x0700,%sr
+        move.l  0x10.w,%a0              | save the illegal instruction vector
+        move.l  %sp,%a1                 | the handler unwinds to here
+        pea     8f(%pc)
+        move.l  (%sp)+,0x10.w
+        moveq   #0,%d0
+        .word   0x42c1                  | move.w %ccr,%d1: illegal on a 68000
+        moveq   #10,%d0
+        pea     9f(%pc)
+        move.l  (%sp)+,0x10.w
+        .word   0x49c1                  | extb.l %d1: illegal below a 68020
+        moveq   #20,%d0
+        bra.s   9f
+8:      move.l  %a1,%sp                 | drop the exception frame (6 bytes on a 68000, 8 on a 68010)
+        moveq   #0,%d0
+        bra.s   7f
+9:      move.l  %a1,%sp
+7:      move.l  %a0,0x10.w
+        move.w  (%sp)+,%sr
+        rts
+
+| long sv_loops(long ticks): blocks of 100 dbra iterations completed while _hz_200 advances by
+| ticks, counted from the next tick edge. Interrupts stay on. Uses only d0/d1/a1.
+        .globl  sv_loops
+sv_loops:
+        move.l  4(%sp),%d0
+        move.l  0x4ba.w,%d1
+1:      cmp.l   0x4ba.w,%d1
+        beq.s   1b
+        move.l  0x4ba.w,%d1
+        add.l   %d0,%d1
+        move.l  %d1,%a1                 | target tick
+        moveq   #0,%d0
+2:      move.w  #99,%d1
+3:      dbra    %d1,3b
+        addq.l  #1,%d0
+        move.l  0x4ba.w,%d1
+        sub.l   %a1,%d1
+        bmi.s   2b
+        rts
+
+| long sv_copykb(void *src, void *dst, long ticks): KB copied in 16 KB rounds with MOVEM until
+| _hz_200 passes ticks, counted from the next tick edge. Both buffers hold 16 KB.
+        .globl  sv_copykb
+sv_copykb:
+        movem.l %d2-%d7/%a2-%a6,-(%sp)  | 44 bytes
+        move.l  48(%sp),%a5             | src
+        move.l  52(%sp),%a6             | dst
+        move.l  56(%sp),%d0             | ticks
+        move.l  0x4ba.w,%d1
+1:      cmp.l   0x4ba.w,%d1
+        beq.s   1b
+        move.l  0x4ba.w,%d1
+        add.l   %d0,%d1
+        clr.l   -(%sp)                  | KB copied, at 4(%sp)
+        move.l  %d1,-(%sp)              | target tick, at (%sp)
+2:      move.l  %a5,%a0
+        move.l  %a6,%a1
+        move.w  #511,%d0                | 512 x 32 bytes = 16 KB
+3:      movem.l (%a0)+,%d1-%d7/%a2
+        movem.l %d1-%d7/%a2,(%a1)
+        lea     32(%a1),%a1
+        dbra    %d0,3b
+        addi.l  #16,4(%sp)
+        move.l  0x4ba.w,%d1
+        sub.l   (%sp),%d1
+        bmi.s   2b
+        move.l  4(%sp),%d0
+        addq.l  #8,%sp
+        movem.l (%sp)+,%d2-%d7/%a2-%a6
+        rts

@@ -85,6 +85,7 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 | `card` | the folder that is D: on the ST (DevOps or the File Manager) | status, ls, tree, get, put, mkdir, mv, remove, rm, rmdir, sync |
 | `fm` | the whole card through the File Manager | status, ls, tree, get, put, mkdir, rm, ren, attr, copy, move, imgls, imgget, imgput, imgrm, imgren, mkst, convert, stx, unzip, fetch, db, dbget |
 | `st` | the Atari through the DevOps runner | status, run, log, cd, res, meminfo, adv, adv-meminfo, reset, jump, ramload, image, write |
+| `probe` | STPROBE: what the ST reports about itself, kept on this host | run, list, show, diff, import, pull |
 | `usb` | the USB floppy drive on this host | probe, image, watch, verify, write |
 | `img` | image files on this host | shelf, info, ls, new, add, extract, rm, mkdir, msa2st, st2msa, compare |
 | `menu` | the STUDIO menu list | show, add, set, rm, wait, push, pull |
@@ -106,7 +107,8 @@ Not gated:
   `menu push`, `studio build`, `lib verify --fix`) and files written on this host
 
 The cartridge runs one app at a time, so each group works only while its app runs: `cart` needs Booster, `st` needs
-DevOps, `fm` needs the File Manager, `card` either of the two. A verb called under the wrong app says which one it
+DevOps, `fm` needs the File Manager, `card` either of the two. `probe run` needs DevOps, `probe pull` either
+manage app; `probe list`, `show`, `diff` and `import` read this host only. A verb called under the wrong app says which one it
 needs. Booster can start any app and the File Manager can return to Booster; leaving DevOps or the Drives Emulator
 takes a key on the ST (X on the app's setup screen).
 
@@ -115,18 +117,21 @@ takes a key on the ST (X on the app's setup screen).
 - `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
 - `scripts/`: the workers, one JSON line per event, each usable by hand (`/usr/bin/python3 -I scripts/NAME.py`
   prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
-  `floppylab.py`.
+  `floppylab.py`, `stprobe.py`.
 - `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
-  `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`) and the tests of STIMAGE and STWRITE under the Hatari
-  emulator. `probe.S` has no build target.
+  `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`) and the tests of STIMAGE, STWRITE and
+  STPROBE under the Hatari emulator. `probe.S` has no build target.
+- `docs/superpowers/specs/2026-11-23-stprobe-design.md`: the STPROBE design and its report format.
 
 The cartridge's interfaces (HTTP routes, command words, addresses) were read from the SidecarTridge project's
 public documentation and sources. The code here is an independent implementation of them.
 
 ## Tests
 
-`claude plugin test .` runs 11 tests of the mod against recorded worker output. `atari/test_hatari.sh` and
-`atari/test_write_hatari.py` run the ST programs under Hatari.
+`claude plugin test .` runs 12 tests of the mod against recorded worker output. `atari/test_hatari.sh`,
+`atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE four
+ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.00 from an AUTO folder). `cd scripts && python3 -m
+unittest test_stprobe` tests the report parsing, loss check, diff rules, screenshots and store.
 
 ## Gaps / not covered
 
@@ -142,6 +147,12 @@ public documentation and sources. The code here is an independent implementation
 - Factory reset and firmware upgrade of the cartridge are not offered; Booster's own page has them.
 - The cartridge's pages have no login. Keep it on a trusted LAN.
 - The Juno-60's MIDI adapter is not identified, so the Rig view says only what is known about it.
+- STPROBE has run under Hatari only. It has not run on the real ST, through the DevOps runner or from the STUDIO
+  menu, so the card read rate, the debug channel, GEMDRIVE paths and `probe pull`'s default path are untested.
+- A probe describes the OS that is running: EmuTOS under the DevOps runner, RAM TOS 1.04 in studio mode. Only a
+  boot floppy with STPROBE in its AUTO folder probes the ST's own TOS 1.00 as the running OS.
+- The other C programs are built assuming an OS call keeps registers d2 and a2, which TOS does not promise.
+  They work as tested; STPROBE is built without that assumption after TOS 1.00 broke it under Hatari.
 
 ## License
 

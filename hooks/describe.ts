@@ -181,6 +181,14 @@ export function describe(ev: Ev): string[] {
     case 'image_done': return [`image ${s(ev.verdict)}: ${n(ev.ok_sectors)}/${n(ev.total_sectors)} sectors in ${clock(n(ev.elapsed))}; ${s(o(ev.sniff).kind, 'unknown')}; ${s(ev.out)}${ev.remote ? ` (card: ${s(ev.remote)})` : ''}`]
     case 'write_done': return [`write ${s(ev.verdict)}: ${n(ev.ok_sectors)}/${n(ev.total_sectors)} sectors in ${clock(n(ev.elapsed))}; ${arr(ev.bad_tracks).length} bad tracks; ${s(ev.image)}`]
     case 'verify_done': return [`disk and image are ${s(ev.verdict)}: ${n(ev.same_sectors)}/${n(ev.total_sectors)} sectors the same, ${n(ev.differing_sectors)} differing, ${n(ev.unread_sectors)} unread (${clock(n(ev.elapsed))})`]
+    // ---- STPROBE reports
+    case 'probe_step': return []
+    case 'probe_saved': return [`report stored: ${s(ev.path)} (${n(ev.keys)} keys from ${s(ev.source, '?')} via ${s(ev.transport, '?')})` +
+      (ev.ok === true ? '' : `; DAMAGED: ${arr(ev.problems).map(x => s(x)).join('; ')}${ev.last_step ? `; last step reached: ${s(ev.last_step)}` : ''}`)]
+    case 'probe_report': case 'probe_diff': return arr(ev.lines).map(x => s(x))
+    case 'probe_entry': return [ev.error ? `  ${s(ev.path)}: unreadable: ${s(ev.error)}`
+      : `  ${s(ev.stamp, '?').padEnd(16)} ${s(ev.source, '?').padEnd(20)} ${ev.ok === true ? 'intact ' : 'DAMAGED'}  ROM ${s(ev.rom, '?')}  OS ${s(ev.os, '?')}  top of RAM ${s(ev.phystop, '?')}  ${n(ev.keys)} keys`]
+    case 'probe_list': return [`${n(ev.count)} report(s) in ${s(ev.store)}`]
     case 'image_error': case 'write_error': case 'verify_error': return [`ERROR: ${s(ev.reason ?? ev.error)}`]
     default: return [compact(ev)]
   }

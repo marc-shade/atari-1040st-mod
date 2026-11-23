@@ -1,0 +1,134 @@
+# STPROBE: a system probe for the 1040ST
+
+Approved by Marc 2026-11-23 ("yes, write it up and build the first version") from the design given in
+the session that day. This document writes that design down and fixes the first version's scope.
+
+## Why
+
+Today what we know about the ST comes from one-off programs (BOARDPRB, POSTMORT) and from Marc reporting
+what he sees. A single probe that collects everything software can see, stores each run on Linux and
+compares runs gives three things:
+
+- a baseline of the machine as it is now;
+- a precise answer to "what changed?" after a TOS board, a Booster update or new firmware;
+- the automatic check for later SidecarTridge work (the "Ultimate for the ST" project), replacing manual
+  reports.
+
+## Goals
+
+- One ST program, `STPROBE.TOS`, that reports system, memory, CPU, video, floppy, MIDI, ports, drives,
+  clocks, installed hooks and speed, in a line format a host can parse and check for loss.
+- One host worker, `scripts/stprobe.py`, that runs the probe through the DevOps runner, imports reports
+  written elsewhere (studio mode, Hatari), stores them as JSON and shows and compares them.
+- `/atari probe ...` verbs in the mod.
+- Reference reports from Hatari with Marc's own TOS 1.00 dump, TOS 1.04 and EmuTOS.
+
+## Non-goals
+
+- Anything software cannot see: board revision, chip versions, ROM chip count, voltages.
+- Rewriting what upstream already ships (the Multidevice Test app checks the cartridge port lines).
+- Firmware changes on the cartridge.
+
+## Anti-goals (failure even if it works)
+
+- A probe that can hang or crash the ST in its default mode.
+- A probe that writes anything except its own report files.
+- A report that silently lost lines over the debug channel and looks complete.
+
+## Constraints
+
+- Clean-room code only; built with the repo's own toolchain (`atari/build.sh`, Fedora m68k gcc, `-mpcrel`,
+  position independent, no libc).
+- Must run on a 1 MB ST under TOS 1.00, TOS 1.04 (RAM, studio mode) and EmuTOS.
+- Under the DevOps runner on ROM TOS 1.00, programs crash inside GEMDRIVE (seen 2026-10-24), so the
+  runner path loads EmuTOS first, as `st image` already does. The ROM header is still read, so the report
+  shows both the ROM TOS and the running OS.
+- md-devops v1.1.0 GEMDRIVE bugs: Fread over 4,096 bytes overruns the buffer (#22), odd-sized reads go
+  wrong (#21), Fseek fails (#19). The probe reads and writes in even chunks of at most 4,096 bytes and
+  never seeks.
+- In studio mode the Drives Emulator owns the ROM3 command range, so the probe emits debug bytes only when
+  asked (`D=1`, which the runner path passes).
+- Floppy and hard disk drives are never written. Dfree is never called on A: or B: (an empty drive raises
+  a critical error, which the desktop turns into an alert that waits for a click).
+
+## Safety levels
+
+| Level | What it may do | First version |
+|---|---|---|
+| 1 read-only | read RAM, system variables, the ROM and registers every ST has; OS calls that only report; timing loops; a passive MIDI listen | yes |
+| 2 register probing | bus-error guarded reads of optional addresses; guarded instructions for the CPU type; a palette write read back and restored; one boot sector read from drive A: | yes, the default |
+| 3 active | RAM pattern test, full floppy read, rotation speed, MIDI send, keyboard controller queries | no |
+
+Level 1 sections run before level 2, and a `P step <name>` line precedes each section, so a crash
+leaves the earlier data and names the step that crashed.
+
+## Approaches considered
+
+1. **One ST program plus a host worker** (chosen): the ST program sees everything software can see; the
+   host adds what only it sees (cartridge firmware, health counters) and keeps the history.
+2. **Extend BOARDPRB**: smaller start, but BOARDPRB writes a ROM dump and fixed paths; mixing the two
+   jobs makes both harder to run in studio mode.
+3. **Read the ST's memory from the host only** (`adv_meminfo`, VBL hook): no program needed, but it sees
+   only what the runner exposes and nothing works in studio mode.
+
+## Report format (version 1)
+
+ASCII lines `P <key> <value>`, the key `section.name`, the value the rest of the line. Hex values carry a
+`$` prefix. The first line is `P probe.format 1`; the last is `P end lines=<n> sum=<hex>`, where n counts
+every `P` line before it (the `P step` lines too) and sum is the 32-bit sum of their bytes including each
+line's `\n` (a file's CR is not counted). A host that receives a different count or sum marks the report
+damaged. `P step <name>` lines are progress markers, not report data.
+
+Options on the command line, space separated: `L=1|2` level (2), `M=<s>` MIDI listen seconds (2; 0 skips),
+`O=<path>` report file, `S=<path>` screenshot as a Degas file, `B=<path>` file to read for the card
+speed test, `D=1` emit on the debug channel, `K=<s>` pause after the screen summary (0 = none). An empty
+command line (studio menu, desktop, AUTO folder) means `L=2 M=2 O=STPROBE.TXT K=3`.
+
+Sections: `probe`, `rom`, `os`, `mem`, `sys` (system variables, cookies), `vec` and `vblq` (where the
+exception, trap, interrupt and system vectors point, with any XBRA chain), `cpu`, `video`, `ports`
+(MFP, PSG port A, printer and serial lines, ACIA status), `midi`, `clock`, `drives`, `floppy`, `hw`
+(guarded optional addresses), `speed`.
+
+## Host worker
+
+`scripts/stprobe.py` (stdlib only), JSON Lines out like the other workers:
+
+- `run [--level N] [--midi S] [--screenshot] [--drive C]`: needs DevOps with its runner; loads EmuTOS when
+  the ST runs ROM TOS; uploads `STPROBE.TOS` when its size differs; opens the debug stream; runs the probe
+  (load, exec, wait, unload); prefers the report file when its count and sum check out, else the debug
+  copy, marked damaged if neither checks out; adds the cartridge's own status; stores the result.
+- `import FILE [--source NAME]`: a report written in studio mode, by hand or in Hatari.
+- `pull [REMOTE]`: fetch a report from the card through a manage app and import it (default
+  `/STPROBE.TXT`, where studio mode's D: writes it).
+- `list`, `show [REF]`, `diff [A] [B]`: REF is a file or `latest`, `-2`, ...; diff skips volatile keys
+  (timers, counters) and flags speed changes over 5%.
+
+Store: `$ATARI_HOME/probes/<UTC stamp>-<source>.json`, holding the raw lines, the parsed keys, and
+`meta` (source, time, transport, damaged, last step, exit code, cartridge status). Screenshots go next to
+it as PNG.
+
+## Tests
+
+- `scripts/test_stprobe.py` (unittest): parsing, the end-line check, damage detection, diff rules,
+  Degas to PNG.
+- `atari/test_stprobe_hatari.sh`: builds the probe and runs it in Hatari under EmuTOS and TOS 1.04
+  (GEMDOS drive, autostart) and under Marc's TOS 1.00 dump (AUTO folder on a floppy image), then checks
+  each report's end line and known facts (1 MB, 68000, the ROM version and CRC of the image used).
+
+## Left to the builder
+
+Exact key names inside each section, the summary layout on the ST's screen, the `show` layout, and
+which vectors are listed.
+
+## Gaps / not covered
+
+- Real hardware runs come after the Hatari tests and need DevOps running on the ST; Hatari does not
+  model the cartridge, so the debug channel and GEMDRIVE are only tested on the real machine.
+- No builder check by a second reader was run on this document; Marc approved the design in
+  conversation and the same session builds it.
+- Found while building (2026-11-23): Hatari patches 4 bytes of TOS 1.00 and of TOS 1.04 in memory, so
+  under Hatari `rom.crc32` matches the emulated ROM, not the image file; on the real ST it should match
+  the ROM dump, which no run has shown yet. The 68000 ignores a vector's top byte, where TOS 1.x keeps
+  the exception number, so `vec.*` classes the low 24 bits. A plain ST's palette has 3 bits per colour
+  and the 4th read back differently between two Hatari runs, so `diff` compares 3 bits unless a report
+  shows the STE palette.
