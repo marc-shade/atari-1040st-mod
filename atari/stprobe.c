@@ -9,8 +9,9 @@
  * Command line (space separated, all optional): L=1|2 level (2), M=<s> MIDI listen seconds (2,
  * 0 skips), O=<path> report file, S=<path> screenshot as a Degas file, B=<path> file to read for
  * the card speed test, D=1 also emit every line on the SidecarTridge debug window ($FBFF00+byte),
- * K=<s> pause after the screen summary (a key ends it). An empty command line (desktop, studio
- * menu, AUTO folder) means L=2 M=2 O=STPROBE.TXT K=3.
+ * K=<s> pause after the screen summary (a key ends it), R=1 end with a cold reset of the ST
+ * instead of returning to the caller. An empty command line (desktop, studio menu, AUTO folder)
+ * means L=2 M=2 O=STPROBE.TXT K=3.
  *
  * Level 1 only reads: RAM, system variables, the ROM, registers every ST has, OS calls that report,
  * timing loops, a passive MIDI listen. Level 2 adds bus-error guarded reads of optional addresses,
@@ -62,6 +63,7 @@ extern i32 xb_supexec(i32 (*fn)(void));
 extern i32 sv_readable(i32 addr, i32 word);
 extern i32 sv_cputype(void);
 extern i32 sv_loops(i32 ticks);
+extern i32 sv_coldreset(void);
 extern i32 sv_copykb(void *src, void *dst, i32 ticks);
 extern void dbg_putc(i32 c);
 
@@ -72,7 +74,7 @@ extern void dbg_putc(i32 c);
 
 /* ---------------------------------------------------------------- options */
 
-static u8 level = 2, dbg_on, use_file = 1;
+static u8 level = 2, dbg_on, use_file = 1, reset_after;
 static u16 midi_s = 2, pause_s = 3;
 static char opt_out[80] = "STPROBE.TXT", opt_shot[80], opt_bench[80], cmdcopy[128];
 
@@ -116,6 +118,7 @@ static void parse(const u8 *cmd)
             case 'B': copyopt(opt_bench, v, vl); break;
             case 'D': dbg_on = atou(v, vl) == 1; break;
             case 'K': pause_s = atou(v, vl); if (pause_s > 30) pause_s = 30; break;
+            case 'R': reset_after = atou(v, vl) == 1; break;
             default: break;
             }
         }
@@ -826,5 +829,12 @@ i32 main(const u8 *cmd)
     out = 0;
     trace("mfree.done", w);
     trace("exit", rc);
+    if (reset_after) {
+        /* R=1: do not return to the caller. Under the DevOps runner on TOS 1.00 a probe that returns crashes
+           the ST (9 bombs on the real 1040ST, 2026-11-23), so the worker asks for a cold reset instead. */
+        say("restarting the ST (R=1)\r\n");
+        trace("reset", 0);
+        xb_supexec(sv_coldreset);
+    }
     return rc;
 }

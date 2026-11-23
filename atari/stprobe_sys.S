@@ -157,6 +157,19 @@ sv_cputype:
         move.w  (%sp)+,%sr
         rts
 
+| long sv_coldreset(void): never returns. Supervisor only. Clears the magic longs TOS tests at reset
+| (memvalid $420, memval2 $43a, and memval3 $51a of TOS 1.02 and later), so the ROM sizes and clears
+| memory as it does at power-on, then jumps to the ROM's reset entry: on an ST the long at $4 reads
+| the ROM's own, even when the OS that runs was loaded into RAM.
+        .globl  sv_coldreset
+sv_coldreset:
+        move.w  #0x2700,%sr
+        clr.l   0x420.w
+        clr.l   0x43a.w
+        clr.l   0x51a.w
+        move.l  0x4.w,%a0
+        jmp     (%a0)
+
 | long sv_loops(long ticks): blocks of 100 dbra iterations completed while _hz_200 advances by
 | ticks, counted from the next tick edge. Interrupts stay on. Uses only d0/d1/a1.
         .globl  sv_loops

@@ -6,6 +6,8 @@
 #   tos104       TOS 1.04, autostarted from C: with an empty command line (the studio-menu defaults)
 #   tos100       this ST's own TOS 1.00 dump, from the AUTO folder of a boot floppy (Hatari refuses
 #                GEMDOS drive + autostart below TOS 1.04), report written to the floppy
+#   tos104-reset TOS 1.04 with R=1: the probe must write its report and then cold-reset the ST itself (the way out
+#                under the DevOps runner on TOS 1.00, where a probe that returns crashes the ST)
 #   test_stprobe_hatari.sh [WORKDIR]      reports and logs stay in WORKDIR (default $ATARI_HOME/build/stprobe-test)
 # Needs hatari, mtools (via scripts/stdisk.py) and the ROM images in $ATARI_HOME/roms.
 #
@@ -43,6 +45,14 @@ hatari_run() {   # NAME TOS [hatari args...]
   fi
   printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nsavebin %s $380 $6c\nquit 0\n' \
     "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" "$work/$name-crash.bin" > "$work/$name-stop.ini"
+  if [ -n "${RESET_PC:-}" ]; then
+    # RESET_PC=<address>: stop the moment the CPU reaches the ROM's reset entry after start-up, and keep the two
+    # magic longs TOS tests to tell a warm reset from a cold one (memvalid $420, memval2 $43a)
+    printf 'b pc = %s && VBL > 45 :once :file %s\n' "$RESET_PC" "$work/$name-reset.ini" >> "$work/$name.ini"
+    printf 'savebin %s $420 4\nsavebin %s $43a 4\n' "$work/$name-reset-420.bin" "$work/$name-reset-43a.bin" \
+      > "$work/$name-reset.ini"
+    cat "$work/$name-stop.ini" >> "$work/$name-reset.ini"
+  fi
   HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
     --tos "$tos" --machine st --memsize 1 --monitor rgb \
     --fast-forward on --fastfdc on --fast-boot on --sound off --statusbar off \
@@ -68,6 +78,8 @@ hd_case() {      # NAME TOS CMDLINE  (empty CMDLINE: autostart the probe itself)
 hd_case emutos-args "$emutos" 'L=2 M=1 K=0 O=C:\REPORT.TXT S=C:\SHOT.SCR B=C:\STPROBE.TOS'
 PLANT_AT=40 hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
 hd_case tos104 "$tos104" ''
+reset_pc=$(/usr/bin/python3 -I -c 'import sys; print("$%08X" % int.from_bytes(open(sys.argv[1], "rb").read()[4:8], "big"))' "$tos104")
+RESET_PC=$reset_pc hd_case tos104-reset "$tos104" 'L=1 M=0 K=0 O=C:\REPORT.TXT R=1'
 
 img="$work/disk-tos100.st"
 py() { /usr/bin/python3 -I "$root/scripts/stdisk.py" "$@" >> "$work/stdisk.log" 2>&1 || { echo "FAIL stdisk $*"; exit 2; }; }
@@ -109,6 +121,7 @@ cases = {
     "emutos-args": (os.path.join(work, "hd-emutos-args", "REPORT.TXT"), None, 2),
     "emutos-l1": (os.path.join(work, "hd-emutos-l1", "REPORT.TXT"), None, 1),
     "tos104": (find(os.path.join(work, "hd-tos104"), "STPROBE.TXT"), tos104, 2),
+    "tos104-reset": (os.path.join(work, "hd-tos104-reset", "REPORT.TXT"), tos104, 1),
     "tos100": (find(os.path.join(work, "disk-tos100"), "STPROBE.TXT"), tos100, 2),
 }
 fails = 0
@@ -171,6 +184,15 @@ for name, (path, rom, level) in cases.items():
                  f"the planted crash record changed: exception {rec[0x44]}, stack {rec[0x4c:0x5a].hex()}")
         else:
             want(not crashed, f"TOS recorded a crash after the probe ran: exception {rec[0x44]}, stack {rec[0x4c:0x6c].hex()}")
+    if name == "tos104-reset":
+        # the run stops at the ROM's reset entry; without a reset it runs to the usual stop and leaves no such dump
+        try:
+            magic = [open(os.path.join(work, f"{name}-reset-{a}.bin"), "rb").read() for a in ("420", "43a")]
+        except OSError:
+            magic = None
+        want(magic is not None, "the probe did not reset the ST after its report (R=1)")
+        want(magic is None or magic == [bytes(4), bytes(4)],
+             f"not a cold reset: memvalid/memval2 were {[m.hex() for m in magic or []]}")
     if name != "tos100":
         want("drives.C" in k, "drives.C")
     if name == "emutos-args":
