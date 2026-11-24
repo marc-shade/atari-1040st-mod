@@ -338,10 +338,11 @@ test('st run of the floppy writer and probe run --rom need a yes as well, and ru
 
   // other programs and the default probe stay ungated
   await $.tool.call({ tool: TOOL, action: 'st_run', path: '/TOOLS/BOARDPRB.TOS' })
-  expect(seen.spawned.slice(before).some(a => a.includes('BOARDPRB.TOS'))).toBe(true)
+  expect(seen.spawned.slice(before).some(a => a.includes('"exec","/TOOLS/BOARDPRB.TOS"'))).toBe(true)
   // with a yes, the writer runs
   await $.tool.call({ tool: TOOL, action: 'st_run', path: '/TOOLS/STWRITE.TOS', cmdline: 'A:\\X.ST', confirm: true })
-  expect(seen.spawned.slice(before).some(a => a.includes('STWRITE.TOS'))).toBe(true)
+  // the yes reaches the worker, which checks the name again on the path the runner gets
+  expect(seen.spawned.slice(before).some(a => a.includes('"exec","--yes","/TOOLS/STWRITE.TOS"'))).toBe(true)
 })
 
 test('help covers every group, and neither help nor the rig card names a synth that is not here', async ($, on) => {

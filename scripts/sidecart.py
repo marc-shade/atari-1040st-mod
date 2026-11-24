@@ -25,9 +25,10 @@ Usage:
         out, and a folder with an unlistable subfolder is refused. Files go first, folders last,
         deepest first.
   sidecart.py runner                          runner status
-  sidecart.py exec PATH [CMDLINE...] [--timeout S]
+  sidecart.py exec [--yes] PATH [CMDLINE...] [--timeout S]
         run a program on the ST and wait for its exit code: load (Pexec 3), exec
         (Pexec 4), unload (Mfree), relaying its debug output. Works on every TOS.
+        exec, run and load of STWRITE need --yes before the path (it writes over drive A:).
   sidecart.py run PATH [CMDLINE...]           the runner's own Pexec(0) run: TOS 1.04+ only.
         On TOS 1.00/1.02 the GEMDRIVE loader's final Pexec(6) returns -32 without
         running the program and leaks the TPA, so the NEXT run bombs (md-devops v1.1.0).
@@ -643,6 +644,18 @@ def cmd_put(c, local, remote, overwrite):
     return 0
 
 
+START_GATED = re.compile(r"^STWRITE\.(TOS|TTP|PRG)$")
+
+
+def start_gate(path):
+    """Why starting this program needs --yes, or None. Judged on norm_path's result, the path the runner gets, so
+    every spelling that reaches STWRITE is caught. A renamed copy of STWRITE is not (the name is all there is)."""
+    name = norm_path(path).rsplit("/", 1)[-1]
+    if START_GATED.match(name):
+        return f"{name} writes over the floppy in the Atari's drive A:; pass --yes (before the path) to start it"
+    return None
+
+
 def cmd_run(c, path, cmdline):
     status, d = c.run(path, cmdline)
     emit("runner_run", path=norm_path(path), cmdline=cmdline, status=status, response=d)
@@ -1142,6 +1155,14 @@ def main(argv):
         if verb == "runner":
             emit("runner", **c.runner())
             return 0
+        if verb in ("run", "exec", "load") and rest:
+            # --yes counts only before the path: after it, words are the program's own command line
+            yes = rest[0] == "--yes"
+            rest = rest[1:] if yes else rest
+            why = start_gate(rest[0]) if rest else None
+            if why and not yes:
+                emit("error", where=verb, error=why)
+                return 4
         if verb == "run" and rest:
             return cmd_run(c, rest[0], " ".join(rest[1:]))
         if verb == "exec" and rest:

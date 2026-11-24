@@ -282,7 +282,7 @@ export const SPECS: Spec[] = [
   { group: 'st', verb: 'status', usage: '', help: 'DevOps: uptime, card space, the runner (active, busy, last program and exit code)', plan: (() => ({ script: 'sidecart.py', args: ['status'], timeoutMs: 40000 })) },
   { group: 'st', verb: 'run', usage: 'PATH [COMMAND LINE] [--yes]', help: 'run a program from the card on the ST and wait for its exit code (under whatever TOS is up: only `st image` and `st write` start EmuTOS first); STWRITE needs --yes, as `st write` does', pos: ['path'], rest: 'cmdline', raw: true, need: ['path'],
     confirm: (i => /^STWRITE\.(TOS|TTP|PRG)$/i.test(programName(i.path)) ? 'starts STWRITE, which writes over the floppy in the Atari\'s drive A:' : undefined),
-    plan: (i => ({ script: 'sidecart.py', args: ['exec', v(i.path), '--timeout', '240', ...(i.cmdline ? [i.cmdline] : [])], slow: 'atari run' })) },
+    plan: (i => ({ script: 'sidecart.py', args: ['exec', ...(i.confirm === true ? ['--yes'] : []), v(i.path), '--timeout', '240', ...(i.cmdline ? [i.cmdline] : [])], slow: 'atari run' })) },
   { group: 'st', verb: 'log', usage: '[SECONDS]', help: 'follow the ST\'s debug output (default 30 s)', pos: ['seconds'],
     plan: (i => ({ script: 'sidecart.py', args: ['log', String(Math.max(2, Math.min(600, Math.round(i.seconds ?? 30))))], slow: 'atari log' })) },
   { group: 'st', verb: 'cd', usage: 'PATH', help: 'the folder the runner starts programs in', pos: ['path'], need: ['path'], plan: (i => ({ script: 'sidecart.py', args: ['cd', v(i.path)] })) },

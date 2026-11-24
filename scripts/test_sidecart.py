@@ -107,5 +107,45 @@ class WaitBackTest(unittest.TestCase):
         self.assertIsNone(self.wait(Back([LOST], [NO_ANSWER]), timeout=0.02))
 
 
+class NoDevice:
+    """A Client that must not be used: any call to the cartridge fails the test."""
+    def __init__(self, host):
+        self.host = host
+
+    def __getattr__(self, name):
+        raise AssertionError(f"the cartridge was called ({name}) before the gate refused")
+
+
+class StwriteGateTest(unittest.TestCase):
+    """Starting STWRITE through run, exec or load needs --yes, judged on the path the runner gets (norm_path),
+    so spellings that only normalise to STWRITE (a long s, NBSP or NEL padding, '.' segments) are caught too."""
+    SPELLINGS = ["/TOOLS/STWRITE.TOS", "/TOOLS/\u017ftwrite.tos", "\u00a0/TOOLS/STWRITE.TOS\u0085",
+                 "TOOLS/./STWRITE.TOS/.", "\\tools\\stwrite.ttp"]
+
+    def test_run_exec_and_load_refuse_stwrite_without_yes_and_touch_nothing(self):
+        import io, contextlib, json
+        for verb in ("run", "exec", "load"):
+            for path in self.SPELLINGS:
+                out = io.StringIO()
+                with mock.patch.object(sidecart, "Client", NoDevice), mock.patch.object(sidecart, "DebugTail", NoDevice), \
+                        contextlib.redirect_stdout(out):
+                    rc = sidecart.main(["sidecart.py", verb, path, "A:\\X.ST"])
+                self.assertEqual(rc, 4, (verb, path, out.getvalue()))
+                err = [json.loads(line) for line in out.getvalue().splitlines() if '"error"' in line][-1]
+                self.assertIn("STWRITE", err["error"])
+                self.assertIn("--yes", err["error"])
+
+    def test_with_yes_first_the_gate_lets_it_through_and_the_program_keeps_its_own_words(self):
+        seen = []
+        with mock.patch.object(sidecart, "cmd_exec", lambda c, p, cl, t: seen.append((p, cl)) or 0):
+            rc = sidecart.main(["sidecart.py", "exec", "--yes", "/TOOLS/STWRITE.TOS", "--timeout", "9", "A:\\X.ST", "--yes"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen, [("/TOOLS/STWRITE.TOS", "A:\\X.ST --yes")])
+
+    def test_other_programs_need_no_yes(self):
+        self.assertIsNone(sidecart.start_gate("/TOOLS/BOARDPRB.TOS"))
+        self.assertIsNone(sidecart.start_gate("/TOOLS/STWRITEX.TOS"))
+
+
 if __name__ == "__main__":
     unittest.main()
