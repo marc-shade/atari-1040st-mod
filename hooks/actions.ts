@@ -49,6 +49,13 @@ type Spec = {
   plan?: (i: Input) => Plan | string
 }
 
+/** The file a runner path names, read the way sidecart.norm_path reads it (backslashes as slashes, a drive
+ * prefix, empty and '.' segments dropped), so a gate on a program's name sees what the runner will start. */
+export function programName(p: unknown): string {
+  const parts = String(p ?? '').replace(/\\/g, '/').trim().replace(/^[A-Za-z]:/, '').split('/').map(x => x.trim()).filter(x => x !== '' && x !== '.')
+  return parts.length ? parts[parts.length - 1] : ''
+}
+
 // ---------------------------------------------------------------- the rig
 
 export const RIG: { key: string; title: string; lines: string[] }[] = [
@@ -274,7 +281,7 @@ export const SPECS: Spec[] = [
   // ---- the Atari through DevOps
   { group: 'st', verb: 'status', usage: '', help: 'DevOps: uptime, card space, the runner (active, busy, last program and exit code)', plan: (() => ({ script: 'sidecart.py', args: ['status'], timeoutMs: 40000 })) },
   { group: 'st', verb: 'run', usage: 'PATH [COMMAND LINE] [--yes]', help: 'run a program from the card on the ST and wait for its exit code (under whatever TOS is up: only `st image` and `st write` start EmuTOS first); STWRITE needs --yes, as `st write` does', pos: ['path'], rest: 'cmdline', raw: true, need: ['path'],
-    confirm: (i => /(^|[\\/:])STWRITE\.(TOS|TTP|PRG)$/i.test(String(i.path ?? '').trim()) ? 'starts STWRITE, which writes over the floppy in the Atari\'s drive A:' : undefined),
+    confirm: (i => /^STWRITE\.(TOS|TTP|PRG)$/i.test(programName(i.path)) ? 'starts STWRITE, which writes over the floppy in the Atari\'s drive A:' : undefined),
     plan: (i => ({ script: 'sidecart.py', args: ['exec', v(i.path), '--timeout', '240', ...(i.cmdline ? [i.cmdline] : [])], slow: 'atari run' })) },
   { group: 'st', verb: 'log', usage: '[SECONDS]', help: 'follow the ST\'s debug output (default 30 s)', pos: ['seconds'],
     plan: (i => ({ script: 'sidecart.py', args: ['log', String(Math.max(2, Math.min(600, Math.round(i.seconds ?? 30))))], slow: 'atari log' })) },

@@ -323,7 +323,8 @@ test('st run of the floppy writer and probe run --rom need a yes as well, and ru
   await $.command.run({ command: 'atari', args: 'status', ...TYPED })
   const before = seen.spawned.length
 
-  for (const path of ['/TOOLS/STWRITE.TOS', '\\tools\\stwrite.tos', 'D:\\TOOLS\\StWrite.Tos']) {
+  // every spelling the runner normalises to STWRITE (sidecart.norm_path drops empty and '.' segments)
+  for (const path of ['/TOOLS/STWRITE.TOS', '\\tools\\stwrite.tos', 'D:\\TOOLS\\StWrite.Tos', '/TOOLS/STWRITE.TOS/', 'TOOLS/./STWRITE.TOS/.', ' D:\\TOOLS\\STWRITE.TOS\\ ']) {
     const res = await $.tool.call({ tool: TOOL, action: 'st_run', path, cmdline: 'A:\\X.ST' })
     expect(String(res.result)).toMatch(/writes over the floppy in the Atari's drive A:\. Nothing was done\. Repeat it with --yes/)
   }
