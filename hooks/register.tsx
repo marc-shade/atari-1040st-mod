@@ -27,7 +27,7 @@ const TOOL_DESCRIPTION =
   'midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
-  'cartridge setting or resets a device refuses without confirm: true; pass it only when the user has asked for that exact action. ' +
+  'cartridge setting or resets a device (st_run of STWRITE and probe_run with rom included) refuses without confirm: true; pass it only when the user has asked for that exact action. ' +
   'Not gated: card_remove (it copies every file to this host first), cart_launch / cart_back (switching the cartridge\'s app ' +
   'restarts the ST as part of the switch), and uploads that replace a file of the same name on the card.'
 

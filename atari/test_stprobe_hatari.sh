@@ -24,8 +24,15 @@ work=${1:-$home/build/stprobe-test}
 emutos=/usr/share/hatari/tos.img
 tos104=${TOS104:-$home/roms/tos104us.img}
 tos100=${TOS100:-$home/roms/tos100-own-1040st-20261025.img}
+# WORKDIR is emptied before each run, so it must be new, empty, or one this script made (it holds the marker)
+marker="$work/.stprobe-test-work"
+if [ -e "$work" ] && [ ! -e "$marker" ] && [ -n "$(ls -A "$work" 2>/dev/null)" ]; then
+  echo "FAIL $work is not empty and has no .stprobe-test-work marker: this test only clears a folder it made"
+  exit 2
+fi
 rm -rf "$work"
 mkdir -p "$work/home" "$work/tools"
+: > "$marker"
 bash "$here/build.sh" "$work/tools" stprobe runargs || { echo "FAIL build"; exit 2; }
 probe="$work/tools/STPROBE.TOS"
 

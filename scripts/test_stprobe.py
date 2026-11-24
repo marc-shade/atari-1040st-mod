@@ -478,6 +478,11 @@ class RunModeTest(unittest.TestCase):
             events = [json.loads(line) for line in out.getvalue().splitlines()]
             saved = [e for e in events if e["ev"] == "probe_saved"]
             doc = stprobe.load(saved[0]["path"]) if saved else None
+            prev = os.path.join(d, "store", "card-previous")
+            self.previous = {}
+            for name in (sorted(os.listdir(prev)) if os.path.isdir(prev) else []):
+                with open(os.path.join(prev, name), "rb") as f:
+                    self.previous[name] = f.read()
         return rc, events, doc
 
     def script(self, runner, **more):
@@ -577,6 +582,33 @@ class RunModeTest(unittest.TestCase):
         self.assertEqual(doc["meta"]["transport"], "file")
         self.assertEqual(doc["meta"]["mode"], "emutos")
         self.assertEqual(len(self.client.named("unload")), 1)
+
+    def test_the_default_run_keeps_the_previous_card_files_on_this_host_before_removing_them(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, rm=(200, {}), unload=(200, {"basepage": None}),
+                        get=[b"OLD REPORT", sidecart_error(404, "not_found", "no such file"), finish(SAMPLE).encode("latin-1")]),
+            [REPORT + ["T exit 0"]])
+        self.assertEqual(rc, 0, events)
+        # the old report is on this host; the screenshot that was not there is not invented
+        self.assertEqual(list(self.previous.values()), [b"OLD REPORT"])
+        self.assertTrue(next(iter(self.previous)).endswith("STPROBE.TXT"))
+        # the report is fetched before it is removed; the absent screenshot is looked for and left alone
+        order = [n for n, a in self.client.calls if n in ("get", "rm", "load")]
+        self.assertEqual(order[:4], ["get", "rm", "get", "load"])
+
+    def test_the_default_run_removes_nothing_when_the_previous_report_cannot_be_saved(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, rm=(200, {}), unload=(200, {"basepage": None}),
+                        get=sidecart_error(500, "io_error", "card read failed")),
+            [REPORT + ["T exit 0"]])
+        self.assertEqual(rc, 3, events)
+        self.assertEqual(self.client.named("rm"), [])
+        self.assertEqual(self.client.named("load"), [])
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertIn("/TOOLS/STPROBE.TXT", err["error"])
+        self.assertIn("card read failed", err["error"])
 
 
 if __name__ == "__main__":

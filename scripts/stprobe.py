@@ -799,7 +799,25 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
             emit("error", where="emutos", error="the ST runs ROM TOS and EmuTOS could not be started (programs crash "
                  "under the TOS 1.00 runner); " + alive_text(hook_alive(c)), hook=hook)
             return 3
+        # the previous run's files are copied to this host before they are removed; one that cannot be read
+        # (other than not being there) stops the run with nothing removed
+        prev_dir = os.path.join(store, "card-previous")
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
         for rel in (REPORT_REMOTE, SHOT_REMOTE):
+            try:
+                old = c.get(rel)
+            except ApiError as e:
+                if e.status == 404:
+                    continue
+                emit("error", where="card", error=f"could not save the previous {rel} to this host before removing it: {e}")
+                return 3
+            os.makedirs(prev_dir, exist_ok=True)
+            keep = os.path.join(prev_dir, f"{stamp}-{rel.rsplit('/', 1)[-1]}")
+            with open(keep, "xb") as f:
+                f.write(old)
+                f.flush()
+                os.fsync(f.fileno())
+            emit("log", text=f"previous {rel} kept at {keep}")
             try:
                 c.rm(rel)
             except ApiError as e:

@@ -317,6 +317,32 @@ test('nothing destructive runs without a yes: the command and the tool both refu
   expect(seen.ran.slice(before).filter(a => /"write"|"reset"|"reboot"|"rm"|"update"|"delete"/.test(a)).length).toBe(0)
 })
 
+test('st run of the floppy writer and probe run --rom need a yes as well, and run once given one', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  const before = seen.spawned.length
+
+  for (const path of ['/TOOLS/STWRITE.TOS', '\\tools\\stwrite.tos', 'D:\\TOOLS\\StWrite.Tos']) {
+    const res = await $.tool.call({ tool: TOOL, action: 'st_run', path, cmdline: 'A:\\X.ST' })
+    expect(String(res.result)).toMatch(/writes over the floppy in the Atari's drive A:\. Nothing was done\. Repeat it with --yes/)
+  }
+  const typed = (await $.command.run({ command: 'atari', args: 'st run /TOOLS/STWRITE.TOS X.ST', ...TYPED })).text ?? ''
+  expect(typed).toMatch(/Nothing was done/)
+  const rom = await $.tool.call({ tool: TOOL, action: 'probe_run', rom: true })
+  expect(String(rom.result)).toMatch(/restarts the ST when STPROBE is done.*Nothing was done/)
+  const romTyped = (await $.command.run({ command: 'atari', args: 'probe run --rom', ...TYPED })).text ?? ''
+  expect(romTyped).toMatch(/Nothing was done/)
+  expect(seen.spawned.length).toBe(before)
+
+  // other programs and the default probe stay ungated
+  await $.tool.call({ tool: TOOL, action: 'st_run', path: '/TOOLS/BOARDPRB.TOS' })
+  expect(seen.spawned.slice(before).some(a => a.includes('BOARDPRB.TOS'))).toBe(true)
+  // with a yes, the writer runs
+  await $.tool.call({ tool: TOOL, action: 'st_run', path: '/TOOLS/STWRITE.TOS', cmdline: 'A:\\X.ST', confirm: true })
+  expect(seen.spawned.slice(before).some(a => a.includes('STWRITE.TOS'))).toBe(true)
+})
+
 test('help covers every group, and neither help nor the rig card names a synth that is not here', async ($, on) => {
   engine(on)
   await $.session.start(START)
@@ -411,14 +437,14 @@ test('probe run --rom reaches the worker, and the ST\'s restart is told in words
   const seen = engine(on)
   const lastProbe = (calls: string[]) => [...calls].reverse().find(a => a.includes('stprobe.py')) ?? ''
   await $.session.start(START)
-  const run = (await $.command.run({ command: 'atari', args: 'probe run --rom --level 1', ...TYPED })).text ?? ''
+  const run = (await $.command.run({ command: 'atari', args: 'probe run --rom --level 1 --yes', ...TYPED })).text ?? ''
   expect(lastProbe(seen.spawned)).toMatch(/stprobe\.py","--host","[^"]+","run","--level","1","--midi","2","--rom"\]/)
   expect(run).toContain('the ST restarted and answers again after 34.5 s (OS header $FC0000)')
   expect(run).toContain('123 keys from runner via debug')
   // the tool takes the same switch
-  await $.tool.call({ tool: TOOL, action: 'probe_run', rom: true, seconds: 7 })
+  await $.tool.call({ tool: TOOL, action: 'probe_run', rom: true, seconds: 7, confirm: true })
   expect(lastProbe(seen.spawned)).toMatch(/"run","--level","2","--midi","7","--rom"\]/)
-  const gone = (await $.command.run({ command: 'atari', args: 'probe run --rom --midi 7', ...TYPED })).text ?? ''
+  const gone = (await $.command.run({ command: 'atari', args: 'probe run --rom --midi 7 --yes', ...TYPED })).text ?? ''
   expect(gone).toContain('the ST restarted and has not answered since')
   expect(gone).toContain('did not come back within 120 s')
 })

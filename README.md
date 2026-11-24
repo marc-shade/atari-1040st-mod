@@ -96,8 +96,14 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 Top level: `status`, `stop`, `view NAME`, `rig`, `help [GROUP]`.
 
 These refuse without `--yes` (the tool: `confirm: true`), and the pane has no button for them: deleting on the
-card or inside an image without a backup, writing a floppy, writing the ST's RAM or jumping into it, replacing or
-removing a cartridge app, changing a cartridge setting, resetting the ST or rebooting the cartridge.
+card or inside an image without a backup, writing a floppy (`st write`, and `st run` of STWRITE), writing the ST's
+RAM or jumping into it, replacing or removing a cartridge app, changing a cartridge setting, resetting the ST
+(`st reset`, and `probe run --rom`, whose STPROBE restarts the ST) or rebooting the cartridge. `st run` of any other
+program is not gated: the mod cannot tell what a program it did not build does. The workers in `scripts/` leave
+these checks to the mod (some take `--yes` of their own); run by hand they do what they are told.
+
+A default `probe run` copies the previous run's report and screenshot from the card to `probes/card-previous/` on
+this host before removing them, and removes nothing when a copy fails.
 
 Not gated:
 
