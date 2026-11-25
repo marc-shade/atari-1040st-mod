@@ -78,6 +78,23 @@ class ParseTest(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("duplicate key a.b", " ".join(r["problems"]))
 
+    def test_a_footer_alone_is_not_a_report(self):
+        # an end line that counts zero lines checks out by itself; without the format line it is no report
+        r = stprobe.parse_report(finish([]))
+        self.assertFalse(r["ok"])
+        self.assertIn("probe.format", " ".join(r["problems"]))
+
+    def test_the_format_line_comes_first(self):
+        r = stprobe.parse_report(finish(["P video.screenshot C:\\SHOT.SCR"] + SAMPLE))
+        self.assertFalse(r["ok"])
+        self.assertIn("first line", " ".join(r["problems"]))
+        self.assertEqual(r["keys"]["rom.version"], "$0100")          # the data is kept all the same
+
+    def test_an_unknown_format_is_refused(self):
+        r = stprobe.parse_report(finish(["P probe.format 2"] + SAMPLE[1:]))
+        self.assertFalse(r["ok"])
+        self.assertIn("format 2", " ".join(r["problems"]))
+
 
 class ChooseTest(unittest.TestCase):
     def test_intact_file_wins_over_debug(self):
@@ -209,6 +226,22 @@ class SummaryTest(unittest.TestCase):
         doc = {"ok": True, "keys": {"speed.card_kbps": "41"}, "meta": {}}
         self.assertIn("card read 41 KB/s", "\n".join(stprobe.summarize(doc)))
 
+    def test_new_keys_are_decoded_not_left_raw(self):
+        doc = {"ok": True, "meta": {}, "keys": {
+            "speed.hz_stalled": "speed", "midi.listen_ms": "1000", "midi.bytes": "0", "midi.pending": "127",
+            "midi.full": "yes", "os.header": "$00F00000", "os.in_ram": "no", "os.header_error": "not in RAM or the ROM: not read"}}
+        text = "\n".join(stprobe.summarize(doc))
+        self.assertIn("200 Hz clock stopped (found at speed)", text)
+        self.assertIn("127 waiting before the listen", text)
+        self.assertIn("buffer full", text)
+        self.assertIn("OS header not readable", text)
+        self.assertNotIn("Other keys", text)
+
+    def test_midi_traffic_keys_do_not_count_as_changes(self):
+        a = {"midi.pending": "0", "midi.full": "no"}
+        b = {"midi.pending": "40", "midi.full": "yes"}
+        self.assertEqual(stprobe.diff_keys(a, b), [])
+
     def test_supervisor_stack_at_start_is_named(self):
         # TOS 1.00 starts programs on the top of its boot stack ($4DB8); STPROBE reports that and where it moved to
         doc = {"ok": True, "keys": {"sys.nflops": "1", "sys.ssp_start": "$00004DB8", "sys.ssp_own": "$0000F9DA"}, "meta": {}}
@@ -312,6 +345,33 @@ class StoreTest(unittest.TestCase):
             self.assertEqual(stprobe.resolve(d, "20261123-110000-hatari-tos100"), old)   # a stem without .json
             with self.assertRaises(FileNotFoundError):
                 stprobe.resolve(d, "tos100")                                 # part of a source is not a source
+
+    def test_two_saves_in_one_second_keep_both_reports_in_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            rep = stprobe.parse_report(finish(SAMPLE))
+            first = stprobe.save(d, rep, {"source": "import", "n": 1}, stamp="20261123-120000")
+            second = stprobe.save(d, rep, {"source": "import", "n": 2}, stamp="20261123-120000")
+            self.assertNotEqual(first, second)
+            self.assertEqual(stprobe.load(first)["meta"]["n"], 1)
+            self.assertEqual(stprobe.load(second)["meta"]["n"], 2)
+            self.assertEqual(stprobe.resolve(d, "latest"), second)
+            self.assertEqual(stprobe.resolve(d, "-2"), first)
+            self.assertEqual(stprobe.resolve(d, "import"), second)      # still found by its source
+            self.assertEqual(stprobe.load(second)["meta"]["stamp"], os.path.basename(second)[:15])
+
+    def test_two_runs_in_one_second_keep_two_logs(self):
+        fixed = stprobe.time.gmtime(1795000000)
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(stprobe.time, "gmtime", lambda *a: fixed):
+            paths = []
+            for _ in range(2):
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    stprobe.cmd_run("192.0.2.10", 2, 2, False, "C", 30, store=d,
+                                    client=FakeClient({"runner": {"active": False, "busy": False}}))
+                paths += [json.loads(x)["path"] for x in out.getvalue().splitlines() if '"probe_log"' in x]
+            self.assertEqual(len(set(paths)), 2, paths)
+            for p in paths:
+                self.assertEqual(sum(1 for r in read_log(p) if r["log"] == "start"), 1)
 
     def test_source_name_is_made_safe(self):
         with tempfile.TemporaryDirectory() as d:
@@ -462,7 +522,7 @@ REPORT = finish(SAMPLE).splitlines()
 class RunModeTest(unittest.TestCase):
     """cmd_run end to end against a scripted cartridge: which command line the ST gets and what is expected back."""
 
-    def run_probe(self, script, feed, shot=False, **kw):
+    def run_probe(self, script, feed, shot=False, timeout=30, **kw):
         import sidecart
         self.client = ScriptClient(script)
         FakeTail.feed = feed
@@ -473,7 +533,7 @@ class RunModeTest(unittest.TestCase):
                 f.write(b"x" * 100)
             with mock.patch.object(sidecart, "DebugTail", FakeTail), mock.patch.object(sidecart.time, "sleep", lambda s: None), \
                     contextlib.redirect_stdout(out):
-                rc = stprobe.cmd_run("192.0.2.10", 2, 2, shot, "C", 30, store=os.path.join(d, "store"), tool_local=tool,
+                rc = stprobe.cmd_run("192.0.2.10", 2, 2, shot, "C", timeout, store=os.path.join(d, "store"), tool_local=tool,
                                      client=self.client, **kw)
             events = [json.loads(line) for line in out.getvalue().splitlines()]
             saved = [e for e in events if e["ev"] == "probe_saved"]
@@ -554,14 +614,46 @@ class RunModeTest(unittest.TestCase):
         self.assertIn("did not answer", doc["meta"]["alive"]["detail"])
 
     def test_rom_mode_without_the_reset_marker_is_a_lost_program(self):
-        # a crash, not the reset that was asked for: handled like any lost program, basepage freed as before
+        # a crash, not the reset that was asked for: handled like any lost program
         rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY, GONE], unload=(200, {"basepage": None})),
                                          [REPORT + ["T exit 0"]], rom=True)
         self.assertEqual(rc, 6)
+        self.assertEqual(self.client.named("unload"), [])     # the ST may have restarted: no basepage to free
         err = [e for e in events if e["ev"] == "error"][-1]
         self.assertEqual(err["where"], "exec")
         self.assertIn('last trace marker was "exit 0"', err["error"])
         self.assertFalse([e for e in events if e["ev"] == "probe_reset"])
+
+    def test_a_run_that_times_out_does_not_free_the_basepage(self):
+        # the program may still be running: freeing its memory under it is unsafe
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        get=[sidecart_error(404, "not_found", "no such file")]),
+            [REPORT], timeout=0.05)
+        self.assertEqual(rc, 6, events)
+        self.assertEqual(self.client.named("unload"), [])
+        self.assertEqual([e for e in events if e["ev"] == "error"][-1]["where"], "exec")
+
+    def test_a_program_loaded_but_not_started_is_freed(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, LOADED], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        exec_=sidecart_error(500, "exec_failed", "the Atari refused the exec"),
+                        get=[sidecart_error(404, "not_found", "no such file")]),
+            [])
+        self.assertEqual(rc, 5, events)
+        self.assertEqual(len(self.client.named("unload")), 1)
+
+    def test_a_program_that_never_loaded_is_not_unloaded(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        load=sidecart_error(400, "bad_request", "no such program"),
+                        get=[sidecart_error(404, "not_found", "no such file")]),
+            [])
+        self.assertEqual(rc, 5, events)
+        self.assertEqual(self.client.named("unload"), [])
 
     def test_rom_mode_refuses_a_screenshot(self):
         rc, events, doc = self.run_probe(self.script([IDLE]), [], shot=True, rom=True)
@@ -596,6 +688,56 @@ class RunModeTest(unittest.TestCase):
         # the report is fetched before it is removed; the absent screenshot is looked for and left alone
         order = [n for n, a in self.client.calls if n in ("get", "rm", "load")]
         self.assertEqual(order[:4], ["get", "rm", "get", "load"])
+
+    def test_the_default_run_stops_when_the_old_report_cannot_be_removed(self):
+        # an old report left on the card would be fetched after the run and taken for the new one
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        rm=sidecart_error(500, "io_error", "card busy"),
+                        get=[b"OLD REPORT", sidecart_error(404, "not_found", "no such file")]),
+            [REPORT + ["T exit 0"]])
+        self.assertEqual(rc, 3, events)
+        self.assertEqual(self.client.named("load"), [])
+        self.assertEqual(list(self.previous.values()), [b"OLD REPORT"])      # kept on this host all the same
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertIn("/TOOLS/STPROBE.TXT", err["error"])
+        self.assertIn("card busy", err["error"])
+
+    def test_a_requested_screenshot_that_cannot_be_fetched_fails_the_run(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        gone = sidecart_error(404, "not_found", "no such file")
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        get=[gone, gone, finish(SAMPLE).encode("latin-1"), gone]),
+            [REPORT + ["T exit 0"]], shot=True)
+        self.assertEqual(rc, 1, events)
+        self.assertTrue(doc["ok"])                                             # the report itself is intact
+        self.assertIn("no such file", doc["meta"]["screenshot_error"])
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertEqual(err["where"], "screenshot")
+
+    def test_a_screenshot_is_stored_beside_its_report(self):
+        ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
+        gone = sidecart_error(404, "not_found", "no such file")
+        pic = degas(0, [0] * 16, bytes(32000))
+        rc, events, doc = self.run_probe(
+            self.script([IDLE, LOADED, BUSY, DONE], meminfo=ram_os, unload=(200, {"basepage": None}),
+                        get=[gone, gone, finish(SAMPLE).encode("latin-1"), pic]),
+            [REPORT + ["T exit 0"]], shot=True)
+        self.assertEqual(rc, 0, events)
+        saved = [e for e in events if e["ev"] == "probe_saved"][0]["path"]
+        self.assertEqual(os.path.basename(doc["meta"]["screenshot"])[:-4], os.path.basename(saved)[:-5])
+
+    def test_rom_mode_that_returns_instead_of_resetting_is_a_failure(self):
+        # R=1 asks for a restart; an exit code means it did not happen (an older STPROBE on the card ignores R=1)
+        rc, events, doc = self.run_probe(self.script([IDLE, LOADED, BUSY, DONE], unload=(200, {"basepage": None})),
+                                         [REPORT + ["T exit 0"]], rom=True)
+        self.assertEqual(rc, 5, events)
+        self.assertTrue(doc["ok"])                                             # the report is kept
+        err = [e for e in events if e["ev"] == "error"][-1]
+        self.assertEqual(err["where"], "reset")
+        self.assertIn("R=1", err["error"])
 
     def test_the_default_run_removes_nothing_when_the_previous_report_cannot_be_saved(self):
         ram_os = {"basepage": 0x1C000, "membottom": 0x60000}
