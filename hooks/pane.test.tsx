@@ -345,6 +345,18 @@ test('st run of the floppy writer and probe run --rom need a yes as well, and ru
   expect(seen.spawned.slice(before).some(a => a.includes('"exec","--yes","/TOOLS/STWRITE.TOS"'))).toBe(true)
 })
 
+test('img rm and img add hand the yes to stdisk.py, which checks it again; add without one passes none', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const stdisk = () => seen.ran.filter(a => a.includes('stdisk.py'))
+  await $.tool.call({ tool: TOOL, action: 'img_rm', image: '/x.st', inner: '/A.PRG', confirm: true })
+  expect(stdisk().pop()).toMatch(/"rm","\/x\.st","\/A\.PRG","--yes"\]/)
+  await $.command.run({ command: 'atari', args: 'img add /x.st /tmp/A.PRG /tmp/B.PRG --to /AUTO', ...TYPED })
+  expect(stdisk().pop()).toMatch(/"add","\/x\.st","\/tmp\/A\.PRG","\/tmp\/B\.PRG","--to","\/AUTO"\]/)
+  await $.command.run({ command: 'atari', args: 'img add /x.st /tmp/A.PRG --yes', ...TYPED })
+  expect(stdisk().pop()).toMatch(/"add","\/x\.st","\/tmp\/A\.PRG","--yes"\]/)
+})
+
 test('help covers every group, and neither help nor the rig card names a synth that is not here', async ($, on) => {
   engine(on)
   await $.session.start(START)
