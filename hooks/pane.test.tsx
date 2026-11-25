@@ -317,6 +317,32 @@ test('nothing destructive runs without a yes: the command and the tool both refu
   expect(seen.ran.slice(before).filter(a => /"write"|"reset"|"reboot"|"rm"|"update"|"delete"/.test(a)).length).toBe(0)
 })
 
+test('a confirmed card rm, card rmdir or st reset hands the yes to the worker, which refuses without it', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  for (const [input, words] of [
+    [{ action: 'card_rm', remote: '/STUDIO.INF' }, '"rm","/STUDIO.INF","--yes"'],
+    [{ action: 'card_rmdir', remote: '/OLD' }, '"rmdir","/OLD","--yes"'],
+    [{ action: 'st_reset' }, '"reset","--yes"'],
+  ] as const) {
+    await $.tool.call({ tool: TOOL, ...input, confirm: true })
+    expect(seen.ran.some(a => a.includes(words))).toBe(true)
+  }
+})
+
+test('st run refuses a path that starts with "-", so a path value is never read as the yes or another option', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  const before = seen.spawned.length
+  for (const path of ['--yes', ' --timeout', '-x']) {
+    const res = await $.tool.call({ tool: TOOL, action: 'st_run', path, cmdline: '/TOOLS/STWRITE.TOS' })
+    expect(String(res.result)).toMatch(/cannot start with '-'/)
+  }
+  expect(seen.spawned.slice(before).filter(a => a.includes('sidecart.py')).length).toBe(0)
+})
+
 test('st run of the floppy writer and probe run --rom need a yes as well, and run once given one', async ($, on) => {
   const seen = engine(on)
   await $.session.start(START)

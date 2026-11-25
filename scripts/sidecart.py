@@ -17,15 +17,19 @@ Usage:
                                               a 'tree' summary last
   sidecart.py get REMOTE LOCAL                download a file from the card
   sidecart.py put LOCAL REMOTE [--overwrite]  upload (4 MB cap, FAT 8.3 names)
-  sidecart.py rm REMOTE | mkdir REMOTE | rmdir REMOTE (empty folder) | mv FROM TO | mvdir FROM TO
+  sidecart.py rm REMOTE --yes | rmdir REMOTE --yes (empty folder)   delete with no backup (refused without --yes)
+  sidecart.py mkdir REMOTE | mv FROM TO | mvdir FROM TO
   sidecart.py remove REMOTE --backup DIR [--known LOCAL]
         delete a file or a whole folder the careful way: every file is downloaded into DIR
         first and its size checked against the listing (--known LOCAL: a single file is also
-        compared byte for byte with LOCAL); nothing is deleted unless every download checks
-        out, and a folder with an unlistable subfolder is refused. Files go first, folders last,
+        compared byte for byte with LOCAL); each copy is a new file in DIR (never over an
+        existing one, never through a link), flushed to the disk and read back. Nothing is
+        deleted unless every copy checks out, and a folder with an unlistable subfolder is
+        refused. Each file is downloaded again just before its delete and is left alone, with
+        everything after it, when it no longer matches its copy. Files go first, folders last,
         deepest first.
   sidecart.py runner                          runner status
-  sidecart.py exec [--yes] PATH [CMDLINE...] [--timeout S]
+  sidecart.py exec [--yes] PATH [--timeout S] [CMDLINE...]   (in that order; PATH never starts with '-')
         run a program on the ST and wait for its exit code: load (Pexec 3), exec
         (Pexec 4), unload (Mfree), relaying its debug output. Works on every TOS.
         exec, run and load of STWRITE need --yes before the path (it writes over drive A:).
@@ -33,7 +37,7 @@ Usage:
         On TOS 1.00/1.02 the GEMDRIVE loader's final Pexec(6) returns -32 without
         running the program and leaks the TPA, so the NEXT run bombs (md-devops v1.1.0).
   sidecart.py load PATH [CMDLINE...] | unload | meminfo
-  sidecart.py reset                           reset the ST from the VBL hook (md-devops calls it a cold reset;
+  sidecart.py reset --yes                     reset the ST from the VBL hook (md-devops calls it a cold reset;
                                               works when a program has bombed)
   sidecart.py cd PATH                         change the runner's working folder (Dsetpath)
   sidecart.py res low|med                     switch the ST's screen resolution (colour monitors only)
@@ -61,7 +65,8 @@ Usage:
 Host: --host, else $SIDECART_HOST, else sidecart.local (a host without mDNS needs
 the cartridge's IP address there). Files on this host: $ATARI_HOME, else ~/atari-st
 (floppies/ for images, tools/ for the built ST programs).
-Exit codes: 0 ok; 1 partial image; 2 device unreachable; 3 the API refused;
+Exit codes: 0 ok; 1 partial image; 2 device unreachable or another app answering (an HTTP 404/405
+without md-devops's error envelope); 3 the API refused;
 4 bad arguments or tool missing; 5 the ST program failed; 6 timeout.
 
 Known device quirk (md-devops v1.1.0, measured 2026-10-26): listing a folder whose
@@ -124,6 +129,15 @@ class ApiError(Exception):
     def __init__(self, status, code, message):
         super().__init__(f"{status} {code}: {message}")
         self.status, self.code, self.message = status, code, message
+
+
+NOT_DEVOPS = "the answer is not DevOps's (no md-devops error envelope): another cartridge app is running, so DevOps must be launched first"
+
+
+def not_devops(e):
+    """True for an HTTP error without md-devops's JSON envelope on a missing route: another app on the cartridge
+    answered (md-devops docs/api.md: every non-2xx JSON response carries {"ok", "code", "message"})."""
+    return e.code in ("http_404", "http_405")
 
 
 def norm_path(p):
@@ -277,7 +291,9 @@ def parse_address(text):
 
 
 def launch(c, path, cmdline):
-    """load then exec; returns (runner state before exec, start time). Raises ApiError on a refused load."""
+    """load then exec; returns (runner state before exec, start time). Raises ApiError on a refused load, and on an
+    exec that failed: a program the runner still holds merely loaded is freed first (code kept, message says so);
+    when the runner shows it running, or cannot say, its memory is left alone (code exec_uncertain)."""
     for attempt in range(3):
         try:
             status, d = c.load(path, cmdline)
@@ -295,7 +311,23 @@ def launch(c, path, cmdline):
         raise ApiError(0, "load_failed", f"{path}: no load succeeded after 3 tries")
     emit("runner_load", path=norm_path(path), cmdline=cmdline, status=status, basepage=d.get("basepage"))
     before = c.runner()
-    status, d = c.exec_()
+    try:
+        status, d = c.exec_()
+    except ApiError as e:
+        try:
+            r = c.runner()
+        except ApiError:
+            r = None
+        if r and not r.get("busy") and r.get("last_command") == "PEXEC_LOAD" and r.get("loaded_basepage"):
+            finish(c)
+            err = ApiError(e.status, e.code, f"exec of {norm_path(path)} failed ({e.message}); the loaded program was freed")
+        else:
+            seen = ("busy" if r.get("busy") else f"last command {r.get('last_command')}") if r else "no answer"
+            err = ApiError(e.status, "exec_uncertain", f"exec of {norm_path(path)}: {e.message}; the runner reports {seen}: "
+                           f"the program may be running on the ST, so its memory was left alone (sidecart.py unload "
+                           f"frees it once it has ended)")
+        err.stage = "exec"
+        raise err
     emit("runner_exec", path=norm_path(path), status=status, response=d)
     return before, time.time()
 
@@ -303,7 +335,7 @@ def launch(c, path, cmdline):
 DEFAULT_EMUTOS_REMOTE = "/TOOLS/EMUTOS.PRG"
 
 
-def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
+def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150, notes=None):
     """Start the RAM version of EmuTOS through the runner when the ST still runs its ROM TOS.
 
     Seen live 2026-10-24 on a TOS 1.00 1040ST with md-devops v1.1.0: programs run by the
@@ -311,29 +343,47 @@ def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
     and under EmuTOS 1.4 (emu256us.prg) they run clean. The OS header pointer at $4F2
     (meminfo `basepage`) is $FC0000 for the ROM and a RAM address once EmuTOS is loaded.
     The DevOps runner starts before the AUTO folder, so this cannot happen at boot.
-    Returns True when the ST runs a RAM OS at the end."""
-    m = c.meminfo()
-    if m.get("basepage", 0) < 0xE00000:
-        emit("log", text=f"OS already in RAM (header at {m.get('basepage'):#x}); EmuTOS not reloaded")
+    Returns True when the ST runs a RAM OS at the end. When it returns False, the reason is
+    logged and, given a list as notes, appended to it."""
+    def no(why):
+        emit("log", text=why)
+        if notes is not None:
+            notes.append(why)
+        return False
+
+    try:
+        m = c.meminfo()
+    except ApiError as e:
+        return no(f"meminfo failed, so which OS runs is unknown: {e}")
+    header = m.get("basepage")
+    if not isinstance(header, int):
+        return no(f"meminfo gave no OS header address (basepage {header!r}), so which OS runs is unknown")
+    if header < 0xE00000:
+        emit("log", text=f"OS already in RAM (header at {header:#x}); EmuTOS not reloaded")
         return True
-    emit("log", text=f"ROM TOS (header at {m.get('basepage'):#x}): starting EmuTOS from {remote}")
+    emit("log", text=f"ROM TOS (header at {header:#x}): starting EmuTOS from {remote}")
     try:
         launch(c, remote, "")
     except ApiError as e:
-        emit("log", text=f"EmuTOS load failed: {e}")
-        return False
+        return no(f"the Atari runs ROM TOS and EmuTOS could not be started: {e}")
     time.sleep(15)
     deadline = time.time() + wait
+    said = None
     while time.time() < deadline:
         try:
             m = c.meminfo()
-            if m.get("basepage", 0xFFFFFF) < 0xE00000:
-                emit("log", text=f"EmuTOS running (OS header at {m.get('basepage'):#x}, membottom {m.get('membottom')})")
+            header = m.get("basepage")
+            if isinstance(header, int) and header < 0xE00000:
+                emit("log", text=f"EmuTOS running (OS header at {header:#x}, membottom {m.get('membottom')})")
                 return True
-        except ApiError:
-            pass
+            now = f"OS header at {header:#x}" if isinstance(header, int) else f"no OS header address ({header!r})"
+        except ApiError as e:
+            now = f"meminfo failed: {e}"
+        if now != said:
+            emit("log", text=f"waiting for EmuTOS: {now}")
+            said = now
         time.sleep(5)
-    return False
+    return no(f"EmuTOS was started but not seen running within {wait:g} s (last: {said})")
 
 
 LOST = "the program never returned: the runner is idle again with no exit code (the ST crashed or restarted)"
@@ -427,78 +477,104 @@ class DebugTail(threading.Thread):
             except OSError:
                 pass
 
+    def wait_open(self, seconds=10):
+        """Wait for the stream to open: None when it did, else what went wrong (its error, or that it is still not
+        open after the wait)."""
+        if not self.opened.wait(seconds):
+            return f"the debug stream did not open within {seconds:g} s"
+        return self.error
+
     def take(self):
         with self.lock:
             out, self.lines = self.lines, []
         return out
 
+    # Connecting and reading the headers must end within this many seconds, so a caller's opened.wait(10) always
+    # finds either an open stream or an error (a server that accepts and then says nothing used to hang the reader).
+    HEADER_SECONDS = 8.0
+
     def run(self):
         try:
+            deadline = time.time() + self.HEADER_SECONDS
             self.sock = socket.create_connection((self.host, 80), timeout=5)
             self.sock.sendall(f"GET /api/v1/debug/log HTTP/1.1\r\nHost: {self.host}\r\nConnection: close\r\n\r\n".encode())
-            self.sock.settimeout(None)
             buf = b""
             while b"\r\n\r\n" not in buf:
-                chunk = self.sock.recv(4096)
+                left = deadline - time.time()
+                if left <= 0:
+                    raise OSError(f"no headers from the debug stream within {self.HEADER_SECONDS:g} s")
+                self.sock.settimeout(left)
+                try:
+                    chunk = self.sock.recv(4096)
+                except socket.timeout:
+                    raise OSError(f"no headers from the debug stream within {self.HEADER_SECONDS:g} s")
                 if not chunk:
                     raise OSError("stream closed before headers")
                 buf += chunk
+            self.sock.settimeout(None)
             head, buf = buf.split(b"\r\n\r\n", 1)
             status = head.split(b"\r\n", 1)[0].decode("latin-1")
             if " 200 " not in status + " ":
                 raise OSError(f"debug stream refused: {status}")
             chunked = b"chunked" in head.lower()
             self.opened.set()
-            text = b""
-            chunk_left = -1
-            while not self.stopping.is_set():
+            state = {"buf": b"", "text": b"", "left": -1, "ended": False}
+
+            def feed(data):
+                """Decode the chunk framing of data (any split), keep complete lines in .lines."""
+                if not chunked:
+                    state["text"] += data
+                else:
+                    state["buf"] += data
+                    while not state["ended"]:
+                        if state["left"] < 0:
+                            if b"\r\n" not in state["buf"]:
+                                break
+                            size_line, state["buf"] = state["buf"].split(b"\r\n", 1)
+                            try:
+                                state["left"] = int(size_line.split(b";")[0].strip() or b"0", 16)
+                            except ValueError:
+                                state["left"] = 0
+                            if state["left"] == 0:
+                                state["ended"] = True       # the last chunk: the server ends the stream
+                                break
+                        take = min(state["left"], len(state["buf"]))
+                        state["text"] += state["buf"][:take]
+                        state["buf"] = state["buf"][take:]
+                        state["left"] -= take
+                        if state["left"] > 0:
+                            break
+                        if len(state["buf"]) < 2:
+                            break                            # wait for the CRLF after the chunk
+                        if state["buf"][:2] == b"\r\n":
+                            state["buf"] = state["buf"][2:]
+                        state["left"] = -1
+                while b"\n" in state["text"]:
+                    line, state["text"] = state["text"].split(b"\n", 1)
+                    with self.lock:
+                        self.lines.append(line.decode("latin-1").rstrip("\r"))
+
+            if buf:
+                if self.raw:
+                    self.raw.write(buf)
+                    self.raw.flush()
+                feed(buf)                    # body bytes that arrived with the headers
+            while not self.stopping.is_set() and not state["ended"]:
                 ready, _, _ = select.select([self.sock], [], [], 0.5)
                 if not ready:
                     continue
                 data = self.sock.recv(4096)
                 if not data:
+                    if chunked and not self.stopping.is_set():
+                        self.error = "the debug stream closed before its end (no last chunk)"
                     break
                 if self.raw:
                     self.raw.write(data)
                     self.raw.flush()
-                if not chunked:
-                    text += data
-                else:
-                    buf += data
-                    while True:
-                        if chunk_left < 0:
-                            if b"\r\n" not in buf:
-                                break
-                            size_line, buf = buf.split(b"\r\n", 1)
-                            try:
-                                chunk_left = int(size_line.split(b";")[0].strip() or b"0", 16)
-                            except ValueError:
-                                chunk_left = 0
-                            if chunk_left == 0:
-                                self.stopping.set()
-                                break
-                        take = min(chunk_left, len(buf))
-                        text += buf[:take]
-                        buf = buf[take:]
-                        chunk_left -= take
-                        if chunk_left == 0:
-                            if len(buf) >= 2 and buf[:2] == b"\r\n":
-                                buf = buf[2:]
-                                chunk_left = -1
-                            elif len(buf) < 2:
-                                chunk_left = 0  # wait for the CRLF
-                                break
-                            else:
-                                chunk_left = -1
-                        else:
-                            break
-                while b"\n" in text:
-                    line, text = text.split(b"\n", 1)
-                    with self.lock:
-                        self.lines.append(line.decode("latin-1").rstrip("\r"))
-            if text.strip():
+                feed(data)
+            if state["text"].strip():
                 with self.lock:
-                    self.lines.append(text.decode("latin-1"))
+                    self.lines.append(state["text"].decode("latin-1").rstrip("\r"))
         except OSError as e:
             if not self.stopping.is_set():
                 self.error = str(e)
@@ -562,6 +638,51 @@ def walk(c, top, files, folders, unlistable):
             files.append((p, int(e.get("size", 0))))
 
 
+class BackupError(Exception):
+    """A backup copy that could not be made safely; nothing may be deleted on the strength of it."""
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def keep_backup(backup_dir, rel, data):
+    """Write one backup copy at backup_dir/rel and return its path. The copy is a new file (an existing file is never
+    overwritten), no link below backup_dir is followed (so it cannot land outside it), it is flushed to the disk with
+    its folder, and it is read back and compared with data. Any failure raises BackupError."""
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+        folder = backup_dir
+        for part in [x for x in rel.strip("/").split("/")[:-1] if x]:
+            folder = os.path.join(folder, part)
+            if os.path.islink(folder):
+                raise BackupError(f"{folder} is a link: a backup is never written through one")
+            if not os.path.isdir(folder):
+                os.mkdir(folder)
+                _fsync_dir(os.path.dirname(folder))
+        dest = os.path.join(folder, rel.rstrip("/").rsplit("/", 1)[-1])
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        except FileExistsError:
+            raise BackupError(f"{dest} already exists (or is a link): a backup is never overwritten")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        _fsync_dir(folder)
+        with open(dest, "rb") as f:
+            back = f.read()
+    except OSError as e:
+        raise BackupError(f"backup of {rel} into {backup_dir}: {e}")
+    if back != data:
+        raise BackupError(f"{dest} reads back {len(back)} bytes that differ from the {len(data)} downloaded")
+    return dest
+
+
 def cmd_tree(c, path):
     top = norm_path(path)
     files, folders, unlistable = [], [], []
@@ -572,7 +693,9 @@ def cmd_tree(c, path):
 
 
 def cmd_remove(c, remote, backup_dir, known):
-    """Back up, check, then delete: a file, or a folder with everything under it."""
+    """Back up, check, then delete: a file, or a folder with everything under it. Every backup is a new file, on the
+    disk and read back identical (keep_backup) before anything is deleted; each file is downloaded once more just
+    before its delete and must still hold the backed-up bytes, so a file replaced meanwhile is left alone."""
     top = norm_path(remote)
     if top == "/":
         emit("error", error="not removing the card's root")
@@ -591,26 +714,38 @@ def cmd_remove(c, remote, backup_dir, known):
             return 3
     else:
         files.append((top, int(entry.get("size", 0))))
-    os.makedirs(backup_dir, exist_ok=True)
+    kept = {}
     for p, size in files:
-        local = os.path.join(backup_dir, p.lstrip("/"))
-        os.makedirs(os.path.dirname(local), exist_ok=True)
         data = c.get(p)
-        with open(local, "wb") as f:
-            f.write(data)
+        if len(data) != size:
+            emit("error", error=f"{p}: downloaded {len(data)} bytes but the listing says {size}: not deleting anything")
+            return 5
         identical = None
         if known and len(files) == 1:
             with open(known, "rb") as f:
                 identical = f.read() == data
-        emit("backup", remote=p, local=os.path.abspath(local), bytes=len(data), listed=size, identical_to=known if identical else None)
-        if len(data) != size:
-            emit("error", error=f"{p}: downloaded {len(data)} bytes but the listing says {size}: not deleting anything")
-            return 5
         if identical is False:
             emit("error", error=f"{p}: differs from {known}: not deleting anything")
             return 5
+        try:
+            kept[p] = keep_backup(backup_dir, p, data)
+        except BackupError as e:
+            emit("error", error=f"{e}: not deleting anything")
+            return 5
+        emit("backup", remote=p, local=os.path.abspath(kept[p]), bytes=len(data), listed=size,
+             identical_to=known if identical else None)
+    removed = 0
     for p, _ in files:
+        with open(kept[p], "rb") as f:
+            saved = f.read()
+        now = c.get(p)
+        if now != saved:
+            emit("error", error=f"{p} changed on the card after its backup ({len(saved)} bytes kept, {len(now)} there "
+                                f"now): not deleted, and nothing after it; {removed} file(s) removed before it, "
+                                f"their copies in {os.path.abspath(backup_dir)}")
+            return 5
         c.rm(p)
+        removed += 1
         emit("removed", remote=p, kind="file")
     for p in sorted(folders, key=len, reverse=True):
         c.rmdir(p)
@@ -673,7 +808,10 @@ def cmd_exec(c, path, cmdline, timeout):
         before, started = launch(c, path, cmdline)
     except ApiError as e:
         tail.stop()
-        emit("error", where="load", error=str(e), code=e.code, status=e.status)
+        if not_devops(e):
+            emit("error", where="load", error=str(e), code=e.code, status=e.status, hint=NOT_DEVOPS)
+            return 2
+        emit("error", where=getattr(e, "stage", "load"), error=str(e), code=e.code, status=e.status)
         return 5
 
     def tick():
@@ -686,13 +824,15 @@ def cmd_exec(c, path, cmdline, timeout):
         time.sleep(0.2)
         tick()
     tail.stop()
-    finish(c)
     if r is None:
-        emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s")
+        # the program may still be running: freeing its memory now would pull it out from under it
+        emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s; the program may still run, "
+                                          f"so its memory was not freed (sidecart.py unload once it has ended)")
         return 6
     if r.get("lost"):
-        emit("error", where="exec", error=LOST)
+        emit("error", where="exec", error=LOST)   # the ST restarted: its memory, the loaded program with it, is gone
         return 6
+    finish(c)
     emit("runner_exit", path=norm_path(path), exit_code=r.get("last_exit_code"), elapsed=round(time.time() - started, 1))
     return 0 if r.get("last_exit_code") == 0 else 1
 
@@ -700,9 +840,10 @@ def cmd_exec(c, path, cmdline, timeout):
 def cmd_log(c, seconds):
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        emit("error", where="debug", error=tail.error)
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        emit("error", where="debug", error=why)
         return 2
     emit("debug_open", host=c.host, seconds=seconds)
     deadline = time.time() + seconds
@@ -764,8 +905,9 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
     except FileNotFoundError as e:
         emit("image_error", reason=str(e), error=str(e))
         return 4
-    if not ensure_emutos(c):
-        reason = "the Atari runs ROM TOS and EmuTOS could not be started (STIMAGE crashes under the TOS 1.00 runner)"
+    notes = []
+    if not ensure_emutos(c, notes=notes):
+        reason = f"EmuTOS is not running and STIMAGE crashes under the TOS 1.00 runner: {notes[-1] if notes else 'no reason given'}"
         emit("image_error", reason=reason, error=reason)
         return 3
     try:
@@ -788,9 +930,10 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
 
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        reason = f"debug stream: {tail.error}"
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        reason = f"debug stream: {why}"
         emit("image_error", reason=reason, error=reason)
         return 2
 
@@ -799,9 +942,9 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
         before, started = launch(c, tool, cmdline)
     except ApiError as e:
         tail.stop()
-        reason = f"the Atari refused to load {tool}: {e}"
+        reason = f"the Atari refused to load {tool}: {e}" + (f" ({NOT_DEVOPS})" if not_devops(e) else "")
         emit("image_error", reason=reason, error=reason, code=e.code, status=e.status)
-        return 5
+        return 2 if not_devops(e) else 5
 
     geo = None
     total_tracks = 0
@@ -908,15 +1051,25 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
     sniff = sniff_image(bytearray(data), geo["bps"] if geo else 512)
     listing = fat_listing(out) if sniff.get("kind") in ("fat", "atari") else []
     # The debug ring can drop bytes, which loses whole T lines (seen live: 156 of 160 arrived
-    # for a disk the ST read completely). The ST's own D line and exit code are the authority.
-    if st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0:
+    # for a disk the ST read completely). The ST's own D line and exit code are the authority, when
+    # that line counts every track (as the G line has it) and every byte of the image pulled.
+    vouched = (st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0
+               and st_done.get("good", 0) > 0 and st_done.get("bytes") == len(data)
+               and (geo is None or st_done.get("good") == total_tracks))
+    if vouched and geo is None:
+        expected = st_done["bytes"]
+        emit("log", text=f"no geometry line arrived on the debug stream; the Atari's D line vouches for "
+                         f"{st_done['good']} good tracks, {len(data)} bytes")
+    elif vouched:
         if ok_sectors != total_sectors:
             emit("log", text=f"{total_tracks - done_tracks} track lines lost on the debug stream; "
                              f"the Atari reports all {st_done.get('good')} tracks good")
         ok_sectors = total_sectors
-    complete = ok_sectors == total_sectors and exit_code == 0 and (expected is None or expected == len(data))
+    # complete needs evidence: a known size that matches, and every sector read (track lines or the D line)
+    size_ok = expected is not None and expected == len(data)
+    complete = exit_code == 0 and size_ok and (ok_sectors == total_sectors if geo else vouched)
     emit("image_done", out=out, path=out, remote=remote_img, bytes=len(data), expected_bytes=expected,
-         size_ok=(expected is None or expected == len(data)), ok_sectors=ok_sectors, total_sectors=total_sectors,
+         size_ok=size_ok, ok_sectors=ok_sectors, total_sectors=total_sectors,
          unread_sectors=max(0, total_sectors - ok_sectors), bad_tracks=bad_tracks, st=st_done, exit_code=exit_code,
          sniff=sniff, listing=listing, verdict=("complete" if complete else "partial"),
          elapsed=round(time.time() - started, 1), source="atari")
@@ -983,8 +1136,10 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
         if back != data:
             return refuse(3, f"{remote_img}: the copy on the card does not read back identical; nothing written to the floppy")
         emit("log", text=f"image uploaded to {remote_img} and read back identical")
-    if not ensure_emutos(c):
-        return refuse(3, "the Atari runs ROM TOS and EmuTOS could not be started (the runner's programs crash under TOS 1.00)")
+    notes = []
+    if not ensure_emutos(c, notes=notes):
+        return refuse(3, "EmuTOS is not running and the runner's programs crash under TOS 1.00: "
+                         f"{notes[-1] if notes else 'no reason given'}")
     before = c.runner()
     if not before.get("active"):
         return refuse(3, RUNNER_OFF)
@@ -993,16 +1148,18 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
 
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        return refuse(2, f"debug stream: {tail.error}")
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        return refuse(2, f"debug stream: {why}")
     st_path = f"{drive.upper()[:1]}:" + remote_img.replace("/", "\\")
     cmdline = st_path + (" format" if fmt else "") + (" noverify" if noverify else "")
     try:
         before, started = launch(c, tool, cmdline)
     except ApiError as e:
         tail.stop()
-        return refuse(5, f"the Atari refused to load {tool}: {e}", code=e.code, status=e.status)
+        return refuse(2 if not_devops(e) else 5, f"the Atari refused to load {tool}: {e}"
+                      + (f" ({NOT_DEVOPS})" if not_devops(e) else ""), code=e.code, status=e.status)
 
     total_tracks = cyls * sides
     total_sectors = total_tracks * spt
@@ -1084,8 +1241,10 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
         reason = (st_error or {}).get("text") or f"STWRITE exit {exit_code}"
         return refuse(5, reason, exit_code=exit_code, st_code=(st_error or {}).get("code"), done=state["done"], total=total_tracks)
     ok_sectors = state["ok"]
-    # The debug ring can drop whole T lines; the ST's own D line and exit code are the authority.
-    if st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0:
+    # The debug ring can drop whole T lines; the ST's own D line and exit code are the authority, when that line
+    # counts every track of the image and every byte of it.
+    if (st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0
+            and st_done.get("good") == total_tracks and st_done.get("bytes") == len(data)):
         if ok_sectors != total_sectors:
             emit("log", text=f"{total_tracks - state['done']} track lines lost on the debug stream; "
                              f"the Atari reports all {st_done.get('good')} tracks good")
@@ -1107,6 +1266,15 @@ def main(argv):
         print(__doc__)
         return 4
     verb, rest = args[0], args[1:]
+    if verb in ("rm", "rmdir", "reset"):
+        # these delete with no backup or reset the ST: refused here, before the cartridge is asked anything
+        yes = "--yes" in rest
+        rest = [x for x in rest if x != "--yes"]
+        if not yes and (rest or verb == "reset"):
+            what = {"rm": "deletes that file on the card with no backup", "rmdir": "deletes that folder on the card",
+                    "reset": "cold-resets the Atari: whatever runs on it is lost"}[verb]
+            emit("error", where=verb, error=f"{verb} {what}; pass --yes to go ahead")
+            return 4
     c = Client(host)
     try:
         if verb in ("status", "ping"):
@@ -1156,25 +1324,40 @@ def main(argv):
             emit("runner", **c.runner())
             return 0
         if verb in ("run", "exec", "load") and rest:
-            # --yes counts only before the path: after it, words are the program's own command line
+            # The options are taken off first, then the gate judges the very path the program is started from.
+            # The order is fixed: --yes counts only as the first word, the path comes next, and exec's --timeout S
+            # is taken out of the words after the path; the other words are the program's own command line. A path
+            # that starts with '-' is refused, so no value in the path's place is ever read as an option (the mod
+            # builds `exec [--yes] PATH --timeout S WORDS`: a path value of '--yes' must not become the yes).
             yes = rest[0] == "--yes"
             rest = rest[1:] if yes else rest
-            why = start_gate(rest[0]) if rest else None
+            if not rest:
+                emit("error", where=verb, error=f"{verb} needs the program's path")
+                return 4
+            path, more = rest[0], rest[1:]
+            if path.strip().startswith("-"):
+                emit("error", where=verb, error=f"{path!r}: a program path cannot start with '-' (--yes goes first, "
+                                                f"then the path, then --timeout S and the program's own words)")
+                return 4
+            timeout = 300.0
+            if verb == "exec" and "--timeout" in more:
+                i = more.index("--timeout")
+                if i + 1 >= len(more):
+                    emit("error", where=verb, error="--timeout needs a number of seconds")
+                    return 4
+                timeout = float(more[i + 1])
+                more = more[:i] + more[i + 2:]
+            words = " ".join(more)
+            why = start_gate(path)
             if why and not yes:
                 emit("error", where=verb, error=why)
                 return 4
-        if verb == "run" and rest:
-            return cmd_run(c, rest[0], " ".join(rest[1:]))
-        if verb == "exec" and rest:
-            timeout = 300.0
-            if "--timeout" in rest:
-                i = rest.index("--timeout")
-                timeout = float(rest[i + 1])
-                rest = rest[:i] + rest[i + 2:]
-            return cmd_exec(c, rest[0], " ".join(rest[1:]), timeout)
-        if verb == "load" and rest:
-            status, d = c.load(rest[0], " ".join(rest[1:]))
-            emit("runner_load", path=norm_path(rest[0]), status=status, basepage=d.get("basepage"))
+            if verb == "run":
+                return cmd_run(c, path, words)
+            if verb == "exec":
+                return cmd_exec(c, path, words, timeout)
+            status, d = c.load(path, words)
+            emit("runner_load", path=norm_path(path), status=status, basepage=d.get("basepage"))
             return 0
         if verb == "unload":
             finish(c)
@@ -1255,6 +1438,9 @@ def main(argv):
         emit("error", error=str(e))
         return 4
     except ApiError as e:
+        if not_devops(e):
+            emit("error", error=str(e), status=e.status, code=e.code, hint=NOT_DEVOPS)
+            return 2
         emit("error", error=str(e), status=e.status, code=e.code)
         return 2 if e.status == 0 else 3
     except FileNotFoundError as e:

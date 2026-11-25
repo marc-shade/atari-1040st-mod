@@ -14,19 +14,26 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   detect                     one 'cartridge' event: mode devops | files | booster | offline
   status                     the manage app, its version, the volume when the app reports one
   ls [PATH] | tree [PATH]
-  get REMOTE LOCAL | put LOCAL REMOTE [--mkdirs] | mkdir PATH | rm PATH | rmdir PATH | mv FROM TO
+  get REMOTE LOCAL | put LOCAL REMOTE [--mkdirs] | mkdir PATH | mv FROM TO
+  rm PATH --yes | rmdir PATH --yes   delete a file / an empty folder with no backup (refused without --yes)
   remove PATH --backup DIR   delete a file or folder the careful way: every file is downloaded into
-                             DIR and compared in size with the listing before anything is deleted
+                             DIR and compared in size with the listing before anything is deleted; each
+                             copy is a new file (never over an existing one, never through a link), on the
+                             disk and read back, and each file is downloaded again right before its delete
+                             and left alone, with everything after it, when it no longer matches its copy
   sync LOCALDIR REMOTEDIR [--dry]   upload a host folder (names mapped to upper-case 8.3), skipping
-                             files already there with the same size
+                             files already there with the same size; a link leading out of LOCALDIR is refused
 Host: --host first, else $SIDECART_HOST, else sidecart.local. Card folder: $ATARI_CARD_ROOT, else /devops.
-Exit: 0 ok; 1 differences left (sync --dry); 2 no manage app answering; 3 the device refused; 4 bad arguments.
+Exit: 0 ok; 1 differences left (sync --dry); 2 no manage app answering (or another app answering); 3 the device
+refused; 4 bad arguments, or (File Manager) a card folder that is not on the card.
 
 Gaps / not covered: neither app has a hash route, so "same" means same name and size unless the
 caller downloads and compares (put --check does). DevOps cannot list a folder whose path is 48+
 characters (it drops the connection); `tree` reports those as unlistable and `remove` refuses them.
 The card folder is assumed to be /devops for both apps (true on this card, read 2026-11-10); a
-changed GEMDRIVE folder on the DevOps setup screen needs $ATARI_CARD_ROOT to match.
+changed GEMDRIVE folder on the DevOps setup screen needs $ATARI_CARD_ROOT to match. Through the
+File Manager a missing card folder is refused, but a card folder that exists and is simply not the
+one DevOps is set to cannot be told apart (neither app reports DevOps's setting).
 """
 import http.client
 import json
@@ -141,8 +148,8 @@ class Card:
                         for e in d.get("entries") or []]
             return [{"name": e["name"], "size": e["size"], "is_dir": e["is_dir"]} for e in self.fm.ls(self._abs(p))]
         except sidecart.ApiError as e:
-            if e.status == 404:
-                return []
+            if e.status == 404 and not sidecart.not_devops(e):
+                return []        # DevOps's own not_found: a missing folder (a bare 404 is another app answering)
             raise CardError(e.status, e.code, e.message)
         except filesmod.FilesError as e:
             raise CardError(e.status, e.code, e.message)
@@ -254,7 +261,18 @@ def open_card(host):
         hint = ("Booster is up: launch a manage app (devops or files)" if mode == "booster" else
                 "nothing answers: the cartridge is in studio mode or the ST is off; reach Booster with X on a setup screen")
         raise CardError(0, "no_manage_app", f"no manage app at {host} ({mode}). {hint}")
-    return Card(host, mode, version)
+    c = Card(host, mode, version)
+    if mode == "files":
+        # the File Manager sees the whole card and lists a missing folder as empty: without this check a wrong
+        # ATARI_CARD_ROOT would send every operation to a folder the ST does not see as D:
+        try:
+            top = c.fm.exists(ROOT)
+        except filesmod.FilesError as e:
+            raise CardError(e.status, e.code, e.message)
+        if not top or not top["is_dir"]:
+            raise CardError(0, "card_root_missing", f"{ROOT} is not a folder on the card, so it cannot be the GEMDRIVE "
+                                                    f"folder: set ATARI_CARD_ROOT to the folder named on the DevOps setup screen")
+    return c
 
 
 # ---------------------------------------------------------------- walking, syncing, careful removal
@@ -288,10 +306,21 @@ def local_tree(local, remote):
     """{remote path: local path} for every file under a host folder, names mapped to 8.3; raises on a name clash."""
     out, seen = {}, {}
     base = norm(remote)
+    top = os.path.realpath(local)
+
+    def inside(path):
+        real = os.path.realpath(path)
+        return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
+
     for dp, dns, fns in os.walk(local):
         dns.sort()
+        for dn in dns:
+            if os.path.islink(os.path.join(dp, dn)) and not inside(os.path.join(dp, dn)):
+                raise ValueError(f"{os.path.join(dp, dn)} is a link to a folder outside {local}: not syncing from it")
         for fn in sorted(fns):
             lp = os.path.join(dp, fn)
+            if os.path.islink(lp) and not inside(lp):
+                raise ValueError(f"{lp} is a link to a file outside {local}: not uploading it")
             rel = os.path.relpath(lp, local)
             rp = base.rstrip("/") + "".join("/" + to83(x) for x in rel.split(os.sep))
             if rp in seen:
@@ -351,7 +380,12 @@ def sync(c, local, remote, dry=False, on_file=None):
 
 
 def careful_remove(c, remote, backup_dir):
-    """Back up every file under remote, check each size against the listing, then delete files and folders."""
+    """Back up every file under remote, check each size against the listing, then delete files and folders.
+
+    Every backup is a new file under backup_dir, flushed to the disk and read back identical (sidecart.keep_backup)
+    before anything is deleted. Each file is downloaded once more right before its delete and must still hold the
+    backed-up bytes; a file replaced on the card meanwhile stops the removal there. Neither app has a hash route, so
+    that second download is the check (twice the transfer time); a change between it and the delete is not seen."""
     top = norm(remote)
     if top == "/":
         raise ValueError("refusing to remove the card folder itself")
@@ -366,18 +400,27 @@ def careful_remove(c, remote, backup_dir):
             raise CardError(0, "unlistable", f"{top} holds {len(unlistable)} folder(s) the device will not list; nothing was deleted")
     else:
         files, folders = {top: st["size"]}, []
-    os.makedirs(backup_dir, exist_ok=True)
+    kept = {}
     for p in sorted(files):
         data = c.get(p)
         if len(data) != files[p]:
             raise CardError(0, "size_mismatch", f"{p}: downloaded {len(data)} bytes, the listing says {files[p]}; nothing was deleted")
-        dest = os.path.join(backup_dir, p.lstrip("/"))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as f:
-            f.write(data)
-        emit("backup", remote=p, local=dest, bytes=len(data))
+        try:
+            kept[p] = sidecart.keep_backup(backup_dir, p, data)
+        except sidecart.BackupError as e:
+            raise CardError(0, "backup_failed", f"{e}; nothing was deleted")
+        emit("backup", remote=p, local=kept[p], bytes=len(data))
+    removed = 0
     for p in sorted(files):
+        with open(kept[p], "rb") as f:
+            saved = f.read()
+        now = c.get(p)
+        if now != saved:
+            raise CardError(0, "changed", f"{p} changed on the card after its backup ({len(saved)} bytes kept, {len(now)} "
+                                          f"there now): not deleted, and nothing after it; {removed} file(s) removed "
+                                          f"before it, their copies in {os.path.abspath(backup_dir)}")
         c.rm(p)
+        removed += 1
         emit("removed", remote=p)
     for p in sorted(folders, key=lambda x: -x.count("/")):
         c.rmdir(p)
@@ -401,6 +444,15 @@ def main(argv):
         print(__doc__)
         return 4
     verb, rest = args[0], args[1:]
+    if verb in ("rm", "rmdir"):
+        # these delete with no backup: refused here, before the cartridge is asked anything, unless --yes is given
+        yes = "--yes" in rest
+        rest = [x for x in rest if x != "--yes"]
+        if rest and not yes:
+            what = "that file" if verb == "rm" else "that folder"
+            emit("error", error=f"{verb} deletes {what} on the card with no backup; pass --yes to go ahead "
+                                f"(remove PATH --backup DIR keeps a copy first)")
+            return 4
     try:
         if verb == "detect":
             mode, version, extra = detect(host)
@@ -484,8 +536,10 @@ def main(argv):
         emit("error", error=str(e))
         return 4
     except CardError as e:
+        # not_json and a bare 404/405 are another app answering where the manage app was expected
+        wrong = e.code in ("no_manage_app", "unreachable", "not_json", "http_404", "http_405")
         emit("error", error=str(e), status=e.status, code=e.code)
-        return 2 if e.code in ("no_manage_app", "unreachable") else 3
+        return 2 if wrong else (4 if e.code == "card_root_missing" else 3)
 
 
 if __name__ == "__main__":
