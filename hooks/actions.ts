@@ -295,7 +295,7 @@ export const SPECS: Spec[] = [
   // ---- STPROBE
   { group: 'probe', verb: 'run', usage: '[--level 1|2] [--midi SECONDS] [--screenshot] [--rom --yes]',
     confirm: (i => i.rom ? 'with --rom restarts the ST when STPROBE is done: whatever runs on it is lost' : undefined),
-    help: 'run STPROBE.TOS through the DevOps runner (EmuTOS is started first when ROM TOS is up, as for st image), store the report on this host and show it; level 2 (the default) adds guarded hardware reads, the CPU type and drive A:\'s boot sector; --rom probes the ROM TOS that is running: no EmuTOS, no file on the card, no screenshot, and STPROBE restarts the ST when it is done',
+    help: 'run STPROBE.TOS through the DevOps runner (EmuTOS is started first when ROM TOS is up, as for st image), store the report on this host and show it; level 2 (the default) adds guarded hardware reads, the CPU type and drive A:\'s boot sector; --rom probes the ROM TOS that is running: no EmuTOS, STPROBE writes no file to the card (STPROBE.TOS itself is still uploaded when the card\'s copy differs), no screenshot, and STPROBE restarts the ST when it is done',
     plan: (i => ({ script: 'stprobe.py', args: ['run', '--level', String(i.level ?? 2), '--midi', String(Math.round(i.seconds ?? 2)), ...flag(i.screenshot, '--screenshot'), ...flag(i.rom, '--rom')], slow: 'probe run' })) },
   { group: 'probe', verb: 'list', usage: '', help: 'the stored reports, oldest first: source, ROM and OS versions, top of RAM', plan: (() => ({ script: 'stprobe.py', args: ['list'], local: true })) },
   { group: 'probe', verb: 'show', usage: '[REPORT]', help: 'one report decoded section by section (REPORT: latest, -2, a source such as hatari-tos100, a stored name, or a file)', pos: ['report'],

@@ -56,7 +56,7 @@ compares runs gives three things:
 
 | Level | What it may do | First version |
 |---|---|---|
-| 1 read-only | read RAM, system variables, the ROM and registers every ST has; OS calls that only report; timing loops; a passive MIDI listen | yes |
+| 1 read-only | read RAM, system variables, the ROM and registers every ST has; OS calls that only report; timing loops; a passive MIDI listen (bytes are counted where the OS buffers them and never taken off its buffer) | yes |
 | 2 register probing | bus-error guarded reads of optional addresses; guarded instructions for the CPU type; a palette write read back and restored; one boot sector read from drive A: | yes, the default |
 | 3 active | RAM pattern test, full floppy read, rotation speed, MIDI send, keyboard controller queries | no |
 
@@ -77,16 +77,32 @@ leaves the earlier data and names the step that crashed.
 ASCII lines `P <key> <value>`, the key `section.name`, the value the rest of the line. Hex values carry a
 `$` prefix. The first line is `P probe.format 1`; the last is `P end lines=<n> sum=<hex>`, where n counts
 every `P` line before it (the `P step` lines too) and sum is the 32-bit sum of their bytes including each
-line's `\n` (a file's CR is not counted). A host that receives a different count or sum marks the report
-damaged. `P step <name>` lines are progress markers, not report data.
+line's `\n` (a file's CR is not counted). A host that receives a different count or sum, or a first line
+that is not `P probe.format` with a format it reads, marks the report damaged. `P step <name>` lines are
+progress markers, not report data. A screenshot is taken before the first line (so it shows the screen the
+probe started on), but its `video.screenshot` key follows the `probe.*` lines. A report file of odd length
+gets one extra line end after the end line, so every write is even (GEMDRIVE v1.1.0, #21).
 
 Options on the command line, space separated: `L=1|2` level (2), `M=<s>` MIDI listen seconds (2; 0 skips),
 `O=<path>` report file, `S=<path>` screenshot as a Degas file, `B=<path>` file to read for the card
 speed test, `D=1` emit on the debug channel, `K=<s>` pause after the screen summary (0 = none), `R=1` end
 with a cold reset of the ST instead of returning to the caller. An empty command line (studio menu,
-desktop, AUTO folder) means `L=2 M=2 O=STPROBE.TXT K=3`. An empty `O=` writes no file.
+desktop, AUTO folder) means `L=2 M=2 O=\STPROBE.TXT K=3`: the root of the current drive, wherever the
+program was started from (the STUDIO menu sets the program's folder as the current one). An empty `O=`
+writes no file.
 
 Added after the first runs on the real ST (2026-11-23):
+
+Added after the 2026-11-24 gap audit:
+
+- Every wait on `_hz_200` gives up when the clock stops moving (about a second of polls without a tick on an
+  8 MHz ST; the asm loops also cap their count): `speed.hz_stalled <step>` names the step that found it, the
+  timed figures after it are left out, and the MIDI listen, the card read test and the end pause are skipped.
+- The MIDI listen follows the buffer's tail and never moves its head: `midi.pending` (bytes waiting before the
+  listen, not counted) and `midi.full` (the buffer filled, so the count is a lower bound).
+- The OS header is read only when `_sysbase` points into RAM or the ROM window (`os.header_error` otherwise);
+  cookie jar entries and the VBL queue are read only where they lie wholly below `phystop`; a failing Fclose
+  fails the file write.
 
 - `crash.*` keys report what TOS's exception handler left at $380 from an earlier crash (the magic, the
   exception number, the registers, the user stack pointer and 16 stack words).
@@ -106,11 +122,16 @@ exception, trap, interrupt and system vectors point, with any XBRA chain), `cpu`
 - `run [--level N] [--midi S] [--screenshot] [--drive C]`: needs DevOps with its runner; loads EmuTOS when
   the ST runs ROM TOS; uploads `STPROBE.TOS` when its size differs; opens the debug stream; runs the probe
   (load, exec, wait, unload); prefers the report file when its count and sum check out, else the debug
-  copy, marked damaged if neither checks out; adds the cartridge's own status; stores the result.
+  copy, marked damaged if neither checks out; adds the cartridge's own status; stores the result. It stops
+  before running (3) when an old report or screenshot on the card cannot be removed, and returns 1 when a
+  requested screenshot does not arrive. It frees the basepage only after a clean exit or a load that was
+  never started: after a timeout the program may still run, after a lost program the ST may have restarted.
 - `run --rom [--back S]`: probes the ROM TOS that is running. No EmuTOS, `O=` empty, no screenshot,
   `R=1`; the report is the debug copy; the `reset` trace line is the expected end, not an exit code; the
   worker then waits (120 s by default) until the runner is active and idle and the ST answers `meminfo`,
-  and returns 6 if it does not.
+  and returns 6 if it does not. A probe that returns an exit code instead of restarting is an error (5).
+  "No file" means STPROBE writes none; the worker still uploads `STPROBE.TOS` through the cartridge when
+  the card's copy differs.
 - Every `run` writes a log, `$ATARI_HOME/probes/logs/<UTC stamp>-run.jsonl`: the start parameters, each
   call to the cartridge with arguments, time and result or error, every event, every debug line, and
   the traceback of a worker error (exit code 7). A runner that is idle again with no exit code after
@@ -123,7 +144,8 @@ exception, trap, interrupt and system vectors point, with any XBRA chain), `cpu`
 
 Store: `$ATARI_HOME/probes/<UTC stamp>-<source>.json`, holding the raw lines, the parsed keys, and
 `meta` (source, time, transport, damaged, last step, exit code, cartridge status). Screenshots go next to
-it as PNG.
+it as PNG. A stored report, screenshot or run log is never replaced: a name already taken in the same
+second moves the stamp on by a second (`meta.taken_utc` keeps the time).
 
 - Every run stores DevOps's hook state (`GET /runner/adv`: installed, `vbl` or `etv_timer`) in the report's
   `meta.hook`. A run that loses the ST (no exit code, a lost program, no return after `R=1`) or cannot start
@@ -142,6 +164,12 @@ it as PNG.
   A sixth case, `tos100-cart`, starts the probe from a test cartridge (`atari/supcart.S`) the way the DevOps
   runner does (supervisor mode, inside TOS's boot, Pexec 5 then Pexec 4) and requires the caller's stack,
   from its Pexec arguments up to 8 bytes below the boot stack's top, to be unchanged when the probe returns.
+  Since 2026-11-24: every report must start with `P probe.format` and have an even length; the TOS 1.04
+  case starts from `C:\TOOLS` and must write `C:\STPROBE.TXT`; the level 1 case gets MIDI input from the
+  probe's start and must leave it in the OS buffer; the reset case must boot again to the desktop and start
+  the autostart program once more; a seventh case, `tos104-hostile`, stops Timer C, points `_sysbase` at
+  $F00000 and plants a cookie jar cut at the top of RAM at the probe's first system call, and the probe must
+  finish and report each.
 
 ## Left to the builder
 
@@ -193,3 +221,9 @@ which vectors are listed.
   powered ST, so it is undecided. The anti-goal "a probe that can hang or crash the ST in its default
   mode" is therefore not met yet on this machine.
 - A screenshot needs a card file, so there is none under ROM TOS.
+- 2026-11-24 changes are tested in Hatari and against a scripted cartridge only. Not planted: a failing
+  Fclose, a VBL queue running past the top of RAM, a clock that stops in the middle of a timing loop (the
+  test stops it before the first). By cycle count (not measured), the extra compare in the CPU and copy loops adds about 2% to each pass, so
+  `speed.*` figures from older builds read slightly higher. Hatari showed that MIDI input already streaming
+  while TOS sets up its ACIAs leaves the shared ACIA interrupt unserviced (TOS 1.04 and EmuTOS alike); whether
+  a real ST does the same was not checked.

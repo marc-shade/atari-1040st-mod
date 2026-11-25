@@ -12,14 +12,21 @@ Usage:
         stream open, takes the report file when it checks out (else the debug copy), adds the
         cartridge's own status, stores the result and shows it.
         --rom probes the OS the ST is running and starts no EmuTOS: STPROBE writes no file to the
-        card (under the TOS 1.00 runner the call after a card-file write crashes), the report comes
-        over the debug stream alone, and STPROBE ends with a cold reset of the ST (R=1) because its
-        return to DevOps crashes there. The worker then waits (--back S, default 120) until the
-        runner is idle and the ST answers again. No --screenshot in this mode: it is a card file.
+        card (under the TOS 1.00 runner the call after a card-file write crashes; the worker still
+        uploads STPROBE.TOS itself through the cartridge when the card's copy differs), the report
+        comes over the debug stream alone, and STPROBE ends with a cold reset of the ST (R=1)
+        because its return to DevOps crashes there. The worker then waits (--back S, default 120)
+        until the runner is idle and the ST answers again; a probe that returns instead is an error
+        (5). No --screenshot in this mode: it is a card file.
+        A default run stops (3) when an old report or screenshot on the card cannot be removed, so an
+        old file cannot pass for a new one; a requested screenshot that does not arrive makes it 1.
+        The basepage is freed only after a clean exit or a load that was never started: after a
+        timeout the program may still run, and after a lost program the ST may have restarted.
   stprobe.py import FILE [--source NAME]        a report written in studio mode, by hand or in Hatari
   stprobe.py [--host H] pull [REMOTE] [--source NAME]
-        fetch a report from the card through DevOps or the File Manager (default /STPROBE.TXT,
-        where a run from the studio menu writes it) and import it (source "studio")
+        fetch a report from the card through DevOps or the File Manager (default /STPROBE.TXT: with
+        an empty command line STPROBE writes \\STPROBE.TXT, the root of the drive it runs on, which
+        is D: from the studio menu) and import it (source "studio")
   stprobe.py list                                the stored reports, oldest first
   stprobe.py show [REF]                          one report, decoded (REF: latest, -2, ..., a source name
         such as hatari-tos100 for its newest report, a stored name with or without .json, or a file)
@@ -27,6 +34,9 @@ Usage:
         volatile keys (timers, clock) are skipped and measured values move within 5% unless --all
 
 Store: $ATARI_HOME/probes/<UTC stamp>-<source>.json (raw lines, keys, meta), screenshots beside as PNG.
+A stored report is never replaced: a name already taken in the same second moves the stamp on by a
+second. A report is intact only when its first line is P probe.format with a format this host reads
+(1) and its end line's count and sum check out.
 Exit codes: 0 ok; 1 report damaged or incomplete; 2 device unreachable; 3 the API or runner refused;
 4 bad arguments or tool missing; 5 the probe failed on the ST; 6 timeout, a program the runner lost, or
 (--rom) an ST that did not come back after its reset; 7 a worker error (the run log has the traceback).
@@ -39,6 +49,7 @@ one run on the real ST (2026-11-23) delivered the report and reached the reset, 
 the runner again within 180 s: there the run ends with 6 and the ST needs its power switch.
 """
 import binascii
+import datetime
 import glob
 import hashlib
 import json
@@ -64,7 +75,8 @@ STUDIO_REMOTE = "/STPROBE.TXT"
 
 LINE = re.compile(r"^P (\S+)(?: (.*))?$")
 END = re.compile(r"^lines=(\d+) sum=\$([0-9A-Fa-f]{1,8})$")
-VOLATILE = {"sys.hz_200", "sys.frclock", "probe.cmdline", "midi.first"}
+FORMATS = {"1"}     # the report formats this host reads (the first line, P probe.format <n>)
+VOLATILE = {"sys.hz_200", "sys.frclock", "probe.cmdline", "midi.first", "midi.pending", "midi.full"}
 VOLATILE_PREFIX = ("clock.",)
 MEASURED = {"video.vbl_per_s", "midi.bytes", "midi.active_sensing", "midi.clock", "midi.other", "midi.listen_ms"}
 MEASURED_PREFIX = ("speed.",)
@@ -177,6 +189,13 @@ def parse_report(text):
         keys[key] = value
     total &= 0xFFFFFFFF
     last = steps[-1] if steps else None
+    first = raw[0] if raw and not raw[0].startswith("P end") else None
+    if first is None:
+        problems.append("no P probe.format line: not an STPROBE report")
+    elif not first.startswith("P probe.format "):
+        problems.append(f"the first line is not P probe.format: {first[:60]}")
+    if "probe.format" in keys and keys["probe.format"] not in FORMATS:
+        problems.append(f"report format {keys['probe.format'][:20]}: this host reads format {', '.join(sorted(FORMATS))}")
     if end is None:
         problems.append(f"no end line: the probe stopped or bytes were lost (last step {last or 'none'})")
     elif end["lines"] >= 0:
@@ -301,18 +320,51 @@ def degas_to_png(data):
 
 # ---------------------------------------------------------------- the store
 
+STAMP = "%Y%m%d-%H%M%S"
+
+
+def now_stamp():
+    return time.strftime(STAMP, time.gmtime())
+
+
+def next_stamp(stamp):
+    return (datetime.datetime.strptime(stamp, STAMP) + datetime.timedelta(seconds=1)).strftime(STAMP)
+
+
+def free_stamp(folder, suffixes, stamp=None):
+    """A stamp (UTC, to the second) for which no <folder>/<stamp><suffix> exists yet. A name already taken in the
+    same second moves the stamp on by a second, so names stay unique and in order; meta.taken_utc keeps the time."""
+    stamp = stamp or now_stamp()
+    while any(os.path.exists(os.path.join(folder, stamp + s)) for s in suffixes):
+        stamp = next_stamp(stamp)
+    return stamp
+
+
+def source_name(meta):
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", meta.get("source") or "probe").strip("-.") or "probe"
+
+
 def save(store_dir, report, meta, stamp=None):
+    """Store a report as <stamp>-<source>.json. Never replaces a stored report: a name already taken moves the
+    stamp on by a second (see free_stamp). Returns the path."""
     os.makedirs(store_dir, exist_ok=True)
-    stamp = stamp or time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-    src = re.sub(r"[^A-Za-z0-9_.-]+", "-", meta.get("source") or "probe").strip("-.") or "probe"
-    path = os.path.join(store_dir, f"{stamp}-{src}.json")
-    doc = {"format": 1, "meta": {**meta, "stamp": stamp}, "ok": report["ok"], "problems": report["problems"],
-           "last_step": report["last_step"], "steps": report["steps"], "keys": report["keys"], "raw": report["raw"]}
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(doc, f, indent=1)
-    os.replace(tmp, path)
-    return path
+    src = source_name(meta)
+    stamp = stamp or now_stamp()
+    while True:
+        path = os.path.join(store_dir, f"{stamp}-{src}.json")
+        doc = {"format": 1, "meta": {**meta, "stamp": stamp}, "ok": report["ok"], "problems": report["problems"],
+               "last_step": report["last_step"], "steps": report["steps"], "keys": report["keys"], "raw": report["raw"]}
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            json.dump(doc, f, indent=1)
+        try:
+            os.link(tmp, path)       # fails when the name is taken: an existing report is never replaced
+        except FileExistsError:
+            stamp = next_stamp(stamp)
+            continue
+        finally:
+            os.unlink(tmp)
+        return path
 
 
 def entries(store_dir):
@@ -529,8 +581,11 @@ def summarize(doc, roms=None):
     if any(x.startswith("os.") for x in keys):
         out.append("Running OS")
         where = "in RAM" if k("os.in_ram") == "yes" else "in ROM"
-        out.append(f"  version {_tos(h('os.version'))} of {_bcd_date(h('os.date'))}, {_conf(h('os.conf'))}; header {k('os.header', '?')} {where}; "
-                   f"GEMDOS {k('os.gemdos', '?')}")
+        if "os.header_error" in keys:
+            out.append(f"  OS header not readable at {k('os.header', '?')} ({k('os.header_error')}); GEMDOS {k('os.gemdos', '?')}")
+        else:
+            out.append(f"  version {_tos(h('os.version'))} of {_bcd_date(h('os.date'))}, {_conf(h('os.conf'))}; header {k('os.header', '?')} {where}; "
+                       f"GEMDOS {k('os.gemdos', '?')}")
         k("os.end_os"); k("os.exec_os")
     if any(x.startswith("mem.") for x in keys):
         mc = h("mem.memctrl")
@@ -546,6 +601,8 @@ def summarize(doc, roms=None):
         out.append(f"  {k('cpu.type', '?')}; {k('speed.cpu_loops', '?')} dbra loops/s; memory copy {k('speed.copy_kbps', '?')} KB/s; "
                    + (f"card read {k('speed.card_kbps')} KB/s" if "speed.card_kbps" in keys else "card read not measured"))
         k("speed.card_bytes")
+        if "speed.hz_stalled" in keys:
+            out.append(f"  200 Hz clock stopped (found at {k('speed.hz_stalled')}): the timed figures after it are missing")
     if any(x.startswith("video.") for x in keys):
         res = {"0": "low 320x200", "1": "medium 640x200", "2": "high 640x400"}.get(k("video.res"), k("video.res"))
         out.append("Video")
@@ -583,6 +640,9 @@ def summarize(doc, roms=None):
         out.append("MIDI in (passive listen)")
         out.append(f"  {k('midi.bytes', '?')} bytes in {k('midi.listen_ms', '?')} ms: active sensing {k('midi.active_sensing', '?')}, "
                    f"clock {k('midi.clock', '?')}, other {k('midi.other', '?')}" + (f"; first: {k('midi.first')}" if keys.get("midi.first") else ""))
+        if "midi.pending" in keys:
+            out.append(f"  {k('midi.pending')} waiting before the listen (not counted)"
+                       + ("; buffer full, so the count is a lower bound" if k("midi.full") == "yes" else ""))
     if any(x.startswith("ports.") for x in keys):
         g = h("ports.gpip")
         out.append("Ports")
@@ -730,7 +790,8 @@ def cmd_run(host, level, midi, shot, drive, timeout, store=STORE, tool_local=TOO
     returns 7. rom: probe the running OS with no EmuTOS, no card file and a cold reset at the end (see _run)."""
     global _RUNLOG
     import sidecart
-    log = RunLog(os.path.join(store, "logs", time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-run.jsonl"))
+    logs = os.path.join(store, "logs")
+    log = RunLog(os.path.join(logs, free_stamp(logs, ["-run.jsonl"]) + "-run.jsonl"))
     tool_sha = None
     if os.path.exists(tool_local):
         with open(tool_local, "rb") as f:
@@ -802,7 +863,8 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
         # the previous run's files are copied to this host before they are removed; one that cannot be read
         # (other than not being there) stops the run with nothing removed
         prev_dir = os.path.join(store, "card-previous")
-        stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+        names = [rel.rsplit("/", 1)[-1] for rel in (REPORT_REMOTE, SHOT_REMOTE)]
+        stamp = free_stamp(prev_dir, ["-" + n for n in names])
         for rel in (REPORT_REMOTE, SHOT_REMOTE):
             try:
                 old = c.get(rel)
@@ -822,7 +884,10 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
                 c.rm(rel)
             except ApiError as e:
                 if e.status != 404:
-                    emit("log", text=f"could not remove the old {rel}: {e}")
+                    # left on the card, it would be fetched after the run and taken for this run's file
+                    emit("error", where="card", error=f"could not remove the old {rel} (kept at {keep}): {e}; "
+                         "nothing was run, so an old file cannot pass for a new one")
+                    return 3
         cmdline = f"L={level} M={midi} K=0 D=1 O={st_path(REPORT_REMOTE)} B={st_path(tool)}"
         if shot:
             cmdline += f" S={st_path(SHOT_REMOTE)}"
@@ -836,7 +901,14 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
         before, started = sidecart.launch(c, tool, cmdline)
     except ApiError as e:
         tail.stop()
-        emit("error", where="load", error=f"the Atari refused to load {tool}: {e}", code=e.code)
+        # a program that loaded and was never started is freed; one whose load failed is not there to free
+        try:
+            loaded = c.runner().get("last_command") == "PEXEC_LOAD"
+        except ApiError:
+            loaded = False
+        if loaded:
+            sidecart.finish(c)
+        emit("error", where="load", error=f"the Atari refused to load or start {tool}: {e}", code=e.code)
         return 5
     lines = []
 
@@ -866,7 +938,10 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
     tick()
     file_text = None
     if reset is None:
-        sidecart.finish(c)
+        # free the basepage only after the program ended: after a timeout it may still run, and after a lost
+        # program the ST may have restarted, so there is nothing safe to free
+        if r is not None and not r.get("lost"):
+            sidecart.finish(c)
         if not rom:
             try:
                 file_text = c.get(REPORT_REMOTE).decode("latin-1")
@@ -882,13 +957,13 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
             "damaged": choice["damaged"], "exit_code": exit_code, "elapsed_s": round(time.time() - started, 1),
             "taken_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "cartridge": cart_status(c),
             "debug_lines": len(lines), "file_bytes": len(file_text) if file_text else 0, "log": log.path}
-    stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+    stamp = free_stamp(store, ["-runner.json", "-runner.png"])
     if shot:
         try:
             png = degas_to_png(c.get(SHOT_REMOTE))
             os.makedirs(store, exist_ok=True)
             meta["screenshot"] = os.path.join(store, f"{stamp}-runner.png")
-            with open(meta["screenshot"], "wb") as f:
+            with open(meta["screenshot"], "xb") as f:
                 f.write(png)
         except (ApiError, ValueError) as e:
             meta["screenshot_error"] = str(e)
@@ -909,8 +984,18 @@ def _run(c, log, host, level, midi, shot, drive, timeout, store, tool_local, rom
     if r.get("lost"):
         emit("error", where="exec", error=f"{exit_lost(trace)}; {alive_text(alive)}")
         return 6
+    if rom:
+        # R=1 asked STPROBE to restart the ST; an exit code means it returned instead, so the run did not end as
+        # asked (an STPROBE on the card that predates R=1 would do this)
+        emit("error", where="reset", error=f"STPROBE returned (exit code {exit_code}) instead of restarting the ST "
+             "as R=1 asks: is the card's /TOOLS/STPROBE.TOS current? The report is saved")
+        return 5
     if exit_code != 0:
         return 5
+    if shot and "screenshot" not in meta:
+        emit("error", where="screenshot", error=f"the screenshot was asked for and is missing: "
+             f"{meta.get('screenshot_error')}; the report is saved")
+        return 1
     return 1 if choice["damaged"] else 0
 
 

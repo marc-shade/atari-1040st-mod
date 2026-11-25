@@ -171,37 +171,58 @@ sv_coldreset:
         jmp     (%a0)
 
 | long sv_loops(long ticks): blocks of 100 dbra iterations completed while _hz_200 advances by
-| ticks, counted from the next tick edge. Interrupts stay on. Uses only d0/d1/a1.
+| ticks, counted from the next tick edge. Interrupts stay on. Uses only d0/d1/a0/a1. Returns -1 when
+| _hz_200 has stopped: no tick edge within EDGE_POLLS polls, or LOOP_MAX blocks before the target
+| (100 ticks take about 3,800 blocks on an 8 MHz ST, so the cap leaves room for a CPU 25 times faster).
+EDGE_POLLS = 200000
+LOOP_MAX = 100000
         .globl  sv_loops
 sv_loops:
-        move.l  4(%sp),%d0
+        move.l  4(%sp),%a0              | ticks
+        move.l  #EDGE_POLLS,%d0
         move.l  0x4ba.w,%d1
 1:      cmp.l   0x4ba.w,%d1
-        beq.s   1b
-        move.l  0x4ba.w,%d1
-        add.l   %d0,%d1
+        bne.s   4f
+        subq.l  #1,%d0
+        bne.s   1b
+        moveq   #-1,%d0                 | no tick edge: the clock has stopped
+        rts
+4:      move.l  0x4ba.w,%d1
+        add.l   %a0,%d1
         move.l  %d1,%a1                 | target tick
         moveq   #0,%d0
 2:      move.w  #99,%d1
 3:      dbra    %d1,3b
         addq.l  #1,%d0
+        cmp.l   #LOOP_MAX,%d0
+        bhs.s   5f
         move.l  0x4ba.w,%d1
         sub.l   %a1,%d1
         bmi.s   2b
         rts
+5:      moveq   #-1,%d0                 | the clock stopped before the target
+        rts
 
 | long sv_copykb(void *src, void *dst, long ticks): KB copied in 16 KB rounds with MOVEM until
-| _hz_200 passes ticks, counted from the next tick edge. Both buffers hold 16 KB.
+| _hz_200 passes ticks, counted from the next tick edge. Both buffers hold 16 KB. Returns -1 when
+| _hz_200 has stopped: no tick edge within EDGE_POLLS polls, or COPY_MAX KB before the target (an
+| 8 MHz ST copies about 750 KB in 100 ticks).
+COPY_MAX = 16000
         .globl  sv_copykb
 sv_copykb:
         movem.l %d2-%d7/%a2-%a6,-(%sp)  | 44 bytes
         move.l  48(%sp),%a5             | src
         move.l  52(%sp),%a6             | dst
         move.l  56(%sp),%d0             | ticks
+        move.l  #EDGE_POLLS,%d2
         move.l  0x4ba.w,%d1
 1:      cmp.l   0x4ba.w,%d1
-        beq.s   1b
-        move.l  0x4ba.w,%d1
+        bne.s   4f
+        subq.l  #1,%d2
+        bne.s   1b
+        moveq   #-1,%d0                 | no tick edge: the clock has stopped
+        bra.s   6f
+4:      move.l  0x4ba.w,%d1
         add.l   %d0,%d1
         clr.l   -(%sp)                  | KB copied, at 4(%sp)
         move.l  %d1,-(%sp)              | target tick, at (%sp)
@@ -213,10 +234,15 @@ sv_copykb:
         lea     32(%a1),%a1
         dbra    %d0,3b
         addi.l  #16,4(%sp)
+        cmpi.l  #COPY_MAX,4(%sp)
+        bhs.s   5f
         move.l  0x4ba.w,%d1
         sub.l   (%sp),%d1
         bmi.s   2b
         move.l  4(%sp),%d0
         addq.l  #8,%sp
-        movem.l (%sp)+,%d2-%d7/%a2-%a6
+        bra.s   6f
+5:      moveq   #-1,%d0                 | the clock stopped before the target
+        addq.l  #8,%sp
+6:      movem.l (%sp)+,%d2-%d7/%a2-%a6
         rts
