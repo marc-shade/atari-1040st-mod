@@ -331,6 +331,18 @@ test('a confirmed card rm, card rmdir or st reset hands the yes to the worker, w
   }
 })
 
+test('st run refuses a path that starts with "-", so a path value is never read as the yes or another option', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  const before = seen.spawned.length
+  for (const path of ['--yes', ' --timeout', '-x']) {
+    const res = await $.tool.call({ tool: TOOL, action: 'st_run', path, cmdline: '/TOOLS/STWRITE.TOS' })
+    expect(String(res.result)).toMatch(/cannot start with '-'/)
+  }
+  expect(seen.spawned.slice(before).filter(a => a.includes('sidecart.py')).length).toBe(0)
+})
+
 test('st run of the floppy writer and probe run --rom need a yes as well, and run once given one', async ($, on) => {
   const seen = engine(on)
   await $.session.start(START)

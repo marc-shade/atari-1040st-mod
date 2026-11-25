@@ -142,6 +142,29 @@ class StwriteGateTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(seen, [("/TOOLS/STWRITE.TOS", "A:\\X.ST --yes")])
 
+    def test_a_path_that_looks_like_an_option_is_refused_and_never_counts_as_the_yes(self):
+        # as the mod builds st run with the path value '--yes' (and, last, a load of a program named like an option)
+        for argv in (["exec", "--yes", "--timeout", "240", "/TOOLS/STWRITE.TOS"], ["exec", "--yes", "--yes", "--timeout", "9"],
+                     ["load", "--yes", "--yes"], ["run", " -x"], ["exec", "--timeout", "9", "/TOOLS/STWRITE.TOS"]):
+            with mock.patch.object(sidecart, "Client", NoDevice), mock.patch.object(sidecart, "DebugTail", NoDevice):
+                rc, evs = run_main(argv)
+            self.assertEqual(rc, 4, (argv, evs))
+            self.assertIn("'-'", evs[-1]["error"], argv)
+
+    def test_the_gate_judges_the_path_the_program_is_started_from(self):
+        gated, started = [], []
+        real = sidecart.start_gate
+        with mock.patch.object(sidecart, "start_gate", lambda p: gated.append(p) or real(p)), \
+                mock.patch.object(sidecart, "cmd_exec", lambda c, p, cl, t: started.append((p, cl, t)) or 0):
+            for argv in (["exec", "/TOOLS/X.TOS", "--timeout", "9", "A:"], ["exec", "--yes", "/TOOLS/STWRITE.TOS", "--timeout", "9"]):
+                self.assertEqual(run_main(argv)[0], 0)
+        self.assertEqual(gated, [p for p, _, _ in started])
+        self.assertEqual(started, [("/TOOLS/X.TOS", "A:", 9.0), ("/TOOLS/STWRITE.TOS", "", 9.0)])
+
+    def test_a_timeout_without_its_value_is_bad_arguments(self):
+        with mock.patch.object(sidecart, "Client", NoDevice):
+            self.assertEqual(run_main(["exec", "/TOOLS/X.TOS", "--timeout"])[0], 4)
+
     def test_other_programs_need_no_yes(self):
         self.assertIsNone(sidecart.start_gate("/TOOLS/BOARDPRB.TOS"))
         self.assertIsNone(sidecart.start_gate("/TOOLS/STWRITEX.TOS"))

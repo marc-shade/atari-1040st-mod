@@ -29,7 +29,7 @@ Usage:
         everything after it, when it no longer matches its copy. Files go first, folders last,
         deepest first.
   sidecart.py runner                          runner status
-  sidecart.py exec [--yes] PATH [CMDLINE...] [--timeout S]
+  sidecart.py exec [--yes] PATH [--timeout S] [CMDLINE...]   (in that order; PATH never starts with '-')
         run a program on the ST and wait for its exit code: load (Pexec 3), exec
         (Pexec 4), unload (Mfree), relaying its debug output. Works on every TOS.
         exec, run and load of STWRITE need --yes before the path (it writes over drive A:).
@@ -1310,25 +1310,40 @@ def main(argv):
             emit("runner", **c.runner())
             return 0
         if verb in ("run", "exec", "load") and rest:
-            # --yes counts only before the path: after it, words are the program's own command line
+            # The options are taken off first, then the gate judges the very path the program is started from.
+            # The order is fixed: --yes counts only as the first word, the path comes next, and exec's --timeout S
+            # is taken out of the words after the path; the other words are the program's own command line. A path
+            # that starts with '-' is refused, so no value in the path's place is ever read as an option (the mod
+            # builds `exec [--yes] PATH --timeout S WORDS`: a path value of '--yes' must not become the yes).
             yes = rest[0] == "--yes"
             rest = rest[1:] if yes else rest
-            why = start_gate(rest[0]) if rest else None
+            if not rest:
+                emit("error", where=verb, error=f"{verb} needs the program's path")
+                return 4
+            path, more = rest[0], rest[1:]
+            if path.strip().startswith("-"):
+                emit("error", where=verb, error=f"{path!r}: a program path cannot start with '-' (--yes goes first, "
+                                                f"then the path, then --timeout S and the program's own words)")
+                return 4
+            timeout = 300.0
+            if verb == "exec" and "--timeout" in more:
+                i = more.index("--timeout")
+                if i + 1 >= len(more):
+                    emit("error", where=verb, error="--timeout needs a number of seconds")
+                    return 4
+                timeout = float(more[i + 1])
+                more = more[:i] + more[i + 2:]
+            words = " ".join(more)
+            why = start_gate(path)
             if why and not yes:
                 emit("error", where=verb, error=why)
                 return 4
-        if verb == "run" and rest:
-            return cmd_run(c, rest[0], " ".join(rest[1:]))
-        if verb == "exec" and rest:
-            timeout = 300.0
-            if "--timeout" in rest:
-                i = rest.index("--timeout")
-                timeout = float(rest[i + 1])
-                rest = rest[:i] + rest[i + 2:]
-            return cmd_exec(c, rest[0], " ".join(rest[1:]), timeout)
-        if verb == "load" and rest:
-            status, d = c.load(rest[0], " ".join(rest[1:]))
-            emit("runner_load", path=norm_path(rest[0]), status=status, basepage=d.get("basepage"))
+            if verb == "run":
+                return cmd_run(c, path, words)
+            if verb == "exec":
+                return cmd_exec(c, path, words, timeout)
+            status, d = c.load(path, words)
+            emit("runner_load", path=norm_path(path), status=status, basepage=d.get("basepage"))
             return 0
         if verb == "unload":
             finish(c)
