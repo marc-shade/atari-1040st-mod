@@ -5,13 +5,16 @@
  * boot, but with the current directory left at the boot drive's root, so a
  * program that loads files relative to itself (Cubase looks for MROS\ that
  * way) fails. STUDIO reads STUDIO.INF from D: (the card under the Drives
- * Emulator), else C:, else A: (the boot floppy's copy), shows up to 9 entries,
- * and starts the chosen one after Dsetdrv + Dsetpath to its folder.
- * With no key pressed it starts the first
- * entry when the countdown ends; it shows the menu again when the program
- * quits. Q or Esc returns to the desktop. S restarts the SidecarTridge into
- * the Drives Emulator setup screen and reboots the ST with it; X there goes
- * on to the Booster menu.
+ * Emulator), else C:, else A: (the boot floppy's copy): the first of them
+ * that reads and holds an entry. It shows up to 9 entries and starts the
+ * chosen one after Dsetdrv + Dsetpath to its folder (a drive or folder that
+ * is not there is reported and nothing starts), then puts the drive and
+ * folder back. With no key pressed it starts the first entry when the
+ * countdown ends. Whenever it shows the menu again (after a program quits,
+ * or after a message) it reads STUDIO.INF again, keeping the list it has
+ * when no copy reads. Q or Esc returns to the desktop. S restarts the
+ * SidecarTridge into the Drives Emulator setup screen and reboots the ST
+ * with it; X there goes on to the Booster menu.
  *
  * STUDIO.INF, one entry per line, '#' starts a comment:
  *     Cubase Lite=C:\CUBLITE\CB_LITE.PRG
@@ -33,6 +36,8 @@ extern i32 gd_fread(i32 handle, i32 count, void *buf);
 extern i32 gd_fclose(i32 handle);
 extern i32 gd_dsetdrv(i32 drive);
 extern i32 gd_dsetpath(const char *path);
+extern i32 gd_dgetdrv(void);
+extern i32 gd_dgetpath(char *buf, i32 drive);
 extern i32 gd_pexec(i32 mode, const char *name, const char *cmd, const char *env);
 extern i32 xb_supexec(i32 (*fn)(void));
 extern i32 gd_malloc(i32 size);
@@ -78,6 +83,7 @@ static char path[MAXE][64];
 static u16 nent;
 static u16 waitsec = 10;
 static char inf[2048];
+static char good[2048];   /* the last STUDIO.INF that held an entry */
 static u32 ticks;
 
 static i32 rdhz(void) { ticks = *(volatile u32 *)0x4ba; return 0; }
@@ -93,13 +99,15 @@ static void putn(u16 v)
     put(b + i);
 }
 
+/* One STUDIO.INF into inf. Returns its length, or -1 when it cannot be opened or read or is empty. The read
+   asks for an even count: GEMDRIVE firmware has got odd-sized reads wrong (md-devops v1.1.0, #21). */
 static i32 load(const char *name)
 {
     i32 fh = gd_fopen(name, 0), n;
     if (fh < 0) return -1;
-    n = gd_fread(fh, sizeof inf - 1, inf);
+    n = gd_fread(fh, sizeof inf - 2, inf);
     gd_fclose(fh);
-    if (n < 0) n = 0;
+    if (n <= 0) return -1;
     inf[n] = 0;
     return n;
 }
@@ -136,6 +144,29 @@ static void parse(void)
     }
 }
 
+static char source[] = "D:\\STUDIO.INF";
+
+/* The card first, so the list can be edited there over the network: D: when the Drives Emulator's GEMDRIVE is
+   D: (as C: it makes the ST boot from the card instead of the floppy), C: for other setups, A: last. The first
+   copy that reads and holds an entry wins; with none, the last good list stays. Returns 1 when a copy was read. */
+static u16 read_menu(void)
+{
+    u16 k, i;
+    for (k = 0; k < 3; k++) {
+        source[0] = "DCA"[k];           /* letters, not a table of pointers: the program has no relocations */
+        if (load(source) > 0) {
+            parse();
+            if (nent) {
+                for (i = 0; i < sizeof inf; i++) good[i] = inf[i];
+                return 1;
+            }
+        }
+    }
+    for (i = 0; i < sizeof inf; i++) inf[i] = good[i];
+    parse();
+    return 0;
+}
+
 static void menu(void)
 {
     u16 i;
@@ -149,29 +180,45 @@ static void menu(void)
     put("   free RAM "); putn((u16)(gd_malloc(-1) >> 10)); put(" KB\r\n\r\n");
 }
 
-/* Start entry i from its own folder. */
+static void failed(const char *what, const char *name, i32 r)
+{
+    put("\r\n  "); put(what); put(name); put(" (error -"); putn((u16)(-r)); put(")\r\n  press a key\r\n");
+    gd_cnecin();
+}
+
+/* Start entry i from its own folder, then put the drive and folder back as they were. */
 static i32 launch(u16 i)
 {
-    char dir[64];
+    char dir[64], here[128];
     const char *s = path[i];
     u16 k = 0, cut = 0;
-    i32 r;
+    i32 r, drv0 = gd_dgetdrv();
+    if (gd_dgetpath(here, 0) < 0 || !here[0]) { here[0] = '\\'; here[1] = 0; }
     if (s[0] && s[1] == ':') {
         char d = s[0];
         if (d >= 'a' && d <= 'z') d = (char)(d - 32);
-        gd_dsetdrv(d - 'A');
+        r = gd_dsetdrv(d - 'A');                 /* the map of the drives there are */
+        if (d < 'A' || d > 'P' || !(r & (1L << (d - 'A')))) {
+            put("\033E");
+            failed("no such drive for ", path[i], 46);
+            return -46;
+        }
         s += 2;
     }
     for (k = 0; s[k] && k < 63; k++) { dir[k] = s[k]; if (s[k] == '\\') cut = k; }
     dir[cut ? cut : 1] = 0;
     if (!cut) dir[0] = '\\';
-    gd_dsetpath(dir);
     put("\033E");
-    r = gd_pexec(0, path[i], "\0", 0);
+    r = gd_dsetpath(dir);
     if (r < 0) {
-        put("\r\n  could not start "); put(path[i]); put(" (error -"); putn((u16)(-r)); put(")\r\n  press a key\r\n");
-        gd_cnecin();
+        gd_dsetdrv(drv0);
+        failed("no folder for ", path[i], r);
+        return r;
     }
+    r = gd_pexec(0, path[i], "\0", 0);
+    gd_dsetdrv(drv0);
+    gd_dsetpath(here);
+    if (r < 0) failed("could not start ", path[i], r);
     return r;
 }
 
@@ -179,18 +226,14 @@ i32 main(const u8 *cmd)
 {
     u16 first = 1;
     (void)cmd;
-    /* The card first, so the list can be edited there over the network: D:
-       when the Drives Emulator's GEMDRIVE is D: (as C: it makes the ST boot
-       from the card instead of the floppy), C: for other setups */
-    if (load("D:\\STUDIO.INF") < 0 && load("C:\\STUDIO.INF") < 0 && load("A:\\STUDIO.INF") < 0) {
-        put("\033E\r\n  STUDIO: no STUDIO.INF on D:, C: or A:\r\n  press a key\r\n");
+    if (!read_menu()) {
+        put("\033E\r\n  STUDIO: no STUDIO.INF with an entry on D:, C: or A:\r\n  press a key\r\n");
         gd_cnecin();
         return 1;
     }
-    parse();
-    if (!nent) { put("\033E\r\n  STUDIO: STUDIO.INF has no entries\r\n"); gd_cnecin(); return 1; }
     for (;;) {
         i32 c = -1;
+        if (!first) read_menu();
         menu();
         if (first && waitsec) {
             u32 t0 = now(), left = waitsec + 1;

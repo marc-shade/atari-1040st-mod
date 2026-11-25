@@ -21,6 +21,8 @@ SECTIONS
   .bss : {
     *(.bss .bss.*)
     *(COMMON)
+    . = ALIGN(4);
+    *(.stack)          /* crt0.S's two stacks, last: the program's own variables stay near its code */
     . = ALIGN(2);
   }
   _end = .;

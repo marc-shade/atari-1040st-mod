@@ -152,7 +152,14 @@ public documentation and sources. The code here is an independent implementation
 `atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE six
 ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
 folder, and TOS 1.00 started from a test cartridge the way the DevOps runner starts a program, where the caller's
-stack must come back unchanged; each run also checks that the probe left no crash record). `cd scripts && python3
+stack must come back unchanged; each run also checks that the probe left no crash record).
+`atari/test_sstack_hatari.sh` starts every other program from that test cartridge and checks the caller's stack the
+same way. `atari/test_studio_hatari.py` drives the STUDIO menu with key presses (fallback from an empty
+D:\STUDIO.INF, rereading the list, starting a program in its folder, putting the drive and folder back). What they
+need, none of it shipped: Hatari, the m68k cross toolchain `atari/build.sh` uses, and the tools built with
+`build.sh` into the folder the STIMAGE, STWRITE and STUDIO tests are given (those run on Hatari's own EmuTOS); the
+STPROBE and stack tests build their own tools and also need ROM images of TOS 1.00 and TOS 1.04 in
+`$ATARI_HOME/roms`. `cd scripts && python3
 -m unittest discover -p 'test_*.py'` runs 54 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
 logs, and a whole probe run in both modes against a scripted cartridge.
 
@@ -161,7 +168,11 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - Run on one machine against one cartridge. No other Linux host, cartridge firmware or app version has been tried.
 - The default address `sidecart.local` was never used on the machine this was built on (it has no mDNS); every
   run there used an IP address.
-- `st write` (plain and with format) has passed under Hatari only, never on a real drive A:.
+- `st write` has passed under Hatari only, never on a real drive A:, and only without `--format`: Hatari cannot
+  format a raw .ST image, so `--format` has not run anywhere (the test checks only that it fails cleanly there).
+- STWRITE reads its image without Fseek and in chunks of at most 4,096 bytes, the reads DevOps GEMDRIVE v1.1.0
+  serves correctly, and reads the whole image once before it writes the first track. Under Hatari it passes with
+  the calls GEMDRIVE gets wrong refused (`atari/gdbugs_sys.S`); it has not run against the real GEMDRIVE.
 - `usb write` and `usb verify` were proven on a kernel `scsi_debug` test disk only, never on a real floppy.
 - MSA conversion was checked against its own output, not third-party archives.
 - Booster install, update, delete and reboot have not been run against a device; launch and set have.
@@ -183,8 +194,9 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   step, and the test passes. Not shown yet: that build on the real ST, and that the fix also ends the crash after
   a card-file write. The test cartridge is not the DevOps firmware. The first instructions of the program, up to
   its first system call, still run on the shared stack.
-- Only STPROBE has that fix. STIMAGE, STWRITE and the other programs start on the stack TOS gives them; they are
-  used under EmuTOS, where the test showed no overlap.
+- Every program built from `atari/` now starts that way (`atari/test_sstack_hatari.sh` starts each one from the test
+  cartridge under TOS 1.00 and checks the caller's stack). Those builds have run under Hatari only; the STIMAGE.TOS
+  proven on the real ST is the older one, and `build.sh` rebuilds it only when named.
 - `probe run --rom` ran once on the real ST (2026-11-23, from a fresh power-on): the report arrived intact and
   STPROBE reached its reset, but the ST did not answer the runner again within 180 s, while the cartridge kept
   reporting the runner as active. So this mode gets the report and still leaves the ST needing its power switch.
@@ -199,8 +211,8 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - STPROBE has not run from the STUDIO menu on the real ST, so `probe pull`'s default path is untested.
 - A probe describes the OS that is running: EmuTOS under the default `probe run`, RAM TOS 1.04 in studio mode,
   the ST's own TOS under `probe run --rom` or from a boot floppy with STPROBE in its AUTO folder.
-- The other C programs are built assuming an OS call keeps registers d2 and a2, which TOS does not promise.
-  They work as tested; STPROBE is built without that assumption after TOS 1.00 broke it under Hatari.
+- Every C program is built without assuming that an OS call keeps registers d2 and a2 (TOS does not promise it,
+  and TOS 1.00 broke STPROBE that way under Hatari).
 
 ## License
 

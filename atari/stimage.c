@@ -11,6 +11,11 @@
  *   OUTPATH defaults to C:\STIMAGE.ST. quiet turns the debug window off.
  *   tracks/sides/spt override what the boot sector says.
  *
+ * The dump goes to OUTPATH with its extension replaced by .TMP (C:\STIMAGE.TMP),
+ * and only a complete, closed dump replaces OUTPATH (Fdelete, then Frename). An
+ * abort or a write error deletes the temporary file, so an earlier OUTPATH is
+ * left as it was; a file already at the temporary name is overwritten.
+ *
  * Debug stream grammar, one line each, newline terminated:
  *   S                                program started
  *   G <cyls> <sides> <spt> <bps> <src>   geometry; src = bpb | probe | arg
@@ -19,7 +24,8 @@
  *   E <code> <text>                  error, then exit with that code
  *
  * Exit codes: 0 complete, 1 some sectors unreadable (zero filled), 2 no readable
- * disk, 3 cannot create the output file, 4 write error, 5 aborted with ESC.
+ * disk, 3 cannot create the output file, 4 write, close or rename error (when
+ * only the rename failed, the dump is in the .TMP file), 5 aborted with ESC.
  *
  * Freestanding: no libc. Built by build.sh with m68k-linux-gnu-gcc -m68000
  * -mpcrel plus crt0.S, which also supplies the libgcc helpers for 32-bit math.
@@ -40,6 +46,8 @@ extern i32 gd_cnecin(void);
 extern i32 gd_fcreate(const char *name, i32 attr);
 extern i32 gd_fwrite(i32 handle, i32 count, const void *buf);
 extern i32 gd_fclose(i32 handle);
+extern i32 gd_fdelete(const char *name);
+extern i32 gd_frename(const char *oldname, const char *newname);
 extern i32 xb_floprd(void *buf, i32 dev, i32 sect, i32 track, i32 side, i32 count);
 extern void dbg_putc(i32 c);
 
@@ -55,6 +63,22 @@ static u16 trackbuf[(MAX_SPT * BPS) / 2];   /* even address for the DMA */
 static u8 quiet;
 static char line[128];
 static char outpath[128];
+static char tmppath[132];
+
+/* OUTPATH with its extension (after the last '.' of the last path component) replaced by .TMP. */
+static void make_tmppath(void)
+{
+    u16 i, dot = 0, n = 0;
+    for (i = 0; outpath[i]; i++) {
+        tmppath[i] = outpath[i];
+        if (outpath[i] == '.') dot = i;
+        if (outpath[i] == '\\' || outpath[i] == ':') dot = 0;
+    }
+    n = dot ? dot : i;
+    tmppath[n++] = '.'; tmppath[n++] = 'T'; tmppath[n++] = 'M'; tmppath[n++] = 'P'; tmppath[n] = 0;
+    for (i = 0; tmppath[i] && (tmppath[i] | 0x20) == (outpath[i] | 0x20); i++) {}
+    if (!tmppath[i] && !outpath[i]) tmppath[n - 1] = 'Q';   /* OUTPATH is a .TMP itself: use .TMQ */
+}
 
 /* ---- a tiny string kit, since there is no libc ---- */
 
@@ -271,7 +295,8 @@ i32 main(const u8 *cmd)
     p = put_str(p, g.src); put_str(p, ")\r\n\r\n");
     out(line);
 
-    fh = gd_fcreate(outpath, 0);
+    make_tmppath();
+    fh = gd_fcreate(tmppath, 0);
     if (fh < 0) {
         p = put_str(line, "cannot create output file, GEMDOS ");
         put_snum(p, fh);
@@ -284,6 +309,7 @@ i32 main(const u8 *cmd)
             if (gd_cconis()) {
                 if ((gd_cnecin() & 0xff) == 27) {
                     gd_fclose(fh);
+                    gd_fdelete(tmppath);
                     return fail(5, "aborted");
                 }
             }
@@ -291,6 +317,7 @@ i32 main(const u8 *cmd)
             r = gd_fwrite(fh, (i32)g.spt * BPS, trackbuf);
             if (r != (i32)g.spt * BPS) {
                 gd_fclose(fh);
+                gd_fdelete(tmppath);
                 p = put_str(line, "write failed, GEMDOS ");
                 put_snum(p, r);
                 return fail(4, line);
@@ -310,7 +337,22 @@ i32 main(const u8 *cmd)
             dbg(line);
         }
     }
-    gd_fclose(fh);
+    r = gd_fclose(fh);
+    if (r < 0) {
+        gd_fdelete(tmppath);
+        p = put_str(line, "closing the output failed, GEMDOS ");
+        put_snum(p, r);
+        return fail(4, line);
+    }
+    r = gd_fdelete(outpath);            /* GEMDOS Frename will not replace a file */
+    if (r == 0 || r == -33) r = gd_frename(tmppath, outpath);   /* -33: there was none */
+    if (r < 0) {
+        p = put_str(line, "cannot replace the output, GEMDOS ");
+        p = put_snum(p, r);
+        p = put_str(p, "; the dump is in ");
+        put_str(p, tmppath);
+        return fail(4, line);
+    }
 
     p = put_str(line, "D ");
     p = put_num(p, good); p = put_str(p, " ");

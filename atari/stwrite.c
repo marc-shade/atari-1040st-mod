@@ -12,6 +12,13 @@
  * EVERYTHING ON THE DISK IN DRIVE A: IS REPLACED. The host asks for the
  * confirmation; on the ST, ESC aborts between tracks.
  *
+ * The image is read the way DevOps GEMDRIVE v1.1.0 can serve it (STPROBE spec:
+ * its Fseek fails, reads over 4,096 bytes overrun, odd-sized reads go wrong):
+ * front to back, in even chunks of at most 4,096 bytes, never seeking, every
+ * result checked. A first pass reads the whole image to learn its size and to
+ * prove it readable before the first track is written; the file is then opened
+ * again and read a second time, track by track, as it is written.
+ *
  * Command line: [INPATH] [quiet] [format] [noverify] [tracks=N] [sides=N] [spt=N]
  *   INPATH defaults to C:\STWRITE.ST. Geometry comes from the image's boot
  *   sector, else from its size, else from tracks/sides/spt.
@@ -45,7 +52,6 @@ extern i32 gd_cconis(void);
 extern i32 gd_cnecin(void);
 extern i32 gd_fopen(const char *name, i32 mode);
 extern i32 gd_fread(i32 handle, i32 count, void *buf);
-extern i32 gd_fseek(i32 offset, i32 handle, i32 mode);
 extern i32 gd_fclose(i32 handle);
 extern i32 xb_floprd(void *buf, i32 dev, i32 sect, i32 track, i32 side, i32 count);
 extern i32 xb_flopwr(void *buf, i32 dev, i32 sect, i32 track, i32 side, i32 count);
@@ -56,6 +62,8 @@ extern void dbg_putc(i32 c);
 #define MAX_SPT 18
 #define MAX_FMT_SPT 10
 #define MAX_CYLS 84
+#define MAX_IMAGE ((u32)MAX_CYLS * 2 * MAX_SPT * BPS)
+#define CHUNK 4096        /* the largest read GEMDRIVE v1.1.0 serves correctly */
 #define TRACK_TRIES 3
 #define E_WRPRO (-13)
 #define E_DRVNR (-2)
@@ -125,6 +133,38 @@ static u16 rd16le(const u8 *b)
     volatile const u8 *v = b;
     u16 lo = v[0], hi = v[1];
     return (u16)(lo | (hi << 8));
+}
+
+/* ---- reading the image: even chunks of at most CHUNK bytes, no seeking ---- */
+
+/* n bytes into buf (n even). Returns n, a shorter count at the end of the file, or a GEMDOS error. */
+static i32 read_full(i32 fh, u8 *buf, u32 n)
+{
+    u32 done = 0;
+    while (done < n) {
+        u32 want = n - done > CHUNK ? CHUNK : n - done;
+        i32 r = gd_fread(fh, (i32)want, buf + done);
+        if (r < 0) return r;
+        done += (u32)r;
+        if ((u32)r != want) break;
+    }
+    return (i32)done;
+}
+
+/* The size of the open image, read to its end; its first CHUNK bytes stay in trackbuf (the boot sector
+   first). Returns 0, a GEMDOS error, or 1 when the file is larger than any floppy. */
+static i32 measure(i32 fh, u32 *size)
+{
+    u32 total = 0;
+    i32 r = read_full(fh, (u8 *)trackbuf, CHUNK);
+    while (r > 0) {
+        total += (u32)r;
+        if (total > MAX_IMAGE) return 1;
+        r = read_full(fh, (u8 *)verbuf, CHUNK);
+    }
+    if (r < 0) return r;
+    *size = total;
+    return 0;
 }
 
 /* ---- geometry ---- */
@@ -262,27 +302,35 @@ i32 main(const u8 *cmd)
         put_snum(p, fh);
         return fail(2, msg);
     }
-    r = gd_fseek(0, fh, 2);
-    if (r < (i32)(320L * BPS)) { gd_fclose(fh); return fail(2, "the image is too small to be a floppy"); }
-    size = (u32)r;
-    gd_fseek(0, fh, 0);
-    if (gd_fread(fh, BPS, trackbuf) != BPS) { gd_fclose(fh); return fail(2, "cannot read the image"); }
-    gd_fseek(0, fh, 0);
+    out("Reading the image once to check it...\r\n");
+    size = 0;
+    r = measure(fh, &size);
+    gd_fclose(fh);
+    if (r == 1) return fail(2, "the image is larger than any floppy");
+    if (r < 0) {
+        p = put_str(msg, "cannot read the image, GEMDOS ");
+        put_snum(p, r);
+        return fail(2, msg);
+    }
+    if (size < 320UL * BPS) return fail(2, "the image is too small to be a floppy");
 
     if (over.cyls && over.sides && over.spt) {
         g = over;
     } else if (!bpb_geometry((const u8 *)trackbuf, size, &g) && !size_geometry(size, &g)) {
-        gd_fclose(fh);
         return fail(2, "cannot tell the geometry: give tracks= sides= spt=");
     }
     if (g.cyls < 1 || g.cyls > MAX_CYLS || g.sides < 1 || g.sides > 2 || g.spt < 1 || g.spt > MAX_SPT ||
         (u32)g.cyls * g.sides * g.spt * BPS != size) {
-        gd_fclose(fh);
         return fail(2, "geometry does not match the image size");
     }
     if (do_format && g.spt > MAX_FMT_SPT) {
-        gd_fclose(fh);
         return fail(2, "format is limited to 10 sectors per track");
+    }
+    fh = gd_fopen(inpath, 0);           /* again, from its start: no Fseek */
+    if (fh < 0) {
+        p = put_str(msg, "cannot open the image again, GEMDOS ");
+        put_snum(p, fh);
+        return fail(2, msg);
     }
 
     p = put_str(line, "G ");
@@ -311,7 +359,7 @@ i32 main(const u8 *cmd)
                     return fail(5, "aborted");
                 }
             }
-            r = gd_fread(fh, (i32)g.spt * BPS, trackbuf);
+            r = read_full(fh, (u8 *)trackbuf, (u32)g.spt * BPS);
             if (r != (i32)g.spt * BPS) {
                 gd_fclose(fh);
                 p = put_str(msg, "image read failed, GEMDOS ");

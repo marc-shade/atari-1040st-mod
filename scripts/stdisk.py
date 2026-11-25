@@ -5,9 +5,12 @@
     stdisk.py ls IMAGE                      directory listing of the whole disk (mtools)
     stdisk.py new OUT.ST [--kind 720|360|800|400|820|410] [--label NAME]
                                             a blank Atari FAT12 disk (never overwrites OUT)
-    stdisk.py add IMAGE FILE... [--to /DIR] copy host files onto the image (8.3 names)
+    stdisk.py add IMAGE FILE... [--to /DIR] [--yes]
+                                            copy host files onto the image (8.3 names); a name already on the
+                                            image is replaced only with --yes, and the old image is kept as
+                                            IMAGE.<time>.bak beside it
     stdisk.py extract IMAGE --out DIR       copy every file off the image into DIR (must be new or empty)
-    stdisk.py rm IMAGE /PATH                delete one file on the image
+    stdisk.py rm IMAGE /PATH --yes          delete one file on the image (no backup; refused without --yes)
     stdisk.py mkdir IMAGE /DIR              make a folder on the image
     stdisk.py msa2st IN.MSA OUT.ST          decode MSA to raw
     stdisk.py st2msa IN.ST OUT.MSA          encode raw to MSA (run-length compressed)
@@ -15,7 +18,11 @@
     stdisk.py shelf [DIR]                   the images in a folder (default $ATARI_HOME/floppies), newest first
 
 Output is JSON Lines, one {"ev": ...} per line, like the other workers.
-Exit codes: 0 ok, 1 the images differ (compare), 2 cannot read, 4 bad arguments, 5 mtools failed.
+Exit codes: 0 ok, 1 the images differ (compare), 2 cannot read, 4 bad arguments (or a change that needs
+--yes), 5 mtools failed.
+
+add, rm and mkdir work on a copy of the image beside it and put the copy in place only when every step
+worked, so a verb that fails part way leaves the image as it was.
 
 A raw .ST image is nothing but sectors: track 0 side 0, track 0 side 1, track 1
 side 0 ... The geometry comes from the boot sector's BPB when it is consistent
@@ -34,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import struct
 import subprocess
 import sys
@@ -262,22 +270,93 @@ def cmd_new(out, kind, label):
     return 0
 
 
-def cmd_add(path, files, to):
+def on_copy(path, change, backup=False):
+    """Run change(copy) on a copy of the image beside it; put the copy in place only when it returns 0.
+    With backup, the image as it was stays at IMAGE.<time>.bak (a hard link, or a copy where links fail).
+    -> (code, backup path or None)."""
+    folder, name = os.path.split(os.path.abspath(path))
+    tmp = os.path.join(folder, f".{name}.{os.getpid()}.tmp")
+    shutil.copy2(path, tmp)
+    try:
+        code = change(tmp)
+        if code != 0:
+            return code, None
+        bak = None
+        if backup:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            for n in range(100):
+                bak = f"{path}.{stamp}{'' if n == 0 else f'-{n}'}.bak"
+                if not os.path.lexists(bak):
+                    break
+            else:
+                raise OSError(f"no free backup name for {path}")
+            try:
+                os.link(path, bak)
+            except OSError:
+                with open(path, "rb") as src, open(bak, "xb") as dst:
+                    shutil.copyfileobj(src, dst)
+        os.replace(tmp, path)
+        return 0, bak
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+
+
+def listing(path, folder):
+    """{upper-case name: is_dir} of one folder of the image, or None when mdir cannot read it."""
+    rc, out, _ = mtools(["mdir", "-b", "-i", path, folder])
+    if rc != 0:
+        return None
+    found = {}
+    for line in out.splitlines():
+        line = line.strip()
+        if line.startswith("::/"):
+            found[line.rstrip("/").rsplit("/", 1)[-1].upper()] = line.endswith("/")
+    return found
+
+
+def cmd_add(path, files, to, yes):
     need_raw(path)
     dest = img_path(to)
-    added = []
+    plan = {}
     for f in files:
         if not os.path.isfile(f):
             emit("error", error=f"{f}: not a file")
             return 4
         name = to83(os.path.basename(f))
-        target = dest.rstrip("/") + "/" + name
-        rc, out, err = mtools(["mcopy", "-o", "-i", path, f, target])
-        if rc != 0:
-            emit("error", error=f"mcopy {name}: {err or out.strip()}", added=added)
-            return 5
-        added.append({"name": target[2:], "bytes": os.path.getsize(f)})
-    emit("disk_added", path=path, added=added, free_bytes=free_bytes(path))
+        if name in plan:
+            emit("error", error=f"{plan[name]} and {f} both become {name} on the image; add them one at a time or rename one")
+            return 4
+        plan[name] = f
+    there = listing(path, dest)
+    if there is None:
+        emit("error", error=f"{dest[2:]} is not a folder on the image (mkdir it first)")
+        return 4
+    folders = [n for n in plan if there.get(n) is True]
+    if folders:
+        emit("error", error=f"{', '.join(folders)}: a folder of that name is already on the image")
+        return 4
+    clash = [n for n in plan if n in there]
+    if clash and not yes:
+        emit("error", error=f"{', '.join(clash)} already on the image in {dest[2:]}: repeat with --yes to replace "
+                            f"(the old image is kept as a .bak beside it)", exists=clash)
+        return 4
+    added = []
+
+    def copy_all(img):
+        for name, f in plan.items():
+            target = dest.rstrip("/") + "/" + name
+            rc, out, err = mtools(["mcopy", "-o", "-i", img, f, target])
+            if rc != 0:
+                emit("error", error=f"mcopy {name}: {err or out.strip()}; the image is unchanged", added=[])
+                return 5
+            added.append({"name": target[2:], "bytes": os.path.getsize(f), "replaced": name in there})
+        return 0
+
+    code, bak = on_copy(path, copy_all, backup=bool(clash))
+    if code != 0:
+        return code
+    emit("disk_added", path=path, added=added, backup=bak, free_bytes=free_bytes(path))
     return 0
 
 
@@ -299,10 +378,17 @@ def cmd_extract(path, out):
 
 def cmd_simple(tool, path, target, ev):
     need_raw(path)
-    rc, o, err = mtools([tool, "-i", path, img_path(target)])
-    if rc != 0:
-        emit("error", error=f"{tool}: {err or o.strip()}")
-        return 5
+
+    def change(img):
+        rc, o, err = mtools([tool, "-i", img, img_path(target)])
+        if rc != 0:
+            emit("error", error=f"{tool}: {err or o.strip()}")
+            return 5
+        return 0
+
+    code, _ = on_copy(path, change)
+    if code != 0:
+        return code
     emit(ev, path=path, target=img_path(target)[2:], free_bytes=free_bytes(path))
     return 0
 
@@ -377,10 +463,15 @@ def cmd_shelf(folder):
     return 0
 
 
+FLAGS = ("--yes",)
+
+
 def main(argv):
     args = list(argv[1:])
     opts = {}
     rest = []
+    yes = any(a in FLAGS for a in args)
+    args = [a for a in args if a not in FLAGS]
     i = 0
     while i < len(args):
         if args[i].startswith("--") and i + 1 < len(args):
@@ -403,10 +494,13 @@ def main(argv):
         if verb == "new" and rest:
             return cmd_new(rest[0], opts.get("kind", "720"), opts.get("label"))
         if verb == "add" and len(rest) >= 2:
-            return cmd_add(rest[0], rest[1:], opts.get("to", "/"))
+            return cmd_add(rest[0], rest[1:], opts.get("to", "/"), yes)
         if verb == "extract" and rest and opts.get("out"):
             return cmd_extract(rest[0], opts["out"])
         if verb == "rm" and len(rest) >= 2:
+            if not yes:
+                emit("error", error=f"rm deletes {rest[1]} inside {rest[0]} with no backup; repeat with --yes to go ahead")
+                return 4
             return cmd_simple("mdel", rest[0], rest[1], "disk_removed")
         if verb == "mkdir" and len(rest) >= 2:
             return cmd_simple("mmd", rest[0], rest[1], "disk_mkdir")
