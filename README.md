@@ -150,7 +150,12 @@ public documentation and sources. The code here is an independent implementation
 `atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE six
 ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
 folder, and TOS 1.00 started from a test cartridge the way the DevOps runner starts a program, where the caller's
-stack must come back unchanged; each run also checks that the probe left no crash record). `cd scripts && python3
+stack must come back unchanged; each run also checks that the probe left no crash record).
+`atari/test_sstack_hatari.sh` starts every other program from that test cartridge and checks the caller's stack the
+same way. What they need, none of it shipped: Hatari, the m68k cross toolchain `atari/build.sh` uses, and the tools
+built with `build.sh` into the folder the STIMAGE and STWRITE tests are given (those two run on Hatari's own
+EmuTOS); the STPROBE and stack tests build their own tools and also need ROM images of TOS 1.00 and TOS 1.04 in
+`$ATARI_HOME/roms`. `cd scripts && python3
 -m unittest discover -p 'test_*.py'` runs 54 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
 logs, and a whole probe run in both modes against a scripted cartridge.
 

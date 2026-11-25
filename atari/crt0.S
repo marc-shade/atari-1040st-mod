@@ -108,6 +108,40 @@ gd_fclose:
         addq.l  #4,%sp
         rts
 
+        .globl  gd_fdelete              | long gd_fdelete(const char *name)
+gd_fdelete:
+        move.l  4(%sp),-(%sp)
+        move.w  #0x41,-(%sp)
+        trap    #1
+        addq.l  #6,%sp
+        rts
+
+        .globl  gd_frename              | long gd_frename(const char *old, const char *new): new must not exist
+gd_frename:
+        move.l  8(%sp),-(%sp)           | new
+        move.l  8(%sp),-(%sp)           | old
+        clr.w   -(%sp)                  | reserved
+        move.w  #0x56,-(%sp)
+        trap    #1
+        lea     12(%sp),%sp
+        rts
+
+        .globl  gd_dgetdrv              | long gd_dgetdrv(void): 0 = A:
+gd_dgetdrv:
+        move.w  #0x19,-(%sp)
+        trap    #1
+        addq.l  #2,%sp
+        rts
+
+        .globl  gd_dgetpath             | long gd_dgetpath(char *buf, long drive): 0 = current drive, 1 = A:
+gd_dgetpath:
+        move.w  10(%sp),-(%sp)          | drive (low word)
+        move.l  6(%sp),-(%sp)           | buf
+        move.w  #0x47,-(%sp)
+        trap    #1
+        addq.l  #8,%sp
+        rts
+
         .globl  gd_fopen                | long gd_fopen(const char *name, long mode)
 gd_fopen:
         move.w  10(%sp),-(%sp)          | mode (low word)
