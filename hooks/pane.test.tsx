@@ -317,6 +317,20 @@ test('nothing destructive runs without a yes: the command and the tool both refu
   expect(seen.ran.slice(before).filter(a => /"write"|"reset"|"reboot"|"rm"|"update"|"delete"/.test(a)).length).toBe(0)
 })
 
+test('a confirmed delete or update hands its yes to the worker, which refuses without one', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'status', ...TYPED })
+  const ran = seen.ran.length, spawned = seen.spawned.length
+  await $.tool.call({ tool: TOOL, action: 'fm_rm', remote: '/devops/OLD', recursive: true, confirm: true })
+  await $.tool.call({ tool: TOOL, action: 'fm_imgrm', image: '/devops/W.st.rw', inner: '/A.PRG', confirm: true })
+  await $.tool.call({ tool: TOOL, action: 'cart_update', app: 'devops', confirm: true })
+  const argvs = [...seen.ran.slice(ran), ...seen.spawned.slice(spawned)]
+  expect(argvs.some(a => a.includes('files.py') && a.includes('"rm","/devops/OLD","--recursive","--yes"'))).toBe(true)
+  expect(argvs.some(a => a.includes('files.py') && a.includes('"imgrm","/devops/W.st.rw","/A.PRG","--yes"'))).toBe(true)
+  expect(argvs.some(a => a.includes('booster.py') && a.includes('"update","devops","--yes"'))).toBe(true)
+})
+
 test('st run of the floppy writer and probe run --rom need a yes as well, and run once given one', async ($, on) => {
   const seen = engine(on)
   await $.session.start(START)
