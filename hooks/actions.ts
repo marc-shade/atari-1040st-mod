@@ -53,7 +53,7 @@ type Spec = {
  * prefix, empty and '.' segments dropped), so a gate on a program's name sees what the runner will start. */
 export function programName(p: unknown): string {
   const parts = String(p ?? '').replace(/\\/g, '/').trim().replace(/^[A-Za-z]:/, '').split('/').map(x => x.trim()).filter(x => x !== '' && x !== '.')
-  return parts.length ? parts[parts.length - 1] : ''
+  return parts[parts.length - 1] ?? ''
 }
 
 // ---------------------------------------------------------------- the rig
