@@ -9,9 +9,8 @@
 #
 # Cases: three geometries (80x2x9, 82x2x10, 80x1x9, the last over an earlier STIMAGE.ST): STIMAGE must exit 0,
 # Hatari must end when told to (not by its timeout or a crash), the dump must equal the disk, and no temporary
-# file may be left. abort: an earlier
-# STIMAGE.ST is on C:, ESC is pressed while the disk is read; STIMAGE must exit 5 and leave the earlier file
-# exactly as it was, with no temporary file left.
+# file may be left. abort: an earlier STIMAGE.ST is on C:, ESC is pressed while the disk is read; STIMAGE must
+# exit 5 and leave the earlier file exactly as it was, with no temporary file left.
 #
 # Gaps / not covered: Hatari's floppy model reads every sector it is asked for, so bad media, retries and a real
 # WD1772 are not exercised; GEMDRIVE (DevOps's card drive) is not modelled, Hatari's GEMDOS drive stands in.
@@ -75,8 +74,7 @@ for spec in "80 2 9" "82 2 10" "80 1 9"; do
   img="$work/disk-$tag.st"
   /usr/bin/python3 -I "$here/mkdisk.py" "$img" --cyls "$1" --sides "$2" --spt "$3" --pattern || exit 2
   # one case replaces an earlier dump of the same name, as re-imaging a disk does
-  [ "$tag" = 80x1x9 ] && printf 'an earlier dump
-' > "$hd/STIMAGE.ST"
+  [ "$tag" = 80x1x9 ] && printf 'an earlier dump\n' > "$hd/STIMAGE.ST"
   hatari_case "$tag" "$img" 0
   problems=()
   [ "$ended" = quit ] || problems+=("hatari $ended")
