@@ -17,9 +17,12 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   get REMOTE LOCAL | put LOCAL REMOTE [--mkdirs] | mkdir PATH | mv FROM TO
   rm PATH --yes | rmdir PATH --yes   delete a file / an empty folder with no backup (refused without --yes)
   remove PATH --backup DIR   delete a file or folder the careful way: every file is downloaded into
-                             DIR and compared in size with the listing before anything is deleted
+                             DIR and compared in size with the listing before anything is deleted; each
+                             copy is a new file (never over an existing one, never through a link), on the
+                             disk and read back, and each file is downloaded again right before its delete
+                             and left alone, with everything after it, when it no longer matches its copy
   sync LOCALDIR REMOTEDIR [--dry]   upload a host folder (names mapped to upper-case 8.3), skipping
-                             files already there with the same size
+                             files already there with the same size; a link leading out of LOCALDIR is refused
 Host: --host first, else $SIDECART_HOST, else sidecart.local. Card folder: $ATARI_CARD_ROOT, else /devops.
 Exit: 0 ok; 1 differences left (sync --dry); 2 no manage app answering; 3 the device refused; 4 bad arguments.
 
@@ -289,10 +292,21 @@ def local_tree(local, remote):
     """{remote path: local path} for every file under a host folder, names mapped to 8.3; raises on a name clash."""
     out, seen = {}, {}
     base = norm(remote)
+    top = os.path.realpath(local)
+
+    def inside(path):
+        real = os.path.realpath(path)
+        return real == top or real.startswith(top.rstrip(os.sep) + os.sep)
+
     for dp, dns, fns in os.walk(local):
         dns.sort()
+        for dn in dns:
+            if os.path.islink(os.path.join(dp, dn)) and not inside(os.path.join(dp, dn)):
+                raise ValueError(f"{os.path.join(dp, dn)} is a link to a folder outside {local}: not syncing from it")
         for fn in sorted(fns):
             lp = os.path.join(dp, fn)
+            if os.path.islink(lp) and not inside(lp):
+                raise ValueError(f"{lp} is a link to a file outside {local}: not uploading it")
             rel = os.path.relpath(lp, local)
             rp = base.rstrip("/") + "".join("/" + to83(x) for x in rel.split(os.sep))
             if rp in seen:
@@ -352,7 +366,12 @@ def sync(c, local, remote, dry=False, on_file=None):
 
 
 def careful_remove(c, remote, backup_dir):
-    """Back up every file under remote, check each size against the listing, then delete files and folders."""
+    """Back up every file under remote, check each size against the listing, then delete files and folders.
+
+    Every backup is a new file under backup_dir, flushed to the disk and read back identical (sidecart.keep_backup)
+    before anything is deleted. Each file is downloaded once more right before its delete and must still hold the
+    backed-up bytes; a file replaced on the card meanwhile stops the removal there. Neither app has a hash route, so
+    that second download is the check (twice the transfer time); a change between it and the delete is not seen."""
     top = norm(remote)
     if top == "/":
         raise ValueError("refusing to remove the card folder itself")
@@ -367,18 +386,27 @@ def careful_remove(c, remote, backup_dir):
             raise CardError(0, "unlistable", f"{top} holds {len(unlistable)} folder(s) the device will not list; nothing was deleted")
     else:
         files, folders = {top: st["size"]}, []
-    os.makedirs(backup_dir, exist_ok=True)
+    kept = {}
     for p in sorted(files):
         data = c.get(p)
         if len(data) != files[p]:
             raise CardError(0, "size_mismatch", f"{p}: downloaded {len(data)} bytes, the listing says {files[p]}; nothing was deleted")
-        dest = os.path.join(backup_dir, p.lstrip("/"))
-        os.makedirs(os.path.dirname(dest), exist_ok=True)
-        with open(dest, "wb") as f:
-            f.write(data)
-        emit("backup", remote=p, local=dest, bytes=len(data))
+        try:
+            kept[p] = sidecart.keep_backup(backup_dir, p, data)
+        except sidecart.BackupError as e:
+            raise CardError(0, "backup_failed", f"{e}; nothing was deleted")
+        emit("backup", remote=p, local=kept[p], bytes=len(data))
+    removed = 0
     for p in sorted(files):
+        with open(kept[p], "rb") as f:
+            saved = f.read()
+        now = c.get(p)
+        if now != saved:
+            raise CardError(0, "changed", f"{p} changed on the card after its backup ({len(saved)} bytes kept, {len(now)} "
+                                          f"there now): not deleted, and nothing after it; {removed} file(s) removed "
+                                          f"before it, their copies in {os.path.abspath(backup_dir)}")
         c.rm(p)
+        removed += 1
         emit("removed", remote=p)
     for p in sorted(folders, key=lambda x: -x.count("/")):
         c.rmdir(p)

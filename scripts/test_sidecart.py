@@ -198,5 +198,93 @@ class ConfirmTest(unittest.TestCase):
             self.assertEqual(made[-1].calls, [call])
 
 
+class RemoveClient:
+    """md-devops for cmd_remove: listings from files {path: bytes}, and files that read differently from their second
+    download on."""
+    def __init__(self, files, dirs=(), later=None, order=None):
+        self.host = "fake"
+        self.files, self.dirs, self.later = dict(files), set(dirs), dict(later or {})
+        self.gets, self.calls = {}, []
+        self.order = order if order is not None else []
+
+    def ls(self, path):
+        path = sidecart.norm_path(path)
+        entries = [{"name": p.rsplit("/", 1)[1], "size": len(b), "is_dir": False}
+                   for p, b in self.files.items() if (p.rsplit("/", 1)[0] or "/") == path]
+        entries += [{"name": d.rsplit("/", 1)[1], "size": 0, "is_dir": True}
+                    for d in self.dirs if (d.rsplit("/", 1)[0] or "/") == path]
+        return {"entries": entries, "truncated": False}
+
+    def get(self, p):
+        n = self.gets[p] = self.gets.get(p, 0) + 1
+        return self.later[p] if n > 1 and p in self.later else self.files[p]
+
+    def rm(self, p):
+        self.calls.append(("rm", p))
+        self.order.append("rm")
+        return 200, {}
+
+    def rmdir(self, p):
+        self.calls.append(("rmdir", p))
+        self.order.append("rmdir")
+        return 200, {}
+
+
+class RemoveTest(unittest.TestCase):
+    """sidecart.py remove: the same backup rules as card remove (G04)."""
+    TREE = {"/GAMES/A.PRG": b"OLD!", "/GAMES/B.DAT": b"bytes of B"}
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.backup = sidecart.os.path.join(self.tmp.name, "backup")
+        self.events = []
+        self.quiet = mock.patch.object(sidecart, "emit", lambda ev, **k: self.events.append((ev, k)))
+        self.quiet.start()
+
+    def tearDown(self):
+        self.quiet.stop()
+        self.tmp.cleanup()
+
+    def test_the_folder_goes_once_every_backup_is_on_the_disk_and_checked_again(self):
+        order = []
+        c = RemoveClient(self.TREE, ["/GAMES"], order=order)
+        real_fsync = sidecart.os.fsync
+        with mock.patch.object(sidecart.os, "fsync", lambda fd: (order.append("fsync"), real_fsync(fd))[1]):
+            self.assertEqual(sidecart.cmd_remove(c, "/GAMES", self.backup, None), 0)
+        self.assertEqual(c.calls, [("rm", "/GAMES/A.PRG"), ("rm", "/GAMES/B.DAT"), ("rmdir", "/GAMES")])
+        self.assertLess(order.index("fsync"), order.index("rm"))
+        self.assertEqual(c.gets, {"/GAMES/A.PRG": 2, "/GAMES/B.DAT": 2})
+
+    def test_a_file_replaced_after_its_backup_is_not_deleted(self):
+        c = RemoveClient(self.TREE, ["/GAMES"], later={"/GAMES/A.PRG": b"NEW!"})
+        self.assertNotEqual(sidecart.cmd_remove(c, "/GAMES", self.backup, None), 0)
+        self.assertEqual(c.calls, [])
+        self.assertIn("/GAMES/A.PRG", self.events[-1][1]["error"])
+
+    def test_an_existing_backup_file_is_never_overwritten(self):
+        os_ = sidecart.os
+        os_.makedirs(os_.path.join(self.backup, "GAMES"))
+        keep = os_.path.join(self.backup, "GAMES", "A.PRG")
+        with open(keep, "wb") as f:
+            f.write(b"an earlier backup")
+        c = RemoveClient(self.TREE, ["/GAMES"])
+        self.assertNotEqual(sidecart.cmd_remove(c, "/GAMES", self.backup, None), 0)
+        self.assertEqual(c.calls, [])
+        with open(keep, "rb") as f:
+            self.assertEqual(f.read(), b"an earlier backup")
+
+    def test_a_link_inside_the_backup_folder_is_not_followed(self):
+        os_ = sidecart.os
+        outside = os_.path.join(self.tmp.name, "outside")
+        os_.makedirs(outside)
+        os_.makedirs(self.backup)
+        os_.symlink(outside, os_.path.join(self.backup, "GAMES"))
+        c = RemoveClient(self.TREE, ["/GAMES"])
+        self.assertNotEqual(sidecart.cmd_remove(c, "/GAMES", self.backup, None), 0)
+        self.assertEqual(c.calls, [])
+        self.assertEqual(os_.listdir(outside), [])
+
+
 if __name__ == "__main__":
     unittest.main()

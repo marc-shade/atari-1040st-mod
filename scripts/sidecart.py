@@ -22,8 +22,11 @@ Usage:
   sidecart.py remove REMOTE --backup DIR [--known LOCAL]
         delete a file or a whole folder the careful way: every file is downloaded into DIR
         first and its size checked against the listing (--known LOCAL: a single file is also
-        compared byte for byte with LOCAL); nothing is deleted unless every download checks
-        out, and a folder with an unlistable subfolder is refused. Files go first, folders last,
+        compared byte for byte with LOCAL); each copy is a new file in DIR (never over an
+        existing one, never through a link), flushed to the disk and read back. Nothing is
+        deleted unless every copy checks out, and a folder with an unlistable subfolder is
+        refused. Each file is downloaded again just before its delete and is left alone, with
+        everything after it, when it no longer matches its copy. Files go first, folders last,
         deepest first.
   sidecart.py runner                          runner status
   sidecart.py exec [--yes] PATH [CMDLINE...] [--timeout S]
@@ -563,6 +566,51 @@ def walk(c, top, files, folders, unlistable):
             files.append((p, int(e.get("size", 0))))
 
 
+class BackupError(Exception):
+    """A backup copy that could not be made safely; nothing may be deleted on the strength of it."""
+
+
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def keep_backup(backup_dir, rel, data):
+    """Write one backup copy at backup_dir/rel and return its path. The copy is a new file (an existing file is never
+    overwritten), no link below backup_dir is followed (so it cannot land outside it), it is flushed to the disk with
+    its folder, and it is read back and compared with data. Any failure raises BackupError."""
+    try:
+        os.makedirs(backup_dir, exist_ok=True)
+        folder = backup_dir
+        for part in [x for x in rel.strip("/").split("/")[:-1] if x]:
+            folder = os.path.join(folder, part)
+            if os.path.islink(folder):
+                raise BackupError(f"{folder} is a link: a backup is never written through one")
+            if not os.path.isdir(folder):
+                os.mkdir(folder)
+                _fsync_dir(os.path.dirname(folder))
+        dest = os.path.join(folder, rel.rstrip("/").rsplit("/", 1)[-1])
+        try:
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o644)
+        except FileExistsError:
+            raise BackupError(f"{dest} already exists (or is a link): a backup is never overwritten")
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        _fsync_dir(folder)
+        with open(dest, "rb") as f:
+            back = f.read()
+    except OSError as e:
+        raise BackupError(f"backup of {rel} into {backup_dir}: {e}")
+    if back != data:
+        raise BackupError(f"{dest} reads back {len(back)} bytes that differ from the {len(data)} downloaded")
+    return dest
+
+
 def cmd_tree(c, path):
     top = norm_path(path)
     files, folders, unlistable = [], [], []
@@ -573,7 +621,9 @@ def cmd_tree(c, path):
 
 
 def cmd_remove(c, remote, backup_dir, known):
-    """Back up, check, then delete: a file, or a folder with everything under it."""
+    """Back up, check, then delete: a file, or a folder with everything under it. Every backup is a new file, on the
+    disk and read back identical (keep_backup) before anything is deleted; each file is downloaded once more just
+    before its delete and must still hold the backed-up bytes, so a file replaced meanwhile is left alone."""
     top = norm_path(remote)
     if top == "/":
         emit("error", error="not removing the card's root")
@@ -592,26 +642,38 @@ def cmd_remove(c, remote, backup_dir, known):
             return 3
     else:
         files.append((top, int(entry.get("size", 0))))
-    os.makedirs(backup_dir, exist_ok=True)
+    kept = {}
     for p, size in files:
-        local = os.path.join(backup_dir, p.lstrip("/"))
-        os.makedirs(os.path.dirname(local), exist_ok=True)
         data = c.get(p)
-        with open(local, "wb") as f:
-            f.write(data)
+        if len(data) != size:
+            emit("error", error=f"{p}: downloaded {len(data)} bytes but the listing says {size}: not deleting anything")
+            return 5
         identical = None
         if known and len(files) == 1:
             with open(known, "rb") as f:
                 identical = f.read() == data
-        emit("backup", remote=p, local=os.path.abspath(local), bytes=len(data), listed=size, identical_to=known if identical else None)
-        if len(data) != size:
-            emit("error", error=f"{p}: downloaded {len(data)} bytes but the listing says {size}: not deleting anything")
-            return 5
         if identical is False:
             emit("error", error=f"{p}: differs from {known}: not deleting anything")
             return 5
+        try:
+            kept[p] = keep_backup(backup_dir, p, data)
+        except BackupError as e:
+            emit("error", error=f"{e}: not deleting anything")
+            return 5
+        emit("backup", remote=p, local=os.path.abspath(kept[p]), bytes=len(data), listed=size,
+             identical_to=known if identical else None)
+    removed = 0
     for p, _ in files:
+        with open(kept[p], "rb") as f:
+            saved = f.read()
+        now = c.get(p)
+        if now != saved:
+            emit("error", error=f"{p} changed on the card after its backup ({len(saved)} bytes kept, {len(now)} there "
+                                f"now): not deleted, and nothing after it; {removed} file(s) removed before it, "
+                                f"their copies in {os.path.abspath(backup_dir)}")
+            return 5
         c.rm(p)
+        removed += 1
         emit("removed", remote=p, kind="file")
     for p in sorted(folders, key=len, reverse=True):
         c.rmdir(p)
