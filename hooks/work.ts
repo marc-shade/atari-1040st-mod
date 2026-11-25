@@ -6,8 +6,8 @@ import type {
   ImageShelf, LibraryCheck, StudioMenu, UsbDrive,
 } from '../types'
 import type { Ran } from './describe'
-import { IDLE, arr, cfg, n, note, now, o, optNum, optStr, s, shellQuote, slot, workerEnv } from './state'
-import type { Device, Dollar, Ev } from './state'
+import { IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, release, s, shellQuote, slot, workerEnv } from './state'
+import type { Device, Dollar, Ev, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
 const cartridge = atom({ plugin: 'atari-1040st', key: 'cartridge' } as const, null as CartridgeState, { shape: 'cartridge-1' })
@@ -179,39 +179,108 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
   }
 }
 
-/** Run a child as a stream and hand each JSON event to `onEvent`; holds the one job slot until the child ends. */
-export async function stream($: Dollar, kind: string, dev: Device, argv: string[],
+/**
+ * Run a child as a stream for the job `r` holds the slot for, and hand each JSON event to `onEvent`. The caller
+ * claimed the slot and frees it; a stop asked before the child started means it never starts.
+ */
+export async function stream($: Dollar, r: Running, argv: string[],
   onEvent: (ev: Ev) => Promise<void>): Promise<{ code: number | null; stderr: string }> {
+  if (r.stopping) return { code: null, stderr: '' }
   const child = $.process.spawn({ argv, env: workerEnv() })
-  let stopped = false
-  slot.running = { kind, device: dev, stop: () => { stopped = true; void child.return(undefined as never) } }
+  r.stop = () => { r.stopping = true; void child.return(undefined as never) }
   let buffer = ''
   let stderr = ''
-  let code: number | null = null
-  try {
-    for await (const chunk of child) {
-      if (chunk.stream !== 'stdout') {
-        stderr = (stderr + chunk.text).slice(-20000)   // the end holds a traceback's exception
-        if (chunk.text.trim()) await note($, chunk.text.trim().slice(0, 200), 'warn')
-        continue
-      }
-      buffer += chunk.text
-      const lines = buffer.split('\n')
-      buffer = lines.pop() ?? ''
-      for (const ev of parseLines(lines.join('\n'))) await onEvent(ev)
-      if (stopped) break
+  for await (const chunk of child) {
+    if (chunk.stream !== 'stdout') {
+      stderr = (stderr + chunk.text).slice(-20000)   // the end holds a traceback's exception
+      if (chunk.text.trim()) await note($, chunk.text.trim().slice(0, 200), 'warn')
+      continue
     }
-    for (const ev of parseLines(buffer)) await onEvent(ev)
-    const end = await child.result.catch(() => ({ code: null, signal: null }))
-    code = end.code
-  } finally {
-    if (slot.running?.kind === kind) slot.running = null
+    buffer += chunk.text
+    const lines = buffer.split('\n')
+    buffer = lines.pop() ?? ''
+    for (const ev of parseLines(lines.join('\n'))) await onEvent(ev)
+    if (r.stopping) break
   }
-  return { code, stderr }
+  for (const ev of parseLines(buffer)) await onEvent(ev)
+  // the child's end, not the end of its output, is when the job is over
+  const end = await child.result.catch(() => ({ code: null, signal: null }))
+  return { code: end.code, stderr }
 }
 
 export function busyText(): string {
   return `${slot.running?.kind ?? 'a job'} is running; wait for it or /atari stop first`
+}
+
+/** A worker verb that starts a program on the ST through the DevOps runner, which a stop on this host does not end. */
+export function startsOnSt(script: Script, args: readonly string[]): boolean {
+  return (script === 'sidecart.py' && ['exec', 'run', 'image', 'write'].includes(args[0] ?? '')) || (script === 'stprobe.py' && args[0] === 'run')
+}
+
+/** How long a stopped job's slot waits for the ST's runner to go idle, and how often it asks. */
+const RUNNER_WAIT_MS = 10 * 60 * 1000
+const RUNNER_POLL_MS = 5000
+
+/**
+ * A job stopped on this host whose program may still run on the ST: keep its slot until the DevOps runner reports
+ * itself idle (or RUNNER_WAIT_MS pass, or a second stop releases it), so nothing else starts on the cartridge.
+ */
+export async function holdUntilRunnerIdle($: Dollar, r: Running): Promise<void> {
+  if (slot.running !== r) return
+  await update($, job, (j): AtariJob => ({ ...j, message: `${r.kind} stopped on this host; waiting for the ST's runner to go idle` }))
+  await note($, `${r.kind}: stopped on this host; the slot is held until the ST's runner is idle (/atari stop again frees it)`, 'warn')
+  const until = now() + RUNNER_WAIT_MS
+  let idle = false
+  try {
+    while (slot.running === r) {
+      const st = await run($, 'sidecart.py', ['status'], 40000)
+      const ev = st.events.find(e => e.ev === 'sidecart')
+      if (ev?.ok === true && o(ev.runner).busy !== true) { idle = true; break }
+      if (now() >= until) break
+      await $.clock.sleep(RUNNER_POLL_MS)
+    }
+  } finally {
+    if (slot.running === r) {
+      release(r)
+      const text = idle ? `${r.kind} stopped; the ST's runner is idle` : `${r.kind} stopped; the ST's runner was not seen idle within ${RUNNER_WAIT_MS / 60000} min`
+      await note($, text, idle ? 'info' : 'warn').catch(() => undefined)
+      await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: text })).catch(() => undefined)
+    }
+  }
+}
+
+/** The apps that serve a worker's verb. */
+function serves(script: Script, args: readonly string[]): readonly CartridgeMode[] {
+  switch (script) {
+    case 'files.py': return ['files']
+    case 'sidecart.py': return ['devops']
+    case 'booster.py': return ['booster']
+    case 'stprobe.py': return args[0] === 'pull' ? ['devops', 'files'] : ['devops']
+    default: return ['devops', 'files']
+  }
+}
+
+/** What has to run on the cartridge for each networked worker. */
+export const NEEDS: Partial<Record<Script, string>> = {
+  'files.py': 'The File Manager must be running: at Booster, /atari cart launch files.',
+  'sidecart.py': 'DevOps must be running: at Booster, /atari cart launch devops (then [U] or 20 s on the ST starts its runner).',
+  'card.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'studio.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'library.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
+  'stprobe.py': 'probe run needs DevOps with its runner active: at Booster, /atari cart launch devops; probe pull needs DevOps or the File Manager.',
+  'booster.py': 'Booster must be up: from the File Manager /atari cart back; from DevOps or studio mode press X on the ST\'s setup screen.',
+}
+
+/**
+ * After a networked worker failed, whatever its exit code: ask which app answers and return what has to run when
+ * that app does not serve the verb. `always` (exit 2, the workers' "wrong app") returns the hint in any case.
+ */
+export async function wrongAppHint($: Dollar, script: Script, args: readonly string[], always = false): Promise<string | undefined> {
+  const hint = NEEDS[script]
+  if (!hint) return undefined
+  const found = await run($, 'card.py', ['detect'], 25000)
+  const mode = MODES.find(m => m === found.events.find(e => e.ev === 'cartridge')?.mode)
+  return always || !mode || !serves(script, args).includes(mode) ? hint : undefined
 }
 
 /**
@@ -220,16 +289,19 @@ export function busyText(): string {
  */
 export async function long($: Dollar, kind: string, dev: Device, script: Script, args: readonly string[], listings = true,
   onEvent?: (ev: Ev) => Promise<void>): Promise<Ran> {
-  if (slot.running) return { events: [{ ev: 'error', error: busyText() }], code: 4, stderr: '' }
-  await update($, job, (): AtariJob => ({ ...IDLE, kind, message: 'starting', startedAt: now() }))
-  $.ui.status(`atari: ${kind}`)
+  const r = claim(kind, dev)
+  if (!r) return { events: [{ ev: 'error', error: busyText() }], code: 4, stderr: '' }
+  r.onSt = startsOnSt(script, args)
   const events: Ev[] = []
   let code: number | null = null
   let stderr = ''
   let error: string | undefined
+  let held = false
   try {
+    await update($, job, (): AtariJob => ({ ...IDLE, kind, message: 'starting', startedAt: now() }))
+    $.ui.status(`atari: ${kind}`)
     const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args)
-    const ended = await stream($, kind, dev, argv, async ev => {
+    const ended = await stream($, r, argv, async ev => {
       events.push(ev)
       await absorb($, script, ev, listings)
       if (ev.ev === 'log') {
@@ -255,10 +327,15 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
   } catch (err) {
     error = `${script} could not run: ${String(err)}`
     events.push({ ev: 'error', error })
-    slot.running = null
   } finally {
-    await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', message: error ? `${kind} failed` : `${kind} ended${code ? ` (exit ${code})` : ''}`, error })).catch(() => undefined)
-    try { $.ui.status(undefined) } catch { /* host gone */ }
+    // A stopped job whose program may still run on the ST keeps the slot, detached, until the runner is idle.
+    held = r.stopping && r.onSt === true && slot.running === r
+    if (held) void holdUntilRunnerIdle($, r).catch(err => failed($, kind, err, r))
+    else if (slot.running === r || slot.running === null) {
+      release(r)
+      await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', message: error ? `${kind} failed` : `${kind} ${r.stopping ? 'stopped' : 'ended'}${code ? ` (exit ${code})` : ''}`, error })).catch(() => undefined)
+      try { $.ui.status(undefined) } catch { /* host gone */ }
+    }
   }
   return { events, code, stderr }
 }

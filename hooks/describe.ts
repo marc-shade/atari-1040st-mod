@@ -179,7 +179,8 @@ export function describe(ev: Ev): string[] {
     case 'write_start': return [`writing ${s(ev.image)}: ${geo(ev)}${ev.format ? ', formatting each track first' : ''}${ev.verify === false ? ', no read-back' : ', with read-back'}`]
     case 'verify_start': return [`comparing the disk with ${s(ev.image)}: ${geo(ev)}`]
     case 'image_done': return [`image ${s(ev.verdict)}: ${n(ev.ok_sectors)}/${n(ev.total_sectors)} sectors in ${clock(n(ev.elapsed))}; ${s(o(ev.sniff).kind, 'unknown')}; ${s(ev.out)}${ev.remote ? ` (card: ${s(ev.remote)})` : ''}`]
-    case 'write_done': return [`write ${s(ev.verdict)}: ${n(ev.ok_sectors)}/${n(ev.total_sectors)} sectors in ${clock(n(ev.elapsed))}; ${arr(ev.bad_tracks).length} bad tracks; ${s(ev.image)}`]
+    case 'write_done': return [`write ${s(ev.verdict)}: ${n(ev.ok_sectors)}/${n(ev.total_sectors)} sectors in ${clock(n(ev.elapsed))}; ${arr(ev.bad_tracks).length} bad tracks; ${s(ev.image)}` +
+      (ev.cache_flush_error ? `; WARNING: the kernel cache of the disk was not dropped (${s(ev.cache_flush_error)})` : '')]
     case 'verify_done': return [`disk and image are ${s(ev.verdict)}: ${n(ev.same_sectors)}/${n(ev.total_sectors)} sectors the same, ${n(ev.differing_sectors)} differing, ${n(ev.unread_sectors)} unread (${clock(n(ev.elapsed))})`]
     // ---- STPROBE reports
     case 'probe_step': return []

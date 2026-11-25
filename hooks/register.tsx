@@ -13,7 +13,7 @@ import { drawPane } from './pane'
 import { COMMAND, PANE, TITLE, TOOL, quietLog, settle } from './state'
 
 const TOOL_DESCRIPTION =
-  'Atari 1040ST: every control this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI) and its ' +
+  'Atari 1040ST: the controls this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI) and its ' +
   'SidecarTridge Multi-device cartridge. The cartridge runs one app at a time: Booster (app manager; launches the others), DevOps ' +
   '(the card folder that is D: on the ST, plus the runner: programs on the ST, drive A:), the File Manager (the whole microSD card, ' +
   'floppy images on it, downloads; it can return to Booster by itself), the Drives Emulator (studio mode: boots STUDIO.ST into the STUDIO ' +
@@ -44,7 +44,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   hidden: { type: 'boolean', description: 'fm_attr: set or clear the hidden attribute' },
   readonly: { type: 'boolean', description: 'fm_attr: set or clear the read-only attribute' },
   dry: { type: 'boolean', description: 'card_sync: only say what would be uploaded' },
-  image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a card path), on the card for fm_img*' },
+  image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a raw .ST on the card; an .MSA only from this host), on the card for fm_img*' },
   inner: { type: 'string', description: 'a path inside an image' },
   other: { type: 'string', description: 'img_compare: the second image; probe_diff: the second report (default latest)' },
   folder: { type: 'string', description: 'fm_mkst / fm_fetch / fm_dbget: the folder on the card; img_shelf: a folder on this host' },
@@ -52,7 +52,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   label: { type: 'string', description: 'fm_mkst / img_new: the volume label' },
   rw: { type: 'boolean', description: 'fm_mkst: make a .st.rw image the Drives Emulator can write to' },
   url: { type: 'string', description: 'fm_fetch: an http URL the cartridge downloads' },
-  words: { type: 'string', description: 'fm_db: words every hit\'s name must hold' },
+  words: { type: 'string', description: 'fm_db: words every hit\'s name must hold; only the database file of the first word\'s first letter is searched' },
   dbpath: { type: 'string', description: 'fm_dbget: the path of a fm_db hit' },
   path: { type: 'string', description: 'st_run: the program on the card, such as /TOOLS/STIMAGE.TOS; st_cd: a folder' },
   cmdline: { type: 'string', description: 'st_run: the program\'s command line' },

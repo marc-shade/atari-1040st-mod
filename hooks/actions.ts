@@ -12,7 +12,7 @@ import type { Dollar } from './state'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
-import { busyText, isNetworked, long, run } from './work'
+import { busyText, isNetworked, long, run, wrongAppHint } from './work'
 import type { Script } from './work'
 
 export type Input = {
@@ -114,16 +114,6 @@ type Plan = {
   local?: boolean
 }
 
-const NEEDS: Partial<Record<Script, string>> = {
-  'files.py': 'The File Manager must be running: at Booster, /atari cart launch files.',
-  'sidecart.py': 'DevOps must be running: at Booster, /atari cart launch devops (then [U] or 20 s on the ST starts its runner).',
-  'card.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
-  'studio.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
-  'library.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
-  'stprobe.py': 'probe run needs DevOps with its runner active: at Booster, /atari cart launch devops; probe pull needs DevOps or the File Manager.',
-  'booster.py': 'Booster must be up: from the File Manager /atari cart back; from DevOps or studio mode press X on the ST\'s setup screen.',
-}
-
 /** One worker call, with the checks around it: the job slot, the listing to refresh, the hint when the wrong app runs. */
 async function runPlan($: Dollar, p: Plan): Promise<string> {
   const net = isNetworked(p.script) && !p.local
@@ -133,9 +123,9 @@ async function runPlan($: Dollar, p: Plan): Promise<string> {
     : await run($, p.script, p.args, p.timeoutMs ?? 60000, p.listings ?? true)
   if (ran.code === 0 && p.relist) await run($, p.relist.via === 'files' ? 'files.py' : 'card.py', ['ls', p.relist.path || '/'], 30000).catch(() => undefined)
   let text = render(ran)
-  if (ran.code === 2 && net) {
-    await run($, 'card.py', ['detect'], 25000).catch(() => undefined)
-    const hint = NEEDS[p.script]
+  // whatever the exit code: when the app that answers does not serve this worker, say what has to run
+  if (net && ran.code !== 0 && ran.code !== null) {
+    const hint = await wrongAppHint($, p.script, p.args, ran.code === 2).catch(() => undefined)
     if (hint) text += `\n${hint}`
   }
   return text
@@ -273,7 +263,7 @@ export const SPECS: Spec[] = [
     plan: (i => ({ script: 'files.py', args: ['unzip', v(i.remote), v(i.to)], slow: 'card unzip', relist: { via: 'files', path: v(i.to) } })) },
   { group: 'fm', verb: 'fetch', usage: 'URL FOLDER', help: 'the cartridge downloads a URL into a folder of the card (http only)', pos: ['url', 'folder'], need: ['url', 'folder'],
     plan: (i => ({ script: 'files.py', args: ['fetch', v(i.url), v(i.folder)], slow: 'card fetch', relist: { via: 'files', path: v(i.folder) } })) },
-  { group: 'fm', verb: 'db', usage: 'WORDS...', help: 'search the Atari ST public floppy database by name (this host asks it)', rest: 'words', need: ['words'],
+  { group: 'fm', verb: 'db', usage: 'WORDS...', help: 'search the Atari ST public floppy database by name (this host asks it); hits hold every word, searched only in the database file of the first word\'s first letter', rest: 'words', need: ['words'],
     plan: (i => ({ script: 'files.py', args: ['db', ...v(i.words).split(/\s+/).filter(Boolean)], local: true })) },
   { group: 'fm', verb: 'dbget', usage: 'DBPATH FOLDER', help: 'the cartridge downloads one database image (DBPATH from a db hit)', pos: ['dbpath', 'folder'], need: ['dbpath', 'folder'],
     plan: (i => ({ script: 'files.py', args: ['dbget', v(i.dbpath), v(i.folder)], slow: 'card fetch', relist: { via: 'files', path: v(i.folder) } })) },
@@ -298,7 +288,7 @@ export const SPECS: Spec[] = [
     confirm: 'overwrites the ST\'s RAM at that address',
     plan: (i => ({ script: 'sidecart.py', args: ['ramload', v(i.local), v(i.address), ...(i.size === undefined ? [] : ['--size', String(Math.round(i.size))]), '--yes'] })) },
   { group: 'st', verb: 'image', usage: '[NAME]', help: 'read the floppy in drive A: into floppies/NAME.ST under the data folder (and /FLOPPIES/NAME.ST on the card)', pos: ['name'] },
-  { group: 'st', verb: 'write', usage: 'IMAGE [--format] [--noverify] --yes', help: 'write a .ST or .MSA (a host file or a card path) to the floppy in drive A:, each track read back; --format formats first (9 or 10 sectors)',
+  { group: 'st', verb: 'write', usage: 'IMAGE [--format] [--noverify] --yes', help: 'write a .ST (a host file or a card path; an .MSA only from this host) to the floppy in drive A:, each track read back; --format formats first (9 or 10 sectors)',
     pos: ['image'], need: ['image'], confirm: 'replaces everything on the floppy in the Atari\'s drive A:' },
 
   // ---- STPROBE

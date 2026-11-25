@@ -32,8 +32,28 @@ export const backupsDir = (): string => `${cfg.home}/card-backups`
 export const workerEnv = (): Record<string, string> => ({ SIDECART_HOST: cfg.host, ATARI_HOME: cfg.home, ATARI_LIBRARY: cfg.library })
 
 export type Device = 'cart' | 'usb' | 'host'
-/** The one streaming child at a time; a module value, lost on reload, which also ends the child. */
-export const slot: { running: { kind: string; device: Device; stop: () => void } | null } = { running: null }
+/**
+ * One holder of the job slot. A job is told apart by the object itself, never by its name: a stopped job that ends
+ * late must not free the job that replaced it. `stopping` is set by the first stop; the slot stays held until the
+ * job has ended (and, for a job with `onSt`, a program on the ST, until the runner is idle), unless a second stop
+ * releases it.
+ */
+export type Running = { kind: string; device: Device; stop: () => void; stopping: boolean; onSt?: boolean }
+/** The one job at a time; a module value, lost on reload, which also ends the child. */
+export const slot: { running: Running | null } = { running: null }
+
+/** Take the slot now, before any await, so two jobs started together cannot both pass the check. Null when taken. */
+export function claim(kind: string, device: Device): Running | null {
+  if (slot.running) return null
+  const r: Running = { kind, device, stopping: false, stop: () => { r.stopping = true } }
+  slot.running = r
+  return r
+}
+
+/** Free the slot if `r` still holds it; a job released by a second stop frees nothing when it ends. */
+export function release(r: Running | null | undefined): void {
+  if (r && slot.running === r) slot.running = null
+}
 
 export const IDLE: AtariJob = {
   kind: 'idle', message: 'idle', disk: false, phase: 0, doneTracks: 0, totalTracks: 0, okSectors: 0, totalSectors: 0,
@@ -142,11 +162,16 @@ export async function note($: Dollar, text: string, level: LogLine['level'] = 'i
   await update($, log, lines => [...lines, { t: now(), text: text.slice(0, 400), level }].slice(-60))
 }
 
-/** A detached task that threw: note it in the pane, free the slot, clear the status line. */
-export function failed($: Dollar, what: string, err: unknown) {
-  slot.running = null
+/**
+ * A detached task or a pane button that threw: note it in the pane. With `r`, the job that threw: its slot is freed
+ * and the pane's job line shows the failure. Without one, or when another job holds the slot, that job is left alone.
+ */
+export function failed($: Dollar, what: string, err: unknown, r?: Running) {
+  const mine = r ? slot.running === r || slot.running === null : slot.running === null
+  release(r)
   quietLog($, `${what} failed: ${String(err)}`)
   void note($, `${what} failed: ${String(err)}`, 'error').catch(() => undefined)
+  if (!mine) return
   void update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: `${what} failed`, error: String(err) })).catch(() => undefined)
   try { $.ui.status(undefined) } catch { /* host gone */ }
 }
