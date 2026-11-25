@@ -11,10 +11,13 @@
  * the card speed test, D=1 also emit every line on the SidecarTridge debug window ($FBFF00+byte),
  * K=<s> pause after the screen summary (a key ends it), R=1 end with a cold reset of the ST
  * instead of returning to the caller. An empty command line (desktop, studio menu, AUTO folder)
- * means L=2 M=2 O=STPROBE.TXT K=3.
+ * means L=2 M=2 O=\STPROBE.TXT K=3: the report goes to the root of the current drive, wherever
+ * the program was started from.
  *
  * Level 1 only reads: RAM, system variables, the ROM, registers every ST has, OS calls that report,
- * timing loops, a passive MIDI listen. Level 2 adds bus-error guarded reads of optional addresses,
+ * timing loops, a passive MIDI listen (bytes are counted where the OS buffers them, never taken
+ * off its buffer). Every wait on the 200 Hz clock gives up when the clock stops (speed.hz_stalled),
+ * and every later timed step is then skipped. Level 2 adds bus-error guarded reads of optional addresses,
  * a guarded instruction test for the CPU, a palette write read back and restored, and one boot
  * sector read from drive A:. Nothing is ever written to a disk except the report and screenshot.
  *
@@ -78,7 +81,7 @@ extern void dbg_putc(i32 c);
 
 static u8 level = 2, dbg_on, use_file = 1, reset_after;
 static u16 midi_s = 2, pause_s = 3;
-static char opt_out[80] = "STPROBE.TXT", opt_shot[80], opt_bench[80], cmdcopy[128];
+static char opt_out[80] = "\\STPROBE.TXT", opt_shot[80], opt_bench[80], cmdcopy[128];
 
 static void copyopt(char *dst, const u8 *src, u16 n)
 {
@@ -210,7 +213,7 @@ static void kv_str(const char *k, const char *s) { key(k); ls(s); endl(); }
 /* ---------------------------------------------------------------- supervisor snapshot */
 
 static u32 rom_base, rom_size, sysbase, phystop, cookiep, cartmagic;
-static u8 has_fc, has_e0, has_cart, memctrl;
+static u8 has_fc, has_e0, has_cart, memctrl, os_ok;
 static u8 romhdr[32], oshdr[32];
 static u8 vregs[4], mfp[16], acia_k, acia_m;
 static u16 palette[16];
@@ -261,10 +264,17 @@ static i32 sv_snapshot(void)
     if (has_fc) { rom_base = 0xfc0000UL; rom_size = 0x30000UL; }
     else if (has_e0) { rom_base = 0xe00000UL; rom_size = 0x40000UL; }
     for (i = 0; i < 32; i++) romhdr[i] = rom_size ? RD8(rom_base + i) : 0;
-    sysbase = RD32(0x4f2);
-    for (i = 0; i < 32; i++) oshdr[i] = RD8(sysbase + i);
     memctrl = RD8(0x424);
     phystop = RD32(0x42e);
+    sysbase = RD32(0x4f2);
+    {
+        /* read the OS header only where there is memory: RAM, or the ROM window this ST answers in */
+        u32 sb = sysbase & 0xffffffUL;
+        os_ok = (sb >= 0x400 && sb + 32 <= phystop)
+             || (has_fc && sb >= 0xfc0000UL && sb + 32 <= 0xff0000UL)
+             || (has_e0 && sb >= 0xe00000UL && sb + 32 <= 0xe40000UL);
+        for (i = 0; i < 32; i++) oshdr[i] = os_ok ? RD8(sb + i) : 0;
+    }
     sv_l[0] = RD32(0x432);    /* _membot */
     sv_l[1] = RD32(0x436);    /* _memtop */
     sv_l[2] = RD32(0x44e);    /* _v_bas_ad */
@@ -290,7 +300,7 @@ static i32 sv_snapshot(void)
     nvblq = 0;
     {
         u32 q = RD32(0x456);
-        if (!(q & 1) && in_ram(q) && nvbls <= 64) {
+        if (!(q & 1) && in_ram(q) && nvbls <= 64 && q + 4UL * nvbls <= phystop) {
             for (i = 0; i < nvbls && nvblq < 16; i++) {
                 u32 e = RD32(q + 4 * i);
                 if (!e) continue;
@@ -304,7 +314,7 @@ static i32 sv_snapshot(void)
     ncookies = 0;
     if (cookiep && !(cookiep & 1) && cookiep >= 0x600 && cookiep < phystop) {
         volatile u32 *c = (volatile u32 *)cookiep;
-        while (ncookies < 32 && c[0]) {
+        while (ncookies < 32 && (u32)c + 8 <= phystop && c[0]) {     /* each whole entry inside RAM */
             u32 nm = c[0];
             u8 ok = 1;
             i32 s;
@@ -357,32 +367,64 @@ static i32 sv_level2(void)
     return 0;
 }
 
-/* timing */
+/* timing. _hz_200 is moved by Timer C's interrupt; when that stops (masked, a vector pointing elsewhere, a fault),
+   a wait on it would never end. Every wait here counts the polls since the clock last moved and gives up after
+   NOTICK_POLLS of them (about a second on an 8 MHz ST, still many ticks' worth on a faster CPU); hz_stall then
+   says so, and every later timed step is skipped. */
+#define NOTICK_POLLS 200000UL
 static u32 bench_blocks, bench_kb, vbl_count, hz_now;
 static void *copybuf;
+static u8 hz_stall, hz_said;
 
 static i32 sv_hz(void) { hz_now = HZ(); return 0; }
 static u32 hz(void) { xb_supexec(sv_hz); return hz_now; }
 
+/* wait until _hz_200 reaches until; 0 (and hz_stall) when it stops moving first */
+static u8 hz_until(u32 until)
+{
+    u32 last = HZ(), n = 0;
+    while ((i32)(HZ() - until) < 0) {
+        u32 h = HZ();
+        if (h != last) { last = h; n = 0; }
+        else if (++n > NOTICK_POLLS) { hz_stall = 1; return 0; }
+    }
+    return 1;
+}
+
 static i32 sv_bench(void)
 {
-    u32 t, f0;
-    bench_blocks = (u32)sv_loops(100);
-    bench_kb = copybuf ? (u32)sv_copykb(copybuf, (u8 *)copybuf + 16384, 100) : 0;
-    t = HZ();
-    while (HZ() == t) ;
+    i32 r;
+    u32 f0;
+    r = sv_loops(100);
+    if (r < 0) { hz_stall = 1; return 0; }
+    bench_blocks = (u32)r;
+    if (copybuf) {
+        r = sv_copykb(copybuf, (u8 *)copybuf + 16384, 100);
+        if (r < 0) { hz_stall = 1; return 0; }
+        bench_kb = (u32)r;
+    }
+    if (!hz_until(HZ() + 1)) return 0;
     f0 = RD32(0x466);
-    t = HZ() + 200;
-    while ((i32)(HZ() - t) < 0) ;
+    if (!hz_until(HZ() + 200)) return 0;
     vbl_count = RD32(0x466) - f0;
     return 0;
 }
 
+/* the report says once, at the step that found it, that the clock stopped */
+static void stall_note(const char *where)
+{
+    if (hz_stall && !hz_said) { hz_said = 1; kv_str("speed.hz_stalled", where); }
+}
+
 /* MIDI and the end pause: each runs as ONE supervisor routine that reads the OS input buffer record
-   (Iorec) directly, so a 2 s listen costs one Supexec instead of thousands of trap calls. Taking a
-   byte off the MIDI buffer moves its head index, which is what Bconin(3) does: bytes are counted,
-   not kept. Only the ACIA interrupt moves the tail, so reading it here needs no lock. */
+   (Iorec: buffer, size, head, tail) directly, so a 2 s listen costs one Supexec instead of thousands of
+   trap calls. The listen only looks: it follows the tail the ACIA interrupt moves and never moves the
+   head, so every byte stays in the OS buffer for whoever reads MIDI next. Bytes already waiting when it
+   starts are reported as midi.pending, not counted. A buffer that fills (the interrupt drops what does
+   not fit) ends the count: midi.full, and the count is a lower bound. */
 static u32 midi_n, midi_fe, midi_f8, midi_other;
+static u16 midi_pending;
+static u8 midi_full;
 static u8 midi_first[16];
 static u16 midi_nfirst;
 static u32 mio, kio;       /* Iorec(2) MIDI and Iorec(1) keyboard, fetched in user mode */
@@ -390,31 +432,40 @@ static u8 key_hit;
 
 static i32 sv_midi(void)
 {
-    u32 end = HZ() + (u32)midi_s * 200, buf = RD32(mio);
-    u16 size = RD16(mio + 4);
+    u32 end = HZ() + (u32)midi_s * 200, buf = RD32(mio), last = HZ(), polls = 0;
+    u16 size = RD16(mio + 4), at = RD16(mio + 8);
+    if (!size) return 0;
+    midi_pending = (u16)((at + size - RD16(mio + 6)) % size);
     while ((i32)(HZ() - end) < 0) {
-        u16 hd = RD16(mio + 6);
-        while (size && hd != RD16(mio + 8)) {
+        u16 tl = RD16(mio + 8);
+        u32 h = HZ();
+        while (at != tl) {
             u8 b;
-            hd = (u16)(hd + 1 >= size ? 0 : hd + 1);
-            b = RD8(buf + hd);
-            *(volatile u16 *)(mio + 6) = hd;
+            at = (u16)(at + 1 >= size ? 0 : at + 1);
+            b = RD8(buf + at);
             midi_n++;
             if (b == 0xfe) midi_fe++;
             else if (b == 0xf8) midi_f8++;
             else midi_other++;
             if (midi_nfirst < 16) midi_first[midi_nfirst++] = b;
         }
+        if ((u16)(tl + 1 >= size ? 0 : tl + 1) == RD16(mio + 6)) midi_full = 1;
+        if (h != last) { last = h; polls = 0; }
+        else if (++polls > NOTICK_POLLS) { hz_stall = 1; break; }
     }
     return 0;
 }
 
 static i32 sv_pause(void)
 {
-    u32 end = HZ() + (u32)pause_s * 200;
+    u32 end = HZ() + (u32)pause_s * 200, last = HZ(), polls = 0;
     u16 tail = RD16(kio + 8);
-    while ((i32)(HZ() - end) < 0)
+    while ((i32)(HZ() - end) < 0) {
+        u32 h = HZ();
         if (RD16(kio + 8) != tail) { key_hit = 1; break; }
+        if (h != last) { last = h; polls = 0; }
+        else if (++polls > NOTICK_POLLS) { hz_stall = 1; break; }
+    }
     return 0;
 }
 
@@ -478,10 +529,12 @@ static void sec_rom_os(void)
     }
     step("os");
     kv_hex("os.header", sysbase, 8);
-    kv_yes("os.in_ram", sysbase < 0xe00000UL);
-    kv_hex("os.version", be16(oshdr + 2), 4);
-    kv_hex("os.date", be32(oshdr + 0x18), 8);
-    kv_hex("os.conf", be16(oshdr + 0x1c), 4);
+    kv_yes("os.in_ram", (sysbase & 0xffffffUL) < 0xe00000UL);
+    if (os_ok) {
+        kv_hex("os.version", be16(oshdr + 2), 4);
+        kv_hex("os.date", be32(oshdr + 0x18), 8);
+        kv_hex("os.conf", be16(oshdr + 0x1c), 4);
+    } else kv_str("os.header_error", "not in RAM or the ROM: not read");
     kv_hex("os.gemdos", (u32)gd_sversion() & 0xffff, 4);
     kv_hex("os.end_os", sv_l[5], 8);
     kv_hex("os.exec_os", sv_l[6], 8);
@@ -641,20 +694,27 @@ static void sec_speed(void)
     if ((i32)copybuf <= 0) copybuf = 0;
     xb_supexec(sv_bench);
     if (copybuf) gd_mfree((i32)copybuf);
-    kv_dec("speed.cpu_loops", bench_blocks * 100UL * 2UL);   /* 100 ticks = 0.5 s */
+    stall_note("speed");
+    if (bench_blocks) kv_dec("speed.cpu_loops", bench_blocks * 100UL * 2UL);   /* 100 ticks = 0.5 s */
     if (bench_kb) kv_dec("speed.copy_kbps", bench_kb * 2UL);
-    if (opt_bench[0]) {
-        u32 t0 = hz(), t1, bytes = 0;
+    if (opt_bench[0] && !hz_stall) {
+        u32 t0 = hz(), t1, bytes = 0, seen = t0;
+        u16 still = 0;
         i32 fh = 0, r = 0;
         while (1) {
             fh = gd_fopen(opt_bench, 0);
             if (fh < 0) break;
             while ((r = gd_fread(fh, 4096, iobuf)) > 0) bytes += (u32)r;
             gd_fclose(fh);
-            if (r < 0 || (u32)(hz() - t0) >= 200) break;
+            t1 = hz();
+            if (t1 != seen) { seen = t1; still = 0; }
+            else if (++still > 64) { hz_stall = 1; break; }     /* 64 whole reads and the clock never moved */
+            if (r < 0 || (u32)(t1 - t0) >= 200) break;
         }
         t1 = hz();
-        if (fh < 0 || r < 0) { key("speed.card_error"); lsdec(fh < 0 ? fh : r); endl(); }
+        stall_note("speed.card");
+        if (hz_stall) { /* no rate from a stopped clock */ }
+        else if (fh < 0 || r < 0) { key("speed.card_error"); lsdec(fh < 0 ? fh : r); endl(); }
         else if (t1 != t0) {
             kv_dec("speed.card_bytes", bytes);
             kv_dec("speed.card_kbps", bytes / 1024UL * 200UL / (t1 - t0));
@@ -666,10 +726,14 @@ static void sec_midi(void)
 {
     u16 i;
     step("midi");
+    if (hz_stall) midi_s = 0;           /* a listen timed by a stopped clock would not end */
     kv_dec("midi.listen_ms", (u32)midi_s * 1000UL);
     if (midi_s) {
         mio = (u32)xb_iorec(2);
         xb_supexec(sv_midi);
+        stall_note("midi");
+        kv_dec("midi.pending", midi_pending);
+        kv_yes("midi.full", midi_full);
     }
     kv_dec("midi.bytes", midi_n);
     kv_dec("midi.active_sensing", midi_fe);
@@ -732,7 +796,7 @@ static void sec_floppy(void)
 
 static i32 write_all(const char *path, const u8 *a, u32 na, const u8 *b, u32 nb)
 {
-    i32 fh = gd_fcreate(path, 0), r = 0;
+    i32 fh = gd_fcreate(path, 0), r = 0, c;
     u32 off;
     if (fh < 0) return fh;
     for (off = 0; off < na && r >= 0; off += 4096) {
@@ -745,20 +809,27 @@ static i32 write_all(const char *path, const u8 *a, u32 na, const u8 *b, u32 nb)
         r = gd_fwrite(fh, (i32)n, b + off);
         if (r != (i32)n) r = r < 0 ? r : -1;
     }
-    gd_fclose(fh);
+    c = gd_fclose(fh);                  /* GEMDRIVE may write at the close: its error counts */
+    if (r >= 0 && c < 0) r = c;
     return r < 0 ? r : 0;
 }
 
+static i32 shot_rc;
+
+/* taken before any report line, so it shows the screen the probe started on; its key comes after the format line */
 static void screenshot(void)
 {
     u8 head[34];
     u16 i, rez = (u16)xb_getrez();
-    i32 r;
     head[0] = 0; head[1] = (u8)rez;
     for (i = 0; i < 16; i++) { head[2 + 2 * i] = (u8)(palette[i] >> 8); head[3 + 2 * i] = (u8)palette[i]; }
-    r = write_all(opt_shot, head, 34, (const u8 *)xb_physbase(), 32000);
+    shot_rc = write_all(opt_shot, head, 34, (const u8 *)xb_physbase(), 32000);
+}
+
+static void screenshot_key(void)
+{
     key("video.screenshot");
-    if (r < 0) { ls("error="); lsdec(r); } else ls(opt_shot);
+    if (shot_rc < 0) { ls("error="); lsdec(shot_rc); } else ls(opt_shot);
     endl();
 }
 
@@ -785,10 +856,11 @@ i32 main(const u8 *cmd)
     say("\r\nSTPROBE 1.0: ");
     xb_supexec(sv_snapshot);
     if (opt_shot[0]) screenshot();      /* first, so it shows the screen the probe started on */
-    kv_str("probe.format", "1");
+    kv_str("probe.format", "1");        /* always the first report line */
     kv_str("probe.version", "1.0");
     kv_dec("probe.level", level);
     kv_str("probe.cmdline", cmdcopy[0] ? cmdcopy : "(empty)");
+    if (opt_shot[0]) screenshot_key();
     sec_rom_os();
     sec_mem((u32)(cmd - 0x80));
     sec_sys();
@@ -806,6 +878,8 @@ i32 main(const u8 *cmd)
     ln = 0;
     ls("P end lines="); ldec(nlines); ls(" sum="); lhex(lsum, 8);
     emitraw();
+    /* GEMDRIVE v1.1.0 mishandles odd-sized transfers: an odd report gets one more line end, which no reader counts */
+    if ((outn & 1) && outn < OUTSZ) out[outn++] = '\n';
     trace("report.done", (i32)outn);
     say("\r\n");
     if (use_file) {
@@ -823,7 +897,7 @@ i32 main(const u8 *cmd)
     if (overflow) say(", BUFFER FULL: truncated");
     say("\r\n");
     trace("screen.done", 0);
-    if (pause_s) {
+    if (pause_s && !hz_stall) {
         kio = (u32)xb_iorec(1);
         xb_supexec(sv_pause);
         if (key_hit) while (gd_cconis()) gd_cnecin();

@@ -1,12 +1,18 @@
 #!/bin/bash
-# Build STPROBE.TOS and run it in Hatari (a 1 MB ST) six ways, then check every report:
+# Build STPROBE.TOS and run it in Hatari (a 1 MB ST) seven ways, then check every report (each must check out,
+# start with P probe.format and have an even length):
 #   emutos-args  EmuTOS, GEMDOS drive C:, started by RUNARGS.TOS with a full command line (level 2,
 #                report file, screenshot, card read test), a pattern disk in drive A:
-#   emutos-l1    the same at level 1: no guarded probes, no floppy read
-#   tos104       TOS 1.04, autostarted from C: with an empty command line (the studio-menu defaults)
+#   emutos-l1    the same at level 1: no guarded probes, no floppy read; MIDI input streams in from the probe's
+#                start, and the listen must leave it in the OS buffer (which fills)
+#   tos104       TOS 1.04, autostarted from C:\TOOLS with an empty command line (the studio-menu defaults): the
+#                report must land in the drive's root, C:\STPROBE.TXT
 #   tos100       this ST's own TOS 1.00 dump, from the AUTO folder of a boot floppy (Hatari refuses
 #                GEMDOS drive + autostart below TOS 1.04), report written to the floppy
-#   tos104-reset TOS 1.04 with R=1: the probe must write its report and then cold-reset the ST itself
+#   tos104-reset TOS 1.04 with R=1: the probe must write its report and then cold-reset the ST itself, and the ST
+#                must boot again to the desktop and start the autostart program (and so the probe) once more
+#   tos104-hostile TOS 1.04 with the 200 Hz timer stopped, the OS header pointer at $F00000 and a cookie jar cut at
+#                the top of RAM, all planted at the probe's first system call: it must finish and say so
 #   tos100-cart  this ST's TOS 1.00 again, the probe started the way the DevOps runner starts one: from a cartridge's
 #                init routine, in supervisor mode on TOS's boot stack (supcart.S). TOS 1.00 gives the program that
 #                same stack for its interrupts and system calls, so the caller's frames must come back unchanged
@@ -14,8 +20,9 @@
 # Needs hatari, mtools (via scripts/stdisk.py) and the ROM images in $ATARI_HOME/roms.
 #
 # Gaps / not covered: Hatari has no SidecarTridge, so the debug channel (D=1), GEMDRIVE and the DevOps
-# runner path are not exercised here; MIDI input is always silent; the CPU, copy and card rates are
-# Hatari's, not the ST's.
+# runner path are not exercised here; MIDI input is Hatari's file stream, not a synthesizer; the CPU, copy and
+# card rates are Hatari's, not the ST's; a failing Fclose and a VBL queue that runs past the top of RAM are not
+# planted.
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
@@ -55,40 +62,80 @@ hatari_run() {   # NAME TOS [hatari args...]
   printf 'savebin %s $fc0000 $30000\nsavebin %s $e00000 $40000\nsavebin %s $380 $6c\nquit 0\n' \
     "$work/$name-rom-fc0000.bin" "$work/$name-rom-e00000.bin" "$work/$name-crash.bin" > "$work/$name-stop.ini"
   if [ -n "${RESET_PC:-}" ]; then
-    # RESET_PC=<address>: stop the moment the CPU reaches the ROM's reset entry after start-up, and keep the two
-    # magic longs TOS tests to tell a warm reset from a cold one (memvalid $420, memval2 $43a)
+    # RESET_PC=<address>: when the CPU reaches the ROM's reset entry after start-up, keep the two magic longs TOS
+    # tests to tell a warm reset from a cold one (memvalid $420, memval2 $43a). Then let TOS boot again until the
+    # desktop starts the autostart program and the probe makes its first system call (Super, from RAM; TOS's own
+    # calls come from the ROM): keep the magic longs and the top of RAM TOS set up, and stop there
     printf 'b pc = %s && VBL > 45 :once :file %s\n' "$RESET_PC" "$work/$name-reset.ini" >> "$work/$name.ini"
-    printf 'savebin %s $420 4\nsavebin %s $43a 4\n' "$work/$name-reset-420.bin" "$work/$name-reset-43a.bin" \
-      > "$work/$name-reset.ini"
-    cat "$work/$name-stop.ini" >> "$work/$name-reset.ini"
+    printf 'savebin %s $420 4\nsavebin %s $43a 4\nb GemdosOpcode = $20 && pc < $e00000 :once :file %s\n' \
+      "$work/$name-reset-420.bin" "$work/$name-reset-43a.bin" "$work/$name-back.ini" > "$work/$name-reset.ini"
+    printf 'savebin %s $420 4\nsavebin %s $43a 4\nsavebin %s $42e 4\n' \
+      "$work/$name-back-420.bin" "$work/$name-back-43a.bin" "$work/$name-back-42e.bin" > "$work/$name-back.ini"
+    cat "$work/$name-stop.ini" >> "$work/$name-back.ini"
   fi
   # EXTRA_INI=<file>: more debugger lines for this run (the cartridge case's two stops)
   [ -n "${EXTRA_INI:-}" ] && cat "$EXTRA_INI" >> "$work/$name.ini"
+  # MIDI_IN=<file>: bytes for the ST's MIDI input, which Hatari reads at MIDI's own rate. They start when the probe
+  # makes its first system call (Super, from RAM): a stream that is already running while TOS sets up its ACIAs
+  # leaves the shared ACIA interrupt asserted and never serviced (seen 2026-11-24 under TOS 1.04 and EmuTOS: both
+  # ACIAs read $83 and nothing reached the MIDI buffer). Hatari reads a FIFO; the debugger writes a go file at
+  # that call, and a writer waiting for it then sends the bytes.
+  local midi=() feeder=
+  if [ -n "${MIDI_IN:-}" ]; then
+    rm -f "$work/$name-midi.fifo" "$work/$name-midi-go.bin"
+    mkfifo "$work/$name-midi.fifo"
+    printf 'b GemdosOpcode = $20 && pc < $e00000 :once :file %s\n' "$work/$name-midi-go.ini" >> "$work/$name.ini"
+    printf 'savebin %s 0 4\n' "$work/$name-midi-go.bin" > "$work/$name-midi-go.ini"
+    timeout 300 /usr/bin/python3 -I -c '
+import os, sys, time
+fifo, go, data = sys.argv[1:4]
+with open(fifo, "wb") as f:
+    while not os.path.exists(go):
+        time.sleep(0.01)
+    f.write(open(data, "rb").read())' "$work/$name-midi.fifo" "$work/$name-midi-go.bin" "$MIDI_IN" &
+    feeder=$!
+    midi=(--midi-in "$work/$name-midi.fifo" --midi-out "$work/$name-midi-out.bin")
+  fi
   HOME="$work/home" SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy timeout 300 hatari \
     --tos "$tos" --machine st --memsize 1 --monitor rgb \
     --fast-forward on --fastfdc on --fast-boot on --sound off --statusbar off \
-    --log-file "$work/$name.log" --log-level info --parse "$work/$name.ini" "$@" \
+    --log-file "$work/$name.log" --log-level info --parse "$work/$name.ini" "${midi[@]}" "$@" \
     < /dev/null > "$work/$name.out" 2>&1
   echo "hatari $name rc=$?"
+  if [ -n "$feeder" ]; then
+    kill "$feeder" 2>/dev/null
+    wait "$feeder" 2>/dev/null
+  fi
 }
 
-hd_case() {      # NAME TOS CMDLINE  (empty CMDLINE: autostart the probe itself)
-  local name=$1 tos=$2 cmd=$3 hd="$work/hd-$1"
-  mkdir -p "$hd"
-  cp "$probe" "$hd/STPROBE.TOS"
+hd_case() {      # NAME TOS CMDLINE [FOLDER]  (empty CMDLINE: autostart the probe itself, from C:\FOLDER when given)
+  local name=$1 tos=$2 cmd=$3 dir=${4:-} hd="$work/hd-$1"
+  mkdir -p "$hd${dir:+/$dir}"
+  cp "$probe" "$hd${dir:+/$dir}/STPROBE.TOS"
   /usr/bin/python3 -I "$here/mkdisk.py" "$work/disk-$name.st" --pattern >/dev/null || exit 2
   if [ -n "$cmd" ]; then
     cp "$work/tools/RUNARGS.TOS" "$hd/RUNARGS.TOS"
     printf 'C:\\STPROBE.TOS\r\n%s\r\n' "$cmd" > "$hd/RUNARGS.TXT"
     hatari_run "$name" "$tos" --disk-a "$work/disk-$name.st" --harddrive "$hd" --auto 'C:\RUNARGS.TOS'
   else
-    hatari_run "$name" "$tos" --disk-a "$work/disk-$name.st" --harddrive "$hd" --auto 'C:\STPROBE.TOS'
+    hatari_run "$name" "$tos" --disk-a "$work/disk-$name.st" --harddrive "$hd" --auto "C:\\${dir:+$dir\\}STPROBE.TOS"
   fi
 }
 
 hd_case emutos-args "$emutos" 'L=2 M=1 K=0 O=C:\REPORT.TXT S=C:\SHOT.SCR B=C:\STPROBE.TOS'
-PLANT_AT=40 hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
-hd_case tos104 "$tos104" ''
+# MIDI input that never stops (active sensing, 64 KB: about 21 s at MIDI's rate): the level 1 listen must count
+# it without taking it off the OS buffer, which then fills
+/usr/bin/python3 -I -c 'import sys; open(sys.argv[1], "wb").write(b"\xfe" * 65536)' "$work/midi-in.bin"
+MIDI_IN="$work/midi-in.bin" PLANT_AT=40 hd_case emutos-l1 "$emutos" 'L=1 M=1 K=0 O=C:\REPORT.TXT'
+# started from a folder, as the STUDIO menu starts it: the default report still goes to the drive's root
+hd_case tos104 "$tos104" '' TOOLS
+# tos104-hostile: at the probe's first system call (Super, from RAM; TOS's own come from the ROM), stop the 200 Hz timer (Timer C's vector
+# pointed at an RTE, so its in-service bit is never cleared), point the OS header pointer at $F00000 (no memory
+# there) and plant a cookie jar whose second entry would lie past the top of RAM
+printf 'b GemdosOpcode = $20 && pc < $e00000 :once :file %s\n' "$work/tos104-hostile-plant.ini" > "$work/tos104-hostile-extra.ini"
+printf 'w $200 $4e $73\nw $114 0 0 2 0\nw $4f2 0 $f0 0 0\nw $5a0 0 $0f $ff $f8\nw $ffff8 $41 $42 $43 $44 $12 $34 $56 $78\n' \
+  > "$work/tos104-hostile-plant.ini"
+EXTRA_INI="$work/tos104-hostile-extra.ini" hd_case tos104-hostile "$tos104" 'L=2 M=1 K=3 O=C:\REPORT.TXT B=C:\STPROBE.TOS'
 reset_pc=$(/usr/bin/python3 -I -c 'import sys; print("$%08X" % int.from_bytes(open(sys.argv[1], "rb").read()[4:8], "big"))' "$tos104")
 RESET_PC=$reset_pc hd_case tos104-reset "$tos104" 'L=1 M=0 K=0 O=C:\REPORT.TXT R=1'
 
@@ -147,7 +194,7 @@ def emulated_rom_crc(name, base):
 cases = {
     "emutos-args": (os.path.join(work, "hd-emutos-args", "REPORT.TXT"), None, 2),
     "emutos-l1": (os.path.join(work, "hd-emutos-l1", "REPORT.TXT"), None, 1),
-    "tos104": (find(os.path.join(work, "hd-tos104"), "STPROBE.TXT"), tos104, 2),
+    "tos104": (os.path.join(work, "hd-tos104", "STPROBE.TXT"), tos104, 2),
     "tos104-reset": (os.path.join(work, "hd-tos104-reset", "REPORT.TXT"), tos104, 1),
     "tos100": (find(os.path.join(work, "disk-tos100"), "STPROBE.TXT"), tos100, 2),
 }
@@ -155,7 +202,8 @@ fails = 0
 for name, (path, rom, level) in cases.items():
     problems = []
     if not path or not os.path.exists(path):
-        print(f"FAIL {name}: no report written"); fails += 1
+        elsewhere = find(os.path.join(work, f"hd-{name}"), os.path.basename(path or "").upper()) if path else None
+        print(f"FAIL {name}: no report written" + (f" at {path} (one is at {elsewhere})" if elsewhere else "")); fails += 1
         continue
     rep = stprobe.parse_report(open(path, encoding="latin-1").read())
     k = rep["keys"]
@@ -163,6 +211,8 @@ for name, (path, rom, level) in cases.items():
         if not cond:
             problems.append(what)
     want(rep["ok"], f"report not intact: {rep['problems']}")
+    # GEMDRIVE v1.1.0 mishandles odd-sized transfers, so the probe writes even ones only
+    want(os.path.getsize(path) % 2 == 0, f"report file has an odd length, {os.path.getsize(path)} bytes")
     want(k.get("probe.level") == str(level), f"probe.level {k.get('probe.level')}")
     want(k.get("mem.phystop") == "$00100000", f"mem.phystop {k.get('mem.phystop')}")
     want(int(k.get("speed.cpu_loops", "0")) > 0, "speed.cpu_loops")
@@ -172,7 +222,15 @@ for name, (path, rom, level) in cases.items():
     # TOS 1.x keeps the exception number in a vector's top byte ($02FC0B0A); the 68000 ignores it
     want(k.get("vec.bus", "").endswith(" rom") and k.get("vec.addr", "").endswith(" rom"),
          f"vec.bus {k.get('vec.bus')} / vec.addr {k.get('vec.addr')} not classed rom")
-    want(k.get("midi.bytes") == "0", f"midi.bytes {k.get('midi.bytes')}")
+    if name == "emutos-l1":
+        # MIDI_IN never stops: a probe that takes bytes off the OS buffer counts them all (about 3,000 a second) and
+        # the buffer never fills; one that only looks sees the buffer fill and counts at most what it holds
+        held = int(k.get("midi.bytes", "0")) + int(k.get("midi.pending", "0"))
+        want(k.get("midi.full") == "yes" and 0 < held <= 512,
+             f"MIDI input was taken off the OS buffer: midi.bytes {k.get('midi.bytes')} pending {k.get('midi.pending')} "
+             f"full {k.get('midi.full')}")
+    else:
+        want(k.get("midi.bytes") == "0", f"midi.bytes {k.get('midi.bytes')}")
     want(k.get("sys.nflops") in ("1", "2"), f"sys.nflops {k.get('sys.nflops')}")
     base = k.get("rom.base")
     crc = emulated_rom_crc(name, base)
@@ -220,6 +278,15 @@ for name, (path, rom, level) in cases.items():
         want(magic is not None, "the probe did not reset the ST after its report (R=1)")
         want(magic is None or magic == [bytes(4), bytes(4)],
              f"not a cold reset: memvalid/memval2 were {[m.hex() for m in magic or []]}")
+        # and the ST came back: TOS booted again, set the magic longs and the top of RAM, and the desktop started
+        # the autostart program, which started the probe again
+        try:
+            back = [open(os.path.join(work, f"{name}-back-{a}.bin"), "rb").read() for a in ("420", "43a", "42e")]
+        except OSError:
+            back = None
+        want(back is not None, "the ST did not come back to the desktop and start a program after the reset")
+        want(back is None or back == [bytes.fromhex("752019f3"), bytes.fromhex("237698aa"), bytes.fromhex("00100000")],
+             f"TOS did not finish booting after the reset: memvalid/memval2/phystop {[b.hex() for b in back or []]}")
     if name != "tos100":
         want("drives.C" in k, "drives.C")
     if name == "emutos-args":
@@ -235,6 +302,34 @@ for name, (path, rom, level) in cases.items():
         print(f"FAIL {name} ({path}): " + "; ".join(problems))
     else:
         print(f"PASS {name}: {len(k)} keys, {len(rep['raw'])} lines, end line checks out")
+
+# tos104-hostile: the planted state (see the shell part) must not hang or crash the probe, and the report says what
+# it found: the stalled timer, an OS header it could not read, a cookie jar cut at the top of RAM
+name, problems = "tos104-hostile", []
+path = os.path.join(work, "hd-tos104-hostile", "REPORT.TXT")
+if not os.path.exists(path):
+    problems.append("no report written: the probe hung or crashed")
+else:
+    rep = stprobe.parse_report(open(path, encoding="latin-1").read())
+    k = rep["keys"]
+    if not rep["ok"]:
+        problems.append(f"report not intact: {rep['problems']}")
+    if os.path.getsize(path) % 2:
+        problems.append(f"report file has an odd length, {os.path.getsize(path)} bytes")
+    if "speed.hz_stalled" not in k:
+        problems.append("no speed.hz_stalled with the 200 Hz timer stopped")
+    if k.get("midi.listen_ms") != "0":
+        problems.append(f"midi.listen_ms {k.get('midi.listen_ms')}: a listen timed by a stopped clock")
+    if k.get("os.header") != "$00F00000" or "os.header_error" not in k or "os.version" in k:
+        problems.append(f"os.header {k.get('os.header')}, os.header_error {k.get('os.header_error')}, os.version {k.get('os.version')}")
+    if k.get("sys.cookies") != "1" or not k.get("sys.cookie.0", "").startswith("ABCD $12345678"):
+        problems.append(f"sys.cookies {k.get('sys.cookies')}, sys.cookie.0 {k.get('sys.cookie.0')}")
+cases[name] = None
+if problems:
+    fails += 1
+    print(f"FAIL {name}: " + "; ".join(problems))
+else:
+    print(f"PASS {name}: {len(k)} keys; stalled timer, bad OS header and cut cookie jar reported, report intact")
 
 # tos100-cart writes no report (no disk that early in TOS's boot); what counts is the caller's stack. The run kept
 # memory $4000-$4FFF at the Pexec that starts the probe (before_exec) and at the instruction after it (back).
