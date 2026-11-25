@@ -84,7 +84,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card as cardmod  # noqa: E402  (same scripts folder: mode detection shared with the card layer)
-from files import shown_url  # noqa: E402  (a URL for output, without user, password, query or fragment)
+from files import scrub, shown_url, why  # noqa: E402  (URLs and error text for output, without secrets)
 
 DEFAULT_HOST = os.environ.get("SIDECART_HOST") or "sidecart.local"
 CATALOGS = ["https://md-store.sidecartridge.com/atari-st/apps.json", "https://atarist.sidecartridge.com/apps.json"]
@@ -124,8 +124,24 @@ def emit(ev, **fields):
 
 
 def get(url, timeout):
-    """(status, body bytes) or raises OSError / HTTPException / URLError."""
-    req = urllib.request.Request(url, headers={"User-Agent": "atari-1040st/1.0"})
+    """(status, body bytes) or raises OSError / HTTPException / URLError. A user and password in the URL go
+    as HTTP Basic auth, never in the request line (http.client would echo them in its errors); the
+    fragment is dropped; the query is sent as given, since a catalog may need it."""
+    headers = {"User-Agent": "atari-1040st/1.0"}
+    u = urllib.parse.urlsplit(url)
+    if "@" in u.netloc:
+        try:
+            port = u.port
+        except ValueError:
+            raise OSError(f"the URL {shown_url(url)} has a port that is not a number") from None
+        cred = f"{urllib.parse.unquote(u.username or '')}:{urllib.parse.unquote(u.password or '')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+        host = u.hostname or ""
+        host = f"[{host}]" if ":" in host else host
+        url = urllib.parse.urlunsplit((u.scheme, host + (f":{port}" if port else ""), u.path, u.query, ""))
+    elif u.fragment:
+        url = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, u.query, ""))
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()
 
@@ -238,8 +254,8 @@ def catalog(host=None):
             apps = json.loads(b)
             apps = apps if isinstance(apps, list) else apps.get("apps", [])
         except (ValueError, AttributeError, *NET_ERRORS) as e:
-            last = e
-            failed.append(f"{shown_url(url)} ({e})")
+            last = why(e, url)
+            failed.append(f"{shown_url(url)} ({last})")
             continue
         if failed:
             notes.append(f"catalog {'; '.join(failed)} did not answer; the apps come from {shown_url(url)} instead")

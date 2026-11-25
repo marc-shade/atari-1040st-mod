@@ -212,6 +212,60 @@ class CatalogTest(unittest.TestCase):
         self.assertNotIn("tok-secret-2", text)
 
 
+class UrlLeakTest(unittest.TestCase):
+    """Security review: an error whose text holds the whole secret-bearing catalog URL never reaches the output."""
+
+    OWN = "http://cat-user:pw-secret-1@catalog.invalid:8080/apps.json?key=tok-secret-2&x=1#frag-secret-3"
+    SECRETS = ("pw-secret-1", "tok-secret-2", "frag-secret-3", "cat-user:", "cat-user%3A",
+               "pw-secret-1".replace("-", "%2D"))
+
+    def leaky(self, fake):
+        real = fake.get
+
+        def get(url, timeout):
+            if url == self.OWN:
+                fake.asked.append(url)
+                raise OSError(f"nonnumeric port: '{url}' (netloc cat-user:pw-secret-1@catalog.invalid:8080, "
+                              f"query key=tok-secret-2, quoted {booster.urllib.parse.quote(url, safe='')})")
+            return real(url, timeout)
+        return get
+
+    def run_leaky(self, argv, fake):
+        fake.get = self.leaky(fake)  # run() patches booster.get with fake.get
+        return run(argv, fake)
+
+    def test_a_failed_catalog_error_text_is_scrubbed(self):
+        fake = FakeBooster(catalogs={PUBLIC: [ENTRY]}, device={"APPS_CATALOG_URL": self.OWN})
+        code, evs, text = self.run_leaky(["catalog"], fake)
+        self.assertEqual(code, 0)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, text)
+        self.assertTrue(any(e["ev"] == "log" and "OSError" in e["text"] for e in evs))
+
+    def test_no_catalog_answering_is_scrubbed_too(self):
+        fake = FakeBooster(catalogs={PUBLIC: OSError("refused"), booster.CATALOGS[1]: OSError("refused")},
+                           device={"APPS_CATALOG_URL": self.OWN})
+        code, _, text = self.run_leaky(["catalog"], fake)
+        self.assertEqual(code, 2)
+        for secret in self.SECRETS:
+            self.assertNotIn(secret, text)
+
+    def test_get_sends_userinfo_as_basic_auth_never_in_the_url(self):
+        seen = []
+
+        def urlopen(req, timeout=None):
+            seen.append(req)
+            raise booster.urllib.error.URLError(f"refused {req.full_url}")
+
+        with mock.patch.object(booster.urllib.request, "urlopen", urlopen):
+            with self.assertRaises(booster.urllib.error.URLError):
+                booster.get(self.OWN, 5)
+        req = seen[0]
+        self.assertEqual(req.full_url, "http://catalog.invalid:8080/apps.json?key=tok-secret-2&x=1")
+        self.assertEqual(req.get_header("Authorization"),
+                         "Basic " + base64.b64encode(b"cat-user:pw-secret-1").decode())
+
+
 class InfoTest(unittest.TestCase):
     """G11: cart info never prints a secret-looking setting."""
 

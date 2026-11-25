@@ -115,6 +115,43 @@ def shown_url(url):
     return f"{u.scheme}://{host}{u.path}" + ("?..." if u.query or u.fragment else "")
 
 
+def scrub(text, url):
+    """text with every secret-bearing part of url replaced: the URL itself (by shown_url), its netloc
+    when it holds a user or password, the user info, password, query, fragment and each query value, raw and
+    percent-encoded. For error text from urllib / http.client / a device, which can echo the URL."""
+    text = str(text)
+    if not url:
+        return text
+    u = urllib.parse.urlsplit(url)
+    parts = {url: shown_url(url)}
+    userinfo = u.netloc.rpartition("@")[0]
+    if userinfo:
+        parts[u.netloc] = shown_url(url).split("://", 1)[1].split("/", 1)[0]
+        parts[userinfo] = "..."
+        for x in (u.username, u.password):
+            if x and len(x) >= 3:
+                parts[x] = "..."
+    for whole in (u.query, u.fragment):
+        if whole:
+            parts[whole] = "..."
+    for _, value in urllib.parse.parse_qsl(u.query, keep_blank_values=False):
+        if len(value) >= 3:
+            parts[value] = "..."
+    variants = {}
+    for raw, shown in parts.items():
+        for form in (raw, urllib.parse.quote(raw, safe=""), urllib.parse.quote(raw), urllib.parse.quote_plus(raw),
+                     urllib.parse.unquote(raw)):
+            variants.setdefault(form, shown)
+    for form in sorted(variants, key=len, reverse=True):
+        text = text.replace(form, variants[form])
+    return text
+
+
+def why(e, url):
+    """An exception for output: its type and a reason scrubbed of url's secret-bearing parts."""
+    return f"{type(e).__name__}: {scrub(getattr(e, 'reason', None) or e, url)}"
+
+
 def http_url(url):
     """The URL when it is http://host/..., else ValueError (the device downloads over plain http only)."""
     u = urllib.parse.urlsplit(url)
@@ -143,13 +180,21 @@ class Files:
         if body is not None:
             headers["Content-Type"] = "application/octet-stream"
         req = urllib.request.Request(url, data=body, method="POST" if body is not None else "GET", headers=headers)
+        # a URL parameter (fetch's) may carry a token: no error text names it
+        hidden = [str(v) for v in (params or {}).values() if re.match(r"(?i)^[a-z][a-z0-9+.-]*://", str(v))]
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            raise FilesError(e.code, f"http_{e.code}", f"{route}: {e.reason}")
+            raise FilesError(e.code, f"http_{e.code}", self._scrub(f"{route}: {e.reason}", url, hidden))
         except NET_ERRORS as e:
-            raise FilesError(0, "unreachable", f"{route}: {getattr(e, 'reason', e)}")
+            raise FilesError(0, "unreachable", self._scrub(f"{route}: {type(e).__name__}: {getattr(e, 'reason', e)}", url, hidden))
+
+    @staticmethod
+    def _scrub(text, url, hidden):
+        for v in hidden:
+            text = scrub(text, v)
+        return scrub(text, url) if hidden else text
 
     def call(self, route, params=None, timeout=None, body=None):
         _, payload = self.raw(route, params, timeout, body)
@@ -603,8 +648,11 @@ def main(argv):
             if len(url) > 256:
                 emit("error", error="the device takes URLs of 256 characters at most")
                 return 4
-            fm.call("download.cgi", {"folder": clean(rest[1]), "url": url})
-            d = fm.follow("download_status.cgi", timeout=600)
+            try:
+                fm.call("download.cgi", {"folder": clean(rest[1]), "url": url})
+                d = fm.follow("download_status.cgi", timeout=600)
+            except FilesError as e:  # the device's own error text may echo the URL
+                raise FilesError(e.status, e.code, scrub(e.message, url)) from None
             emit("fetched", url=shown_url(url), folder=clean(rest[1]), status=d.get("status"))
             return 0
         if verb == "booster":

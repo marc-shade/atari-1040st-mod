@@ -41,9 +41,15 @@ class FakeFM:
 
 
 def run(argv, fake):
+    clock = [1000.0]
+
+    def sleep(s):
+        clock[0] += s
+
     out = io.StringIO()
     with mock.patch.object(files.Files, "raw", lambda self, *a, **k: fake.raw(*a, **k)), \
-            mock.patch.object(files.time, "sleep", lambda s: None), redirect_stdout(out):
+            mock.patch.object(files.time, "sleep", sleep), mock.patch.object(files.time, "time", lambda: clock[0]), \
+            redirect_stdout(out):
         code = files.main(["files.py", "--host", "fake.invalid"] + argv)
     return code, [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")], out.getvalue()
 
@@ -219,6 +225,30 @@ class FetchTest(unittest.TestCase):
         self.assertEqual(evs[-1]["url"], "http://example.invalid/files/game.st?...")
         sent = [p for r, p in fake.calls if r == "download.cgi"][0]
         self.assertEqual(sent["url"], url)
+
+    def test_an_error_that_echoes_the_url_is_scrubbed(self):
+        url = "http://user:pw-secret-1@example.invalid/files/game.st?token=tok-secret-2#frag-secret-3"
+        quoted = files.urllib.parse.quote(url, safe="")
+        for answer in ({"status": "failed", "error": f"could not download {url}"},
+                       files.FilesError(500, "http_500", f"download_status.cgi: bad {quoted} token=tok-secret-2")):
+            fake = FakeFM({"download.cgi": {}, "download_status.cgi": answer})
+            code, evs, text = run(["fetch", url, "/devops/FLOPPIES"], fake)
+            self.assertNotEqual(code, 0)
+            for secret in ("pw-secret-1", "tok-secret-2", "frag-secret-3", "user:", "user%3A"):
+                self.assertNotIn(secret, text)
+            self.assertEqual(evs[-1]["ev"], "error")
+
+    def test_raw_scrubs_a_url_parameter_from_a_transport_error(self):
+        url = "http://example.invalid/g.st?token=tok-secret-2"
+
+        def urlopen(req, timeout=None):
+            raise files.http.client.InvalidURL(f"URL can't contain control characters. {req.full_url!r}")
+
+        with mock.patch.object(files.urllib.request, "urlopen", urlopen):
+            with self.assertRaises(files.FilesError) as cm:
+                files.Files("fake.invalid").raw("download.cgi", {"folder": "/x", "url": url})
+        self.assertNotIn("tok-secret-2", str(cm.exception))
+        self.assertIn("InvalidURL", str(cm.exception))
 
     def test_dbget_still_names_its_public_path(self):
         fake = FakeFM({"download.cgi": {}, "download_status.cgi": {"status": "completed"}})
