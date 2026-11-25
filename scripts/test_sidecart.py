@@ -286,5 +286,82 @@ class RemoveTest(unittest.TestCase):
         self.assertEqual(os_.listdir(outside), [])
 
 
+class FakeSock:
+    """A connection to /debug/log: recv hands out the scripted reads in turn. When the script is used up it is
+    end of stream, unless silent: then a read with a timeout times out, and a read without one would block forever
+    (recorded, and answered as end of stream so the test ends)."""
+    def __init__(self, reads, silent=False):
+        self.reads, self.silent = list(reads), silent
+        self.timeout, self.blocked = "unset", False
+
+    def sendall(self, data):
+        pass
+
+    def settimeout(self, t):
+        self.timeout = t
+
+    def recv(self, n):
+        if self.reads:
+            return self.reads.pop(0)
+        if self.silent:
+            if self.timeout is None:
+                self.blocked = True
+                return b""
+            raise sidecart.socket.timeout("timed out")
+        return b""
+
+    def shutdown(self, how):
+        pass
+
+    def close(self):
+        pass
+
+
+HEAD = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+
+
+class DebugTailTest(unittest.TestCase):
+    """The debug stream reader (G15)."""
+
+    def tail(self, sock):
+        t = sidecart.DebugTail("fake")
+        with mock.patch.object(sidecart.socket, "create_connection", lambda *a, **k: sock), \
+                mock.patch.object(sidecart.select, "select", lambda r, w, x, t=None: (r, [], [])):
+            t.run()                     # in this thread: the test waits for it to end
+        return t
+
+    def test_body_bytes_that_came_with_the_headers_are_not_lost_at_end_of_stream(self):
+        t = self.tail(FakeSock([HEAD + b"c\r\nD 160 0 0 1\n\r\n0\r\n\r\n"]))
+        self.assertEqual(t.take(), ["D 160 0 0 1"])
+        self.assertIsNone(t.error)
+
+    def test_any_split_of_the_stream_gives_the_same_lines(self):
+        body = b"8\r\nS start\n\r\n11\r\nT 0 0 9 9 0\nG 80 \r\n8\r\n2 9 512\n\r\n0\r\n\r\n"
+        whole = HEAD + body
+        t = self.tail(FakeSock([whole[i:i + 1] for i in range(len(whole))]))
+        self.assertEqual(t.take(), ["S start", "T 0 0 9 9 0", "G 80 2 9 512"])
+        self.assertIsNone(t.error)
+
+    def test_a_stream_cut_off_before_its_last_chunk_keeps_its_lines_and_says_so(self):
+        t = self.tail(FakeSock([HEAD + b"8\r\nreset 0\n\r\n", b"4\r\nT 0 \r\n"]))
+        self.assertEqual(t.take(), ["reset 0", "T 0 "])
+        self.assertIn("closed", t.error)
+
+    def test_wait_open_names_a_stream_still_not_open_after_the_wait(self):
+        t = sidecart.DebugTail("fake")           # never started: as a name lookup that hangs looks from outside
+        self.assertIn("did not open", t.wait_open(0.01))
+        t.opened.set()
+        self.assertIsNone(t.wait_open(0.01))
+        t.error = "debug stream refused: HTTP/1.1 404 Not Found"
+        self.assertEqual(t.wait_open(0.01), t.error)
+
+    def test_a_server_that_never_sends_headers_times_out_instead_of_hanging(self):
+        sock = FakeSock([], silent=True)
+        t = self.tail(sock)
+        self.assertFalse(sock.blocked, "the header read had no timeout")
+        self.assertIn("headers", t.error)
+        self.assertTrue(t.opened.is_set())
+
+
 if __name__ == "__main__":
     unittest.main()

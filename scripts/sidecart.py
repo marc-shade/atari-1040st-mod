@@ -431,78 +431,104 @@ class DebugTail(threading.Thread):
             except OSError:
                 pass
 
+    def wait_open(self, seconds=10):
+        """Wait for the stream to open: None when it did, else what went wrong (its error, or that it is still not
+        open after the wait)."""
+        if not self.opened.wait(seconds):
+            return f"the debug stream did not open within {seconds:g} s"
+        return self.error
+
     def take(self):
         with self.lock:
             out, self.lines = self.lines, []
         return out
 
+    # Connecting and reading the headers must end within this many seconds, so a caller's opened.wait(10) always
+    # finds either an open stream or an error (a server that accepts and then says nothing used to hang the reader).
+    HEADER_SECONDS = 8.0
+
     def run(self):
         try:
+            deadline = time.time() + self.HEADER_SECONDS
             self.sock = socket.create_connection((self.host, 80), timeout=5)
             self.sock.sendall(f"GET /api/v1/debug/log HTTP/1.1\r\nHost: {self.host}\r\nConnection: close\r\n\r\n".encode())
-            self.sock.settimeout(None)
             buf = b""
             while b"\r\n\r\n" not in buf:
-                chunk = self.sock.recv(4096)
+                left = deadline - time.time()
+                if left <= 0:
+                    raise OSError(f"no headers from the debug stream within {self.HEADER_SECONDS:g} s")
+                self.sock.settimeout(left)
+                try:
+                    chunk = self.sock.recv(4096)
+                except socket.timeout:
+                    raise OSError(f"no headers from the debug stream within {self.HEADER_SECONDS:g} s")
                 if not chunk:
                     raise OSError("stream closed before headers")
                 buf += chunk
+            self.sock.settimeout(None)
             head, buf = buf.split(b"\r\n\r\n", 1)
             status = head.split(b"\r\n", 1)[0].decode("latin-1")
             if " 200 " not in status + " ":
                 raise OSError(f"debug stream refused: {status}")
             chunked = b"chunked" in head.lower()
             self.opened.set()
-            text = b""
-            chunk_left = -1
-            while not self.stopping.is_set():
+            state = {"buf": b"", "text": b"", "left": -1, "ended": False}
+
+            def feed(data):
+                """Decode the chunk framing of data (any split), keep complete lines in .lines."""
+                if not chunked:
+                    state["text"] += data
+                else:
+                    state["buf"] += data
+                    while not state["ended"]:
+                        if state["left"] < 0:
+                            if b"\r\n" not in state["buf"]:
+                                break
+                            size_line, state["buf"] = state["buf"].split(b"\r\n", 1)
+                            try:
+                                state["left"] = int(size_line.split(b";")[0].strip() or b"0", 16)
+                            except ValueError:
+                                state["left"] = 0
+                            if state["left"] == 0:
+                                state["ended"] = True       # the last chunk: the server ends the stream
+                                break
+                        take = min(state["left"], len(state["buf"]))
+                        state["text"] += state["buf"][:take]
+                        state["buf"] = state["buf"][take:]
+                        state["left"] -= take
+                        if state["left"] > 0:
+                            break
+                        if len(state["buf"]) < 2:
+                            break                            # wait for the CRLF after the chunk
+                        if state["buf"][:2] == b"\r\n":
+                            state["buf"] = state["buf"][2:]
+                        state["left"] = -1
+                while b"\n" in state["text"]:
+                    line, state["text"] = state["text"].split(b"\n", 1)
+                    with self.lock:
+                        self.lines.append(line.decode("latin-1").rstrip("\r"))
+
+            if buf:
+                if self.raw:
+                    self.raw.write(buf)
+                    self.raw.flush()
+                feed(buf)                    # body bytes that arrived with the headers
+            while not self.stopping.is_set() and not state["ended"]:
                 ready, _, _ = select.select([self.sock], [], [], 0.5)
                 if not ready:
                     continue
                 data = self.sock.recv(4096)
                 if not data:
+                    if chunked and not self.stopping.is_set():
+                        self.error = "the debug stream closed before its end (no last chunk)"
                     break
                 if self.raw:
                     self.raw.write(data)
                     self.raw.flush()
-                if not chunked:
-                    text += data
-                else:
-                    buf += data
-                    while True:
-                        if chunk_left < 0:
-                            if b"\r\n" not in buf:
-                                break
-                            size_line, buf = buf.split(b"\r\n", 1)
-                            try:
-                                chunk_left = int(size_line.split(b";")[0].strip() or b"0", 16)
-                            except ValueError:
-                                chunk_left = 0
-                            if chunk_left == 0:
-                                self.stopping.set()
-                                break
-                        take = min(chunk_left, len(buf))
-                        text += buf[:take]
-                        buf = buf[take:]
-                        chunk_left -= take
-                        if chunk_left == 0:
-                            if len(buf) >= 2 and buf[:2] == b"\r\n":
-                                buf = buf[2:]
-                                chunk_left = -1
-                            elif len(buf) < 2:
-                                chunk_left = 0  # wait for the CRLF
-                                break
-                            else:
-                                chunk_left = -1
-                        else:
-                            break
-                while b"\n" in text:
-                    line, text = text.split(b"\n", 1)
-                    with self.lock:
-                        self.lines.append(line.decode("latin-1").rstrip("\r"))
-            if text.strip():
+                feed(data)
+            if state["text"].strip():
                 with self.lock:
-                    self.lines.append(text.decode("latin-1"))
+                    self.lines.append(state["text"].decode("latin-1").rstrip("\r"))
         except OSError as e:
             if not self.stopping.is_set():
                 self.error = str(e)
@@ -763,9 +789,10 @@ def cmd_exec(c, path, cmdline, timeout):
 def cmd_log(c, seconds):
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        emit("error", where="debug", error=tail.error)
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        emit("error", where="debug", error=why)
         return 2
     emit("debug_open", host=c.host, seconds=seconds)
     deadline = time.time() + seconds
@@ -851,9 +878,10 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
 
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        reason = f"debug stream: {tail.error}"
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        reason = f"debug stream: {why}"
         emit("image_error", reason=reason, error=reason)
         return 2
 
@@ -1056,9 +1084,10 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
 
     tail = DebugTail(c.host)
     tail.start()
-    tail.opened.wait(10)
-    if tail.error:
-        return refuse(2, f"debug stream: {tail.error}")
+    why = tail.wait_open(10)
+    if why:
+        tail.stop()
+        return refuse(2, f"debug stream: {why}")
     st_path = f"{drive.upper()[:1]}:" + remote_img.replace("/", "\\")
     cmdline = st_path + (" format" if fmt else "") + (" noverify" if noverify else "")
     try:
