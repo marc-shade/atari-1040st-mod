@@ -7,9 +7,18 @@ cleanly so it saves the floppy image, then compare that image with the source
 byte for byte and check the program's exit code (RUNARGS.TOS leaves it in
 RUNARGS.RC).
 
+WORKDIR defaults to $ATARI_HOME/build/hatari-write-test, TOOLDIR to
+$ATARI_HOME/tools. Needs: hatari (its bundled EmuTOS, /usr/share/hatari/tos.img),
+and STWRITE.TOS, RUNARGS.TOS and GDBUGS.TOS in TOOLDIR (atari/build.sh TOOLDIR
+builds all three; nothing here builds them). No ROM image of a real TOS is needed.
+
 Cases: plain write over a disk of the same geometry (80x2x9, 80x1x9, 80x2x10),
-"noverify", a write-protected disk (exit 3, disk unchanged), an image of an
-unusable size (exit 2, disk unchanged), and "format", which Hatari cannot do.
+"noverify", the same writes started through GDBUGS.TOS, which refuses the calls
+DevOps GEMDRIVE v1.1.0 gets wrong (Fseek, Fread over 4,096 bytes or of an odd
+count), a write-protected disk (exit 3, disk unchanged), an image of an
+unusable size (exit 2, disk unchanged), an image that ends inside its last
+track under GDBUGS (exit 2, disk unchanged: the whole image is read before the
+first track is written), and "format", which Hatari cannot do.
 
 Gaps / not covered: the "format" option is NOT tested here. Hatari 2.6.1
 rejects the WD1772 Write Track command on raw .ST images (its fdc trace says
@@ -28,19 +37,23 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
-def run_case(work, tools, tag, src_spec, dst_spec, args, protect, want_rc, want_same):
+def run_case(work, tools, tag, src_spec, dst_spec, args, protect, want_rc, want_same, bugs=False):
     hd = os.path.join(work, "hd-" + tag)
     src = os.path.join(work, f"src-{tag}.st")
     dst = os.path.join(work, f"dst-{tag}.st")
     before = os.path.join(work, f"dst-{tag}.before")
     shutil.rmtree(hd, ignore_errors=True)
     os.makedirs(hd)
-    for name in ("STWRITE.TOS", "RUNARGS.TOS"):
+    for name in TOOLS:
         shutil.copy(os.path.join(tools, name), hd)
     mk = ["/usr/bin/python3", "-I", os.path.join(HERE, "mkdisk.py")]
     if src_spec[0] == "raw":
         with open(src, "wb") as f:
             f.write(os.urandom(src_spec[1]))
+    elif src_spec[0] == "short":   # a real image with its last 512 bytes cut off
+        subprocess.run(mk + [src, "--cyls", str(src_spec[1]), "--sides", str(src_spec[2]), "--spt", str(src_spec[3]), "--pattern"],
+                       check=True, capture_output=True)
+        os.truncate(src, os.path.getsize(src) - 512)
     else:
         subprocess.run(mk + [src, "--cyls", str(src_spec[0]), "--sides", str(src_spec[1]), "--spt", str(src_spec[2]), "--pattern"],
                        check=True, capture_output=True)
@@ -49,7 +62,10 @@ def run_case(work, tools, tag, src_spec, dst_spec, args, protect, want_rc, want_
     shutil.copy(dst, before)
     shutil.copy(src, os.path.join(hd, "STWRITE.ST"))
     with open(os.path.join(hd, "RUNARGS.TXT"), "wb") as f:
-        f.write(("C:\\STWRITE.TOS\r\nC:\\STWRITE.ST " + args + "\r\n").encode())
+        if bugs:
+            f.write(("C:\\GDBUGS.TOS\r\nC:\\STWRITE.TOS C:\\STWRITE.ST " + args + "\r\n").encode())
+        else:
+            f.write(("C:\\STWRITE.TOS\r\nC:\\STWRITE.ST " + args + "\r\n").encode())
     fifo = os.path.join(work, f"fifo-{os.getpid()}-{tag}")
     env = dict(os.environ, HOME=os.path.join(work, "home"), SDL_VIDEODRIVER="dummy", SDL_AUDIODRIVER="dummy")
     cmd = ["hatari", "--tos", "/usr/share/hatari/tos.img", "--machine", "st", "--memsize", "1", "--monitor", "rgb",
@@ -98,16 +114,27 @@ def run_case(work, tools, tag, src_spec, dst_spec, args, protect, want_rc, want_
     return ok
 
 
+TOOLS = ("STWRITE.TOS", "RUNARGS.TOS", "GDBUGS.TOS")
+
+
 def main(argv):
     home = os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
     work = argv[1] if len(argv) > 1 else os.path.join(home, "build", "hatari-write-test")
     tools = argv[2] if len(argv) > 2 else os.path.join(home, "tools")
+    missing = [n for n in TOOLS if not os.path.isfile(os.path.join(tools, n))]
+    if missing or not shutil.which("hatari") or not os.path.isfile("/usr/share/hatari/tos.img"):
+        what = ", ".join(missing) + f" in {tools} (atari/build.sh {tools} builds them)" if missing else "hatari and its EmuTOS"
+        print(f"FAIL missing {what}", flush=True)
+        return 2
     os.makedirs(os.path.join(work, "home"), exist_ok=True)
     cases = [
         ("plain-80x2x9", (80, 2, 9), (80, 2, 9), "", "off", 0, True),
         ("plain-80x1x9", (80, 1, 9), (80, 1, 9), "", "off", 0, True),
         ("plain-80x2x10", (80, 2, 10), (80, 2, 10), "", "off", 0, True),
         ("noverify", (80, 2, 9), (80, 2, 9), "noverify", "off", 0, True),
+        ("gemdrive-80x2x9", (80, 2, 9), (80, 2, 9), "", "off", 0, True, True),
+        ("gemdrive-80x2x10", (80, 2, 10), (80, 2, 10), "", "off", 0, True, True),
+        ("gemdrive-short", ("short", 80, 2, 9), (80, 2, 9), "tracks=80 sides=2 spt=9", "off", 2, False, True),
         ("protected", (80, 2, 9), (80, 2, 9), "", "on", 3, False),
         ("badsize", ("raw", 500000), (80, 2, 9), "", "off", 2, False),
         ("format-refused-by-hatari", (80, 2, 9), (80, 2, 9), "format", "off", 3, False),

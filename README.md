@@ -159,7 +159,11 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - Run on one machine against one cartridge. No other Linux host, cartridge firmware or app version has been tried.
 - The default address `sidecart.local` was never used on the machine this was built on (it has no mDNS); every
   run there used an IP address.
-- `st write` (plain and with format) has passed under Hatari only, never on a real drive A:.
+- `st write` has passed under Hatari only, never on a real drive A:, and only without `--format`: Hatari cannot
+  format a raw .ST image, so `--format` has not run anywhere (the test checks only that it fails cleanly there).
+- STWRITE reads its image without Fseek and in chunks of at most 4,096 bytes, the reads DevOps GEMDRIVE v1.1.0
+  serves correctly, and reads the whole image once before it writes the first track. Under Hatari it passes with
+  the calls GEMDRIVE gets wrong refused (`atari/gdbugs_sys.S`); it has not run against the real GEMDRIVE.
 - `usb write` and `usb verify` were proven on a kernel `scsi_debug` test disk only, never on a real floppy.
 - MSA conversion was checked against its own output, not third-party archives.
 - Booster install, update, delete and reboot have not been run against a device; launch and set have.
