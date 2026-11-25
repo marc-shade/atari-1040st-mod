@@ -207,5 +207,53 @@ class SyncSourceTest(unittest.TestCase):
         self.assertEqual(sorted(card.local_tree(self.top, "/X")), ["/X/A.PRG", "/X/B.PRG"])
 
 
+class WrongAppTest(unittest.TestCase):
+    """Another app answering where card.py expected one exits 2, the code the mod answers with its which-app hint;
+    in files mode the card folder must exist (G24)."""
+
+    def test_answers_that_are_not_the_manage_app_exit_2(self):
+        for err in (card.CardError(404, "http_404", "<html>"), card.CardError(200, "not_json", "not JSON")):
+            class Other:
+                def ls(self, p):
+                    raise err
+            with mock.patch.object(card, "open_card", lambda host: Other()):
+                rc, evs = run_main(["ls", "/"])
+            self.assertEqual(rc, 2, err.code)
+
+    def test_a_foreign_404_in_devops_mode_is_not_an_empty_folder(self):
+        c = card.Card("fake", "files", None)
+        c.fm, c.dev = None, mock.Mock()
+        c.dev.ls.side_effect = sidecart.ApiError(404, "http_404", "<html>")
+        with self.assertRaises(card.CardError) as cm:
+            c.ls("/FLOPPIES")
+        self.assertEqual(cm.exception.code, "http_404")
+        c.dev.ls.side_effect = sidecart.ApiError(404, "not_found", "no such folder")
+        self.assertEqual(c.ls("/FLOPPIES"), [])
+
+    def test_files_mode_refuses_a_card_folder_that_is_not_on_the_card(self):
+        class FM:
+            def __init__(self, host): pass
+            def ls(self, folder): return [{"name": "apps", "size": 0, "is_dir": True}] if folder == "/" else []
+            exists = card.filesmod.Files.exists     # the real lookup over the fake listing
+        with mock.patch.object(card, "detect", lambda host: ("files", "1.0", {})), \
+                mock.patch.object(card.filesmod, "Files", FM):
+            rc, evs = run_main(["ls", "/"])
+        self.assertEqual(rc, 4)
+        self.assertIn("ATARI_CARD_ROOT", evs[-1]["error"])
+
+    def test_files_mode_works_when_the_card_folder_is_there(self):
+        class FM:
+            def __init__(self, host): pass
+            def ls(self, folder):
+                return {"/": [{"name": "devops", "size": 0, "is_dir": True}],
+                        card.ROOT: [{"name": "STUDIO.INF", "size": 9, "is_dir": False}]}.get(folder, [])
+            exists = card.filesmod.Files.exists
+        with mock.patch.object(card, "detect", lambda host: ("files", "1.0", {})), \
+                mock.patch.object(card.filesmod, "Files", FM), mock.patch.object(card, "ROOT", "/devops"):
+            rc, evs = run_main(["ls", "/"])
+        self.assertEqual(rc, 0, evs)
+        self.assertEqual(evs[-1]["entries"], [{"name": "STUDIO.INF", "size": 9, "is_dir": False}])
+
+
 if __name__ == "__main__":
     unittest.main()

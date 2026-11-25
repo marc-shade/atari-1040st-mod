@@ -65,7 +65,8 @@ Usage:
 Host: --host, else $SIDECART_HOST, else sidecart.local (a host without mDNS needs
 the cartridge's IP address there). Files on this host: $ATARI_HOME, else ~/atari-st
 (floppies/ for images, tools/ for the built ST programs).
-Exit codes: 0 ok; 1 partial image; 2 device unreachable; 3 the API refused;
+Exit codes: 0 ok; 1 partial image; 2 device unreachable or another app answering (an HTTP 404/405
+without md-devops's error envelope); 3 the API refused;
 4 bad arguments or tool missing; 5 the ST program failed; 6 timeout.
 
 Known device quirk (md-devops v1.1.0, measured 2026-10-26): listing a folder whose
@@ -128,6 +129,15 @@ class ApiError(Exception):
     def __init__(self, status, code, message):
         super().__init__(f"{status} {code}: {message}")
         self.status, self.code, self.message = status, code, message
+
+
+NOT_DEVOPS = "the answer is not DevOps's (no md-devops error envelope): another cartridge app is running, so DevOps must be launched first"
+
+
+def not_devops(e):
+    """True for an HTTP error without md-devops's JSON envelope on a missing route: another app on the cartridge
+    answered (md-devops docs/api.md: every non-2xx JSON response carries {"ok", "code", "message"})."""
+    return e.code in ("http_404", "http_405")
 
 
 def norm_path(p):
@@ -798,6 +808,9 @@ def cmd_exec(c, path, cmdline, timeout):
         before, started = launch(c, path, cmdline)
     except ApiError as e:
         tail.stop()
+        if not_devops(e):
+            emit("error", where="load", error=str(e), code=e.code, status=e.status, hint=NOT_DEVOPS)
+            return 2
         emit("error", where=getattr(e, "stage", "load"), error=str(e), code=e.code, status=e.status)
         return 5
 
@@ -929,9 +942,9 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
         before, started = launch(c, tool, cmdline)
     except ApiError as e:
         tail.stop()
-        reason = f"the Atari refused to load {tool}: {e}"
+        reason = f"the Atari refused to load {tool}: {e}" + (f" ({NOT_DEVOPS})" if not_devops(e) else "")
         emit("image_error", reason=reason, error=reason, code=e.code, status=e.status)
-        return 5
+        return 2 if not_devops(e) else 5
 
     geo = None
     total_tracks = 0
@@ -1145,7 +1158,8 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
         before, started = launch(c, tool, cmdline)
     except ApiError as e:
         tail.stop()
-        return refuse(5, f"the Atari refused to load {tool}: {e}", code=e.code, status=e.status)
+        return refuse(2 if not_devops(e) else 5, f"the Atari refused to load {tool}: {e}"
+                      + (f" ({NOT_DEVOPS})" if not_devops(e) else ""), code=e.code, status=e.status)
 
     total_tracks = cyls * sides
     total_sectors = total_tracks * spt
@@ -1424,6 +1438,9 @@ def main(argv):
         emit("error", error=str(e))
         return 4
     except ApiError as e:
+        if not_devops(e):
+            emit("error", error=str(e), status=e.status, code=e.code, hint=NOT_DEVOPS)
+            return 2
         emit("error", error=str(e), status=e.status, code=e.code)
         return 2 if e.status == 0 else 3
     except FileNotFoundError as e:

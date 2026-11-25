@@ -24,13 +24,16 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   sync LOCALDIR REMOTEDIR [--dry]   upload a host folder (names mapped to upper-case 8.3), skipping
                              files already there with the same size; a link leading out of LOCALDIR is refused
 Host: --host first, else $SIDECART_HOST, else sidecart.local. Card folder: $ATARI_CARD_ROOT, else /devops.
-Exit: 0 ok; 1 differences left (sync --dry); 2 no manage app answering; 3 the device refused; 4 bad arguments.
+Exit: 0 ok; 1 differences left (sync --dry); 2 no manage app answering (or another app answering); 3 the device
+refused; 4 bad arguments, or (File Manager) a card folder that is not on the card.
 
 Gaps / not covered: neither app has a hash route, so "same" means same name and size unless the
 caller downloads and compares (put --check does). DevOps cannot list a folder whose path is 48+
 characters (it drops the connection); `tree` reports those as unlistable and `remove` refuses them.
 The card folder is assumed to be /devops for both apps (true on this card, read 2026-11-10); a
-changed GEMDRIVE folder on the DevOps setup screen needs $ATARI_CARD_ROOT to match.
+changed GEMDRIVE folder on the DevOps setup screen needs $ATARI_CARD_ROOT to match. Through the
+File Manager a missing card folder is refused, but a card folder that exists and is simply not the
+one DevOps is set to cannot be told apart (neither app reports DevOps's setting).
 """
 import http.client
 import json
@@ -145,8 +148,8 @@ class Card:
                         for e in d.get("entries") or []]
             return [{"name": e["name"], "size": e["size"], "is_dir": e["is_dir"]} for e in self.fm.ls(self._abs(p))]
         except sidecart.ApiError as e:
-            if e.status == 404:
-                return []
+            if e.status == 404 and not sidecart.not_devops(e):
+                return []        # DevOps's own not_found: a missing folder (a bare 404 is another app answering)
             raise CardError(e.status, e.code, e.message)
         except filesmod.FilesError as e:
             raise CardError(e.status, e.code, e.message)
@@ -258,7 +261,18 @@ def open_card(host):
         hint = ("Booster is up: launch a manage app (devops or files)" if mode == "booster" else
                 "nothing answers: the cartridge is in studio mode or the ST is off; reach Booster with X on a setup screen")
         raise CardError(0, "no_manage_app", f"no manage app at {host} ({mode}). {hint}")
-    return Card(host, mode, version)
+    c = Card(host, mode, version)
+    if mode == "files":
+        # the File Manager sees the whole card and lists a missing folder as empty: without this check a wrong
+        # ATARI_CARD_ROOT would send every operation to a folder the ST does not see as D:
+        try:
+            top = c.fm.exists(ROOT)
+        except filesmod.FilesError as e:
+            raise CardError(e.status, e.code, e.message)
+        if not top or not top["is_dir"]:
+            raise CardError(0, "card_root_missing", f"{ROOT} is not a folder on the card, so it cannot be the GEMDRIVE "
+                                                    f"folder: set ATARI_CARD_ROOT to the folder named on the DevOps setup screen")
+    return c
 
 
 # ---------------------------------------------------------------- walking, syncing, careful removal
@@ -522,8 +536,10 @@ def main(argv):
         emit("error", error=str(e))
         return 4
     except CardError as e:
+        # not_json and a bare 404/405 are another app answering where the manage app was expected
+        wrong = e.code in ("no_manage_app", "unreachable", "not_json", "http_404", "http_405")
         emit("error", error=str(e), status=e.status, code=e.code)
-        return 2 if e.code in ("no_manage_app", "unreachable") else 3
+        return 2 if wrong else (4 if e.code == "card_root_missing" else 3)
 
 
 if __name__ == "__main__":

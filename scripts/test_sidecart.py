@@ -613,5 +613,44 @@ class DiskVerdictTest(unittest.TestCase):
         self.assertEqual((rc, done["verdict"]), (0, "complete"))
 
 
+class WrongAppTest(unittest.TestCase):
+    """A 404 without md-devops's error envelope comes from another app on the cartridge: exit 2, the code the mod
+    answers with its which-app hint (G24)."""
+    FOREIGN = sidecart.ApiError(404, "http_404", "<html>File Manager</html>")
+
+    def test_a_foreign_404_exits_2_and_says_devops_is_not_answering(self):
+        foreign = self.FOREIGN
+
+        class Other(NoDevice):
+            def meminfo(self):
+                raise foreign
+        with mock.patch.object(sidecart, "Client", Other):
+            rc, evs = run_main(["meminfo"])
+        self.assertEqual(rc, 2)
+        self.assertIn("DevOps", evs[-1]["hint"])
+
+    def test_devops_s_own_404_stays_a_refusal(self):
+        class Missing(NoDevice):
+            def meminfo(self):
+                raise sidecart.ApiError(404, "not_found", "no such route")
+        with mock.patch.object(sidecart, "Client", Missing):
+            self.assertEqual(run_main(["meminfo"])[0], 3)
+
+    def test_exec_against_another_app_exits_2(self):
+        foreign = self.FOREIGN
+
+        class Other(Emu):
+            def load(self, path, cmdline=""):
+                raise foreign
+
+        class NoTail:
+            def __init__(self, host): self.opened = __import__("threading").Event()
+            def start(self): self.opened.set()
+            def wait_open(self, s=10): return None
+            def stop(self): pass
+        with mock.patch.object(sidecart, "DebugTail", NoTail), mock.patch.object(sidecart, "emit", lambda *a, **k: None):
+            self.assertEqual(sidecart.cmd_exec(Other(), "/TOOLS/X.TOS", "", 5), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
