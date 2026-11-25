@@ -7,8 +7,8 @@ import type {
 } from '../types'
 import { describe, render } from './describe'
 import type { Ran } from './describe'
-import { IDLE, arr, cfg, clock, failed, imagesDir, n, name83, note, now, o, optStr, s, size, slot, stamp } from './state'
-import type { Device, Dollar, Ev } from './state'
+import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, release, s, size, slot, stamp } from './state'
+import type { Device, Dollar, Ev, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -26,7 +26,7 @@ const map = atom({ plugin: 'atari-1040st', key: 'map' } as const, null as DiskMa
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 const result = atom({ plugin: 'atari-1040st', key: 'result' } as const, null as DiskResult, { shape: 'result-1' })
 const runner = atom({ plugin: 'atari-1040st', key: 'runner' } as const, 'unknown' as DiskRunner, { shape: 'runner-1' })
-import { asDrive, asMedia, busyText, floppyArgv, long, parseLines, run, stream, workerArgv } from './work'
+import { asDrive, asMedia, busyText, floppyArgv, holdUntilRunnerIdle, long, parseLines, run, stream, workerArgv, wrongAppHint } from './work'
 
 // ---------------------------------------------------------------- the cartridge: which app, Booster
 
@@ -103,6 +103,13 @@ export async function cartLaunch($: Dollar, app: string): Promise<string> {
     await note($, `launch of ${label} did not happen`, 'error')
     return text
   }
+  if (ran.code !== 0) {
+    // Booster took the request, but the app was not seen coming up: not a success, whatever the reason.
+    text += `\nThe launch of ${label} is not confirmed: Booster accepted it, then the wait for the app ended without it (exit ${String(ran.code)}). /atari cart status says what answers now.`
+    await note($, `${label}: launch accepted, not confirmed`, 'warn')
+    $.ui.toast(`${label}: launch not confirmed`)
+    return text
+  }
   if (after?.mode === 'devops') {
     await run($, 'sidecart.py', ['status'], 40000)
     await run($, 'card.py', ['ls', '/'], 30000)
@@ -112,6 +119,13 @@ export async function cartLaunch($: Dollar, app: string): Promise<string> {
     text += '\nStudio mode: power-cycle the ST and press E at the setup screen; the STUDIO menu starts entry 1 after its countdown.'
   } else {
     text += '\nThis app has no network side: the cartridge shows as offline until Booster is reached again.'
+  }
+  // the worker says `confirmed: false` when it could not see the app itself come up (an app without a network side)
+  const confirmed = after?.confirmed ?? ran.events.find(e => e.ev === 'launch')?.confirmed
+  if (confirmed === false) {
+    text += `\n${label}: requested, not confirmed (nothing on the network can show this app is up).`
+    await note($, `${label}: launch requested, not confirmed`, 'info')
+    return text
   }
   await note($, `${label} launched`, 'ok')
   $.ui.toast(`${label} launched`)
@@ -127,32 +141,44 @@ export async function cartBack($: Dollar): Promise<string> {
 
 // ---------------------------------------------------------------- USB floppy drive
 
-/** Find a way to the block device: plain, sudo -n, or an ssh loopback where the hooks host cannot sudo. */
-async function detectRunner($: Dollar): Promise<DiskRunner> {
-  for (const how of ['direct', 'sudo', 'ssh-loopback'] as const) {
-    try {
-      const r = await $.process.run(floppyArgv(how, ['probe']), { timeoutMs: 20000 })
-      const ev = parseLines(r.stdout).find(e => e.ev === 'probe')
-      if (ev?.ok === true) return how
-      // exit 2 = no drive enumerated: the runner itself works, so keep it
-      if (r.exitCode === 2 && ev) return how
-    } catch {
-      // the command could not start under this runner; try the next
-    }
+const RUNNERS = ['direct', 'sudo', 'ssh-loopback'] as const
+
+/** What the worker's probe says under one runner: reachable at all, and whether the drive opens read-write there. */
+async function tryRunner($: Dollar, how: DiskRunner): Promise<{ works: boolean; writable: boolean }> {
+  try {
+    const r = await $.process.run(floppyArgv(how, ['probe']), { timeoutMs: 20000 })
+    const ev = parseLines(r.stdout).find(e => e.ev === 'probe')
+    // exit 2 = no drive enumerated: the runner itself works, so keep it
+    const works = ev?.ok === true || (r.exitCode === 2 && ev !== undefined)
+    // a worker that does not say is taken at its word that it can; the write itself still checks
+    return { works, writable: works && ev?.rw_access !== false }
+  } catch {
+    return { works: false, writable: false }   // the command could not start under this runner
+  }
+}
+
+/**
+ * Find a way to the block device: plain, sudo -n, or an ssh loopback where the hooks host cannot sudo. `write`
+ * wants one under which the drive also opens read-write: reading often works without root while writing does not.
+ */
+async function detectRunner($: Dollar, write: boolean, from: DiskRunner = 'direct'): Promise<DiskRunner> {
+  for (const how of RUNNERS.slice(Math.max(0, RUNNERS.indexOf(from as typeof RUNNERS[number])))) {
+    const got = await tryRunner($, how)
+    if (write ? got.writable : got.works) return how
   }
   return 'none'
 }
 
-async function ensureRunner($: Dollar): Promise<DiskRunner> {
+async function ensureRunner($: Dollar, write = false): Promise<DiskRunner> {
   let how = await read($, runner)
-  if (how === 'unknown' || how === 'none') {
-    how = await detectRunner($)
-    await update($, runner, () => how)
-  }
+  if (how === 'unknown' || how === 'none') how = await detectRunner($, false)
+  if (write && how !== 'none' && !(await tryRunner($, how)).writable) how = await detectRunner($, true, how)
+  await update($, runner, () => how)
   return how
 }
 
 const NO_RUNNER = 'no way to reach the USB drive: the probe failed directly, under sudo -n and over ssh localhost'
+const NO_WRITE_RUNNER = 'no way to open the USB drive read-write: the probe found no read-write access directly, under sudo -n or over ssh localhost'
 
 export async function usbProbe($: Dollar): Promise<string> {
   if (slot.running?.device === 'usb') return busyText()
@@ -183,14 +209,18 @@ export async function usbProbe($: Dollar): Promise<string> {
 }
 
 export async function usbWatch($: Dollar, seconds: number): Promise<string> {
-  if (slot.running) return busyText()
-  const how = await ensureRunner($)
-  if (how === 'none') return NO_RUNNER
+  const r = claim('usb watch', 'usb')
+  if (!r) return busyText()
+  const how = await ensureRunner($).catch(() => 'none' as const)
+  if (how === 'none') {
+    release(r)
+    return NO_RUNNER
+  }
   const secs = Math.max(5, Math.min(1800, Math.round(seconds || 120)))
   await update($, job, (): AtariJob => ({ ...IDLE, kind: 'usb watch', message: `watching the media report for ${secs} s`, startedAt: now() }))
   await note($, `sensor watch for ${secs} s: eject, reinsert, press the density sensor; every change is logged`, 'info')
   void (async () => {
-    await stream($, 'usb watch', 'usb', floppyArgv(how, ['watch', String(secs)]), async ev => {
+    await stream($, r, floppyArgv(how, ['watch', String(secs)]), async ev => {
       if (ev.ev === 'media') {
         const m = asMedia(o(ev.media))
         await update($, media, () => m)
@@ -200,9 +230,11 @@ export async function usbWatch($: Dollar, seconds: number): Promise<string> {
         await note($, 'sensor watch ended', 'info')
       }
     })
+    if (slot.running !== r && slot.running !== null) return   // released by a second stop and replaced
+    release(r)
     await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', message: 'usb watch ended' }))
     $.ui.status(undefined)
-  })().catch(err => failed($, 'usb watch', err))
+  })().catch(err => failed($, 'usb watch', err, r))
   return `watching the USB drive for ${secs} s; every change of its media report shows in the pane log`
 }
 
@@ -265,12 +297,13 @@ async function diskEvent($: Dollar, ev: Ev, d: DiskJob): Promise<void> {
         okSectors: n(ev.ev === 'verify_done' ? ev.same_sectors : ev.ok_sectors), totalSectors: n(ev.total_sectors),
         path: s(ev.ev === 'image_done' ? ev.out : ev.image), remote: optStr(ev.remote),
         detail: ev.ev === 'image_done' ? `${s(sniff.kind, 'unknown')}${sniff.detail ? `: ${s(sniff.detail)}` : ''}`
-          : ev.ev === 'write_done' ? `${arr(ev.bad_tracks).length} bad tracks${ev.format ? ', formatted first' : ''}${ev.verify === false ? ', not read back' : ', every track read back'}`
+          : ev.ev === 'write_done' ? `${arr(ev.bad_tracks).length} bad tracks${ev.format ? ', formatted first' : ''}${ev.verify === false ? ', not read back' : ', every track read back'}` +
+            (ev.cache_flush_error ? `; the kernel cache of the disk was not dropped (${s(ev.cache_flush_error)}): eject and reinsert it before reading it here` : '')
             : `${n(ev.differing_sectors)} differing sectors, ${n(ev.unread_sectors)} unread`,
         listing: arr(ev.listing).map(x => s(x)).slice(0, 60),
       }
       await update($, result, () => res)
-      const good = res.verdict === 'complete' || res.verdict === 'identical'
+      const good = (res.verdict === 'complete' || res.verdict === 'identical') && !ev.cache_flush_error
       const line = describe(ev).join(' ')
       await note($, line, good ? 'ok' : 'warn')
       $.ui.toast(`${d.kind} ${res.verdict}: ${res.okSectors}/${res.totalSectors} sectors`)
@@ -293,34 +326,76 @@ async function diskEvent($: Dollar, ev: Ev, d: DiskJob): Promise<void> {
   }
 }
 
-/** Start a disk job detached: the pane's track map follows it, `/atari status` reports how it ended. */
-async function startDisk($: Dollar, d: DiskJob, begin: string): Promise<string> {
-  if (slot.running) return busyText()
-  await update($, tracks, () => [])
-  await update($, result, () => null)
-  await update($, map, () => ({ op: d.op, source: d.source, cylinders: 0, heads: 0, spt: 0 }))
-  await update($, job, (): AtariJob => ({ ...IDLE, kind: d.kind, disk: true, message: begin, startedAt: now() }))
-  await update($, view, (): AtariView => 'floppies')
-  await note($, `${d.kind}: ${begin}`, 'info')
+/**
+ * Start a disk job detached: the pane's track map follows it, `/atari status` reports how it ended. `r` is the slot
+ * the caller claimed before its first await; a disk job claims its own when given none.
+ */
+async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): Promise<string> {
+  const r = held ?? claim(d.kind, d.device)
+  if (!r) return busyText()
+  r.onSt = d.source === 'atari'
+  try {
+    await update($, tracks, () => [])
+    await update($, result, () => null)
+    await update($, map, () => ({ op: d.op, source: d.source, cylinders: 0, heads: 0, spt: 0 }))
+    await update($, job, (): AtariJob => ({ ...IDLE, kind: d.kind, disk: true, message: begin, startedAt: now() }))
+    await update($, view, (): AtariView => 'floppies')
+    await note($, `${d.kind}: ${begin}`, 'info')
+  } catch (err) {
+    release(r)
+    throw err
+  }
   void (async () => {
-    const { code } = await stream($, d.kind, d.device, d.argv, ev => diskEvent($, ev, d))
-    await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: j.error ? `${d.kind} failed: ${j.error}` : `${d.kind} ended (exit ${String(code)})` }))
-    $.ui.status(undefined)
-    if (d.source === 'atari') await run($, 'sidecart.py', ['status'], 40000).catch(() => undefined)
+    const { code } = await stream($, r, d.argv, ev => diskEvent($, ev, d))
+    const mine = () => slot.running === r || slot.running === null
+    if (!mine()) return   // released by a second stop and replaced: the pane is the new job's
+    // a job of the ST's own drive that failed: which app answers, and what has to run when it is not DevOps
+    const hint = d.source === 'atari' && code !== 0 && !r.stopping ? await wrongAppHint($, 'sidecart.py', ['image']).catch(() => undefined) : undefined
+    if (hint) await note($, hint, 'warn')
+    if (!mine()) return
+    if (r.stopping && r.onSt) {
+      await holdUntilRunnerIdle($, r)
+    } else {
+      release(r)
+      await update($, job, (j): AtariJob => ({
+        ...j, kind: 'idle', disk: false,
+        message: `${j.error ? `${d.kind} failed: ${j.error}` : `${d.kind} ${r.stopping ? 'stopped' : 'ended'} (exit ${String(code)})`}${hint ? `. ${hint}` : ''}`,
+      }))
+      $.ui.status(undefined)
+      if (d.source === 'atari' && !hint) await run($, 'sidecart.py', ['status'], 40000).catch(() => undefined)
+    }
     await run($, 'stdisk.py', ['shelf', imagesDir()], 30000).catch(() => undefined)
-  })().catch(err => failed($, d.kind, err))
+  })().catch(err => failed($, d.kind, err, r))
   return `${d.kind} started: ${begin}. The Floppies view of the pane follows it; /atari status reports how it ended.`
 }
 
 async function usbJob($: Dollar, kind: string, op: DiskOp, args: string[], begin: string): Promise<string> {
-  if (slot.running) return busyText()
-  const how = await ensureRunner($)
-  if (how === 'none') return NO_RUNNER
-  return startDisk($, { kind, op, source: 'usb', device: 'usb', argv: floppyArgv(how, args) }, begin)
+  // the slot is taken before the runner is looked for, which takes several process runs
+  const r = claim(kind, 'usb')
+  if (!r) return busyText()
+  let how: DiskRunner
+  try {
+    how = await ensureRunner($, op === 'write')
+  } catch (err) {
+    release(r)
+    throw err
+  }
+  if (how === 'none' || r.stopping) {
+    release(r)
+    return r.stopping ? `${kind} stopped before it started` : op === 'write' ? NO_WRITE_RUNNER : NO_RUNNER
+  }
+  return startDisk($, { kind, op, source: 'usb', device: 'usb', argv: floppyArgv(how, args) }, begin, r)
+}
+
+/** The image file a USB read writes: a bare or relative name lands in floppies/ under the data folder. */
+function usbOut(outArg?: string): string {
+  const out = outArg?.trim()
+  if (!out) return `${imagesDir()}/usb-${stamp()}.img`
+  return out.startsWith('/') ? out : `${imagesDir()}/${out}`
 }
 
 export function usbImage($: Dollar, outArg?: string): Promise<string> {
-  const out = outArg?.trim() || `${imagesDir()}/usb-${stamp()}.img`
+  const out = usbOut(outArg)
   return usbJob($, 'usb image', 'read', ['image', out, '--track-tries', '2', '--sector-tries', '1'], `reading the disk in the USB drive to ${out}`)
 }
 
@@ -350,20 +425,37 @@ export function atariWrite($: Dollar, image: string, format: boolean, noverify: 
     `writing ${image} to the floppy in the Atari's drive A:${format ? ', formatting each track first' : ''}; everything on that disk is replaced`)
 }
 
+/**
+ * The first stop ends the job's child; its slot stays held until the child has ended, and for a program on the ST
+ * until the runner is idle. A second stop releases the slot at once, whatever still runs.
+ */
 export async function stopRunning($: Dollar): Promise<string> {
   const r = slot.running
   if (!r) return 'nothing is running'
+  const onSt = r.onSt === true
+  if (r.stopping) {
+    release(r)
+    await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: `${r.kind} released without waiting for it to end` }))
+    await note($, `${r.kind} released by a second stop`, 'warn')
+    $.ui.status(undefined)
+    return `${r.kind}: released without waiting for it to end` + (onSt ? '; a program on the ST may still be running' : '')
+  }
   r.stop()
-  slot.running = null
-  await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: `${r.kind} stopped` }))
-  await note($, `${r.kind} stopped by request`, 'warn')
-  $.ui.status(undefined)
-  return `${r.kind} stopped` + (r.kind.startsWith('atari') ? ' on this host; a program already started on the ST runs to its end' : '')
+  r.stopping = true
+  await update($, job, (j): AtariJob => ({ ...j, message: `${r.kind}: stopping` }))
+  await note($, `${r.kind} stop requested`, 'warn')
+  return `${r.kind}: stop requested; the slot frees once it has ended` +
+    (onSt ? ' and the ST\'s runner is idle (a program already started on the ST runs to its end)' : '') + '. /atari stop again frees it at once.'
 }
 
 // ---------------------------------------------------------------- studio menu, library, images, MIDI
 
 export async function menuRun($: Dollar, args: string[], timeoutMs = 60000): Promise<string> {
+  // push, pull and show --card reach the card; the other verbs edit the master list on this host
+  if (['push', 'pull'].includes(args[0] ?? '') || args.includes('--card')) {
+    const busy = cartBusy()
+    if (busy) return busy
+  }
   const ran = await run($, 'studio.py', ['menu', ...args], timeoutMs)
   const edited = args[0] !== undefined && !['show', 'push', 'pull'].includes(args[0])
   if (edited && ran.code === 0) await note($, `menu ${args.join(' ')}: push it to the card when done`, 'ok')
@@ -392,6 +484,8 @@ export async function libStatus($: Dollar, filter?: string): Promise<string> {
   const sh = asShelf(ran)
   if (sh) await update($, shelf, () => sh)
   if (!filter) return render({ ...ran, events: ran.events.filter(e => e.ev !== 'title') })
+  // a worker that failed is not an empty search: show what it said
+  if (!sh || ran.code !== 0) return `the library could not be read: ${render(ran)}`
   const f = filter.toLowerCase()
   const hit = ran.events.filter(e => e.ev === 'title' && (f === 'all' ||
     [e.category, e.rig, e.licence, e.screen, e.dir].some(x => s(x).toLowerCase() === f) || s(e.title).toLowerCase().includes(f)))
