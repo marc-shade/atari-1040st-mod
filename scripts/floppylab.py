@@ -25,22 +25,31 @@ is given; the device is a whole sd* disk that sysfs shows behind a USB interface
 reports formatted media that is not write protected; and the image is exactly as big as the
 medium. The image is written as it is: no formatting step.
 
+Run under sudo (the mod's sudo and ssh-loopback runners), only the block device is opened as root:
+the image file `image` writes is created with the rights of the user sudo names (SUDO_UID), as a new
+file only (an existing file or a link in its place is refused, never truncated or followed), and
+mdir lists it as that user. `probe` reports `rw_access`: whether this process may open the device
+read-write, so the mod can pick a runner for `write` that can.
+
 Gaps / not covered: only MFM formats the drive's own controller decodes are readable (a USB
 floppy cannot read Amiga, Mac GCR or other non-PC low-level formats; a Roland D-20 disk is
 reported by owners as non-standard and may come back as "unknown format" on every sector).
 Geometry is taken from the drive's current-capacity descriptor; a disk the drive mis-senses
 (stuck HD/DD sensor) is imaged with the wrong geometry and fails on every track, which the
 events show as such. Tested on Linux only (SG_IO ioctl).
+The drop to the sudo user is tested with recorded calls only, not by running as root.
 `write` cannot format: the disk must already carry the format the image needs (a 720 KB image
 needs a disk the drive reports as 1,440 sectors; on this TEAC, whose density sensor is stuck on
 HD, DD disks are not recognised, so 720 KB Atari disks are written with the ST's own drive
 instead: sidecart.py write). The write path was tested against a scsi_debug disk, not on a real
 floppy (the only disk at hand is not ours to overwrite).
 """
+import contextlib
 import ctypes
 import fcntl
 import json
 import os
+import pwd
 import re
 import struct
 import subprocess
@@ -52,6 +61,8 @@ SG_DXFER_FROM_DEV = -3
 SG_DXFER_TO_DEV = -2
 BLKFLSBUF = 0x1261
 MAX_FLOPPY_SECTORS = 5760   # 2.88 MB: nothing bigger is ever written
+SYS_BLOCK = "/sys/block"
+PROC_MOUNTS = "/proc/mounts"
 HDR_FMT = "@iiBBHIPPPIIiPBBBBHHiII0P"
 SEC = 512
 
@@ -254,6 +265,73 @@ def resolve_device(arg):
     return detect_device()
 
 
+# ---------------------------------------------------------------- files on this host under sudo
+
+def invoker():
+    """(uid, gid) of the user who started this run through sudo, while this process is root because of it; else None."""
+    if os.geteuid() != 0:
+        return None
+    try:
+        uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    except (KeyError, ValueError):
+        return None
+    return None if uid == 0 else (uid, gid)
+
+
+def invoker_groups(uid, gid):
+    try:
+        return os.getgrouplist(pwd.getpwuid(uid).pw_name, gid)
+    except KeyError:
+        return [gid]
+
+
+@contextlib.contextmanager
+def as_invoker():
+    """Inside: the effective user and groups are the sudo user's, so host files get exactly that user's rights."""
+    who = invoker()
+    if who is None:
+        yield None
+        return
+    uid, gid = who
+    saved = os.getgroups()
+    os.setgroups(invoker_groups(uid, gid))
+    os.setegid(gid)
+    os.seteuid(uid)
+    try:
+        yield who
+    finally:
+        os.seteuid(0)
+        os.setegid(0)
+        os.setgroups(saved)
+
+
+def create_output(path):
+    """(fd, None) for a NEW file at `path`, created with the invoking user's rights; (None, reason) otherwise.
+    An existing file, or a link (dangling or not) in its place, is refused: nothing is truncated or followed."""
+    with as_invoker():
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        except FileExistsError:
+            return None, f"{path} already exists (a file or a link); image only writes a new file: name another"
+        except OSError as exc:
+            return None, f"cannot create {path}: {exc}"
+    return fd, None
+
+
+def discard_output(fd, path):
+    """Remove the file create_output made, if `path` still names that very file, and close it."""
+    try:
+        st, now = os.fstat(fd), os.lstat(path)
+        if (st.st_dev, st.st_ino) == (now.st_dev, now.st_ino):
+            with as_invoker():
+                os.unlink(path)
+    except OSError:
+        pass   # already gone or replaced: what is there now is not ours to remove
+    finally:
+        os.close(fd)
+
+
 # ---------------------------------------------------------------- subcommands
 
 def media_report(fd):
@@ -297,7 +375,8 @@ def cmd_probe(dev_arg):
         kernel_blocks = int(open(f"/sys/block/{os.path.basename(dev)}/size").read())
     except OSError:
         kernel_blocks = None
-    emit("probe", ok=True, dev=dev, drive=info, media=rep, kernel_blocks=kernel_blocks)
+    emit("probe", ok=True, dev=dev, drive=info, media=rep, kernel_blocks=kernel_blocks,
+         rw_access=os.access(dev, os.R_OK | os.W_OK))
     return 0
 
 
@@ -367,8 +446,10 @@ def sniff_image(img: bytearray, bps: int):
 
 def fat_listing(path):
     """Directory listing through mtools, when the image is FAT."""
+    who = invoker()
+    as_user = {"user": who[0], "group": who[1], "extra_groups": []} if who else {}
     try:
-        r = subprocess.run(["mdir", "-i", path, "-/", "::/"], capture_output=True, text=True, timeout=30)
+        r = subprocess.run(["mdir", "-i", path, "-/", "::/"], capture_output=True, text=True, timeout=30, **as_user)
         if r.returncode == 0:
             return r.stdout.splitlines()[:200]
         return [f"mdir: {r.stderr.strip() or r.stdout.strip()}"]
@@ -379,6 +460,23 @@ def fat_listing(path):
 
 
 def cmd_image(out_path, dev_arg, track_tries=2, sector_tries=1):
+    out_fd, why = create_output(out_path)   # before the drive is touched: a minutes-long read for nothing otherwise
+    if out_fd is None:
+        emit("image_error", out=out_path, reason=why)
+        return 64
+    try:
+        got = read_image(out_path, dev_arg, track_tries, sector_tries)
+    except BaseException:
+        discard_output(out_fd, out_path)
+        raise
+    if isinstance(got, dict):
+        return finish_image(out_fd, out_path, **got)
+    discard_output(out_fd, out_path)
+    return got
+
+
+def read_image(out_path, dev_arg, track_tries, sector_tries):
+    """Read the disk: what finish_image needs when it got as far as an image (whole or partial), else the exit code."""
     dev, info = resolve_device(dev_arg)
     if dev is None:
         emit("image_error", reason=info)
@@ -451,9 +549,20 @@ def cmd_image(out_path, dev_arg, track_tries=2, sector_tries=1):
                  elapsed=round(time.time() - started, 1), phase=2, retry_tracks_left=len(failed_tracks) - failed_tracks.index(tr) - 1)
     finally:
         os.close(fd)
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with open(out_path, "wb") as f:
-        f.write(img)
+    return {"img": img, "read_ok": read_ok, "total": total, "bps": bps, "started": started}
+
+
+def finish_image(out_fd, out_path, img, read_ok, total, bps, started):
+    try:
+        view = memoryview(img)
+        while view:
+            view = view[os.write(out_fd, view):]
+        os.fsync(out_fd)
+    except OSError as exc:
+        discard_output(out_fd, out_path)
+        emit("image_error", out=out_path, reason=f"cannot write {out_path}: {exc}")
+        return 3
+    os.close(out_fd)
     sniff = sniff_image(img, bps)
     listing = fat_listing(out_path) if sniff["kind"].startswith("fat12") else []
     unread = total - len(read_ok)
@@ -468,13 +577,13 @@ def writable_floppy(dev):
     Everything here is read from sysfs and /proc: the device is not opened."""
     real = os.path.realpath(dev)
     name = os.path.basename(real)
-    if not re.fullmatch(r"sd[a-z]+", name) or not os.path.exists(f"/sys/block/{name}"):
+    if not re.fullmatch(r"sd[a-z]+", name) or not os.path.exists(f"{SYS_BLOCK}/{name}"):
         return None, f"{dev} is not a whole sd* disk"
     try:
-        size = int(open(f"/sys/block/{name}/size").read())
-        removable = open(f"/sys/block/{name}/removable").read().strip() == "1"
+        size = int(open(f"{SYS_BLOCK}/{name}/size").read())
+        removable = open(f"{SYS_BLOCK}/{name}/removable").read().strip() == "1"
     except (OSError, ValueError) as exc:
-        return None, f"cannot read /sys/block/{name}: {exc}"
+        return None, f"cannot read {SYS_BLOCK}/{name}: {exc}"
     if size > MAX_FLOPPY_SECTORS:
         return None, f"{dev} has {size} sectors: bigger than any floppy ({MAX_FLOPPY_SECTORS}), so it is not written"
     ids = usb_ids_for(name)
@@ -486,11 +595,14 @@ def writable_floppy(dev):
         return None, (f"{dev} ({model.strip() or 'unknown model'}) is not a removable USB floppy drive "
                       f"(usb: {is_usb}, floppy class or model: {floppy_like}, removable: {removable})")
     try:
-        with open("/proc/mounts") as f:
-            if any(line.split()[0] in (real, dev) or line.split()[0].startswith(real) for line in f if line.strip()):
-                return None, f"{dev} is mounted; unmount it first"
-    except OSError:
-        pass
+        with open(PROC_MOUNTS) as f:
+            sources = [line.split()[0] for line in f if line.strip()]
+    except OSError as exc:
+        # unread is not unmounted: without the mount table nothing proves the disk is free
+        return None, f"cannot read the mount table {PROC_MOUNTS} ({exc}), so {dev} is not written"
+    for src in sources:
+        if src in (real, dev) or src.startswith(real) or os.path.realpath(src).startswith(real):
+            return None, f"{dev} is mounted; unmount it first"
     return {"name": name, "sectors": size, "test_disk": test_disk, **ids}, None
 
 
@@ -650,16 +762,19 @@ def cmd_write(image, dev_arg, yes, verify=True):
             emit("track", cyl=t // heads, head=t % heads, status=status, ok=ok, total=n, tries=tries, error=error, phase=1)
             emit("progress", done_tracks=t + 1, total_tracks=tracks, ok_sectors=good, total_sectors=blocks,
                  elapsed=round(time.time() - started, 1), phase=1)
+        flush_error = None
         try:
             fcntl.ioctl(fd, BLKFLSBUF)   # the kernel's cached view of the disk is stale after raw writes
-        except OSError:
-            pass
+        except OSError as exc:
+            flush_error = str(exc)
+            emit("log", text=f"WARNING: the kernel's cache of {dev} was not dropped ({exc}): a reader may see the old "
+                             "contents until the disk is ejected and inserted again")
     finally:
         os.close(fd)
     complete = good == blocks
     emit("write_done", dev=dev, image=image, bytes=len(data), ok_sectors=good, total_sectors=blocks, bad_tracks=bad[:40],
          verify=verify, format=False, verdict=("complete" if complete else "partial"),
-         elapsed=round(time.time() - started, 1), source="usb")
+         elapsed=round(time.time() - started, 1), source="usb", cache_flush_error=flush_error)
     return 0 if complete else 1
 
 
