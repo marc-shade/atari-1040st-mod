@@ -16,20 +16,26 @@ Verbs:
   ls PATH | tree PATH            folder listing(s): 'listing' events, 'tree' summary last
   get REMOTE LOCAL               download (2 KB base64 chunks: about 20 KB/s)
   put LOCAL REMOTE [--mkdirs]    upload (8 KB chunks), then the size is checked in a listing
-  mkdir PATH | rm PATH [--recursive] | ren PATH NEWNAME | attr PATH [--hidden 0|1] [--readonly 0|1]
+  mkdir PATH | rm PATH [--recursive] --yes | ren PATH NEWNAME | attr PATH [--hidden 0|1] [--readonly 0|1]
   copy SRC DSTFOLDER | move SRC DSTFOLDER       card-side copy / move, followed to the end
   imgls IMAGE [INNER]            look inside a .st / .st.rw image: entries + geometry and free space
   imgget IMAGE INNER DSTFOLDER   copy a file or folder out of an image to the card
   imgput SRC IMAGE [INNER]       copy a card file into a .st.rw image
-  imgrm IMAGE INNER [--recursive] | imgren IMAGE INNER NEWNAME      (.st.rw only)
+  imgrm IMAGE INNER [--recursive] --yes | imgren IMAGE INNER NEWNAME      (.st.rw only)
   mkst FOLDER NAME TYPE [--label L] [--rw]      blank image; TYPE 360KB | 720KB | 1.44MB | 2.88MB
   convert PATH                   .msa -> .st, or .st / .st.rw -> .msa, next to the source
   stx PATH                       STX: preflight verdict, then convert to .st when it can be done
   unzip PATH DESTFOLDER          unpack a .zip on the card
-  fetch URL FOLDER               the card downloads URL into FOLDER (http only, URL up to 256 chars)
-  db WORDS...                    search the Atari ST public floppy database (ataristdb.sidecartridge.com)
+  fetch URL FOLDER               the card downloads URL into FOLDER (http only, URL up to 256 chars); the
+                                 output names the URL without its query, user, password or fragment
+  db WORDS...                    search the Atari ST public floppy database (ataristdb.sidecartridge.com):
+                                 the database keeps one list per first character, and db reads only the
+                                 list for the first word's first character: a hit holds every word, and a
+                                 title filed under another character is not searched
   dbget DBPATH FOLDER            download one database image to the card (DBPATH from a 'db' hit)
   booster [--wait]               return the cartridge to Booster (resets the ST)
+NEWNAME and mkst's NAME are one name: no / or \\, not . or .., no control characters.
+rm and imgrm delete with no backup and refuse without --yes.
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 Exit: 0 ok; 2 the File Manager is not answering; 3 the device refused; 4 bad arguments; 6 timeout.
 
@@ -92,6 +98,69 @@ def clean(path):
     return p
 
 
+def one_name(name, what="a name"):
+    """A single path component for the device (a new name, an image name), or ValueError."""
+    if not name or name in (".", "..") or "/" in name or "\\" in name or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        raise ValueError(f"{what} must be one file or folder name (no / or \\, not . or .., no control "
+                         f"characters): {name!r}")
+    return name
+
+
+def shown_url(url):
+    """A URL fit for output: scheme, host and path; any user, password, query or fragment left out."""
+    u = urllib.parse.urlsplit(url)
+    host = u.hostname or ""
+    if u.port:
+        host += f":{u.port}"
+    return f"{u.scheme}://{host}{u.path}" + ("?..." if u.query or u.fragment else "")
+
+
+def scrub(text, url):
+    """text with every secret-bearing part of url replaced: the URL itself (by shown_url), its netloc
+    when it holds a user or password, the user info, password, query, fragment and each query value, raw and
+    percent-encoded. For error text from urllib / http.client / a device, which can echo the URL."""
+    text = str(text)
+    if not url:
+        return text
+    u = urllib.parse.urlsplit(url)
+    parts = {url: shown_url(url)}
+    userinfo = u.netloc.rpartition("@")[0]
+    if userinfo:
+        parts[u.netloc] = shown_url(url).split("://", 1)[1].split("/", 1)[0]
+        parts[userinfo] = "..."
+        for x in (u.username, u.password):
+            if x and len(x) >= 3:
+                parts[x] = "..."
+    for whole in (u.query, u.fragment):
+        if whole:
+            parts[whole] = "..."
+    for _, value in urllib.parse.parse_qsl(u.query, keep_blank_values=False):
+        if len(value) >= 3:
+            parts[value] = "..."
+    variants = {}
+    for raw, shown in parts.items():
+        for form in (raw, urllib.parse.quote(raw, safe=""), urllib.parse.quote(raw), urllib.parse.quote_plus(raw),
+                     urllib.parse.unquote(raw)):
+            variants.setdefault(form, shown)
+    for form in sorted(variants, key=len, reverse=True):
+        text = text.replace(form, variants[form])
+    return text
+
+
+def why(e, url):
+    """An exception for output: its type and a reason scrubbed of url's secret-bearing parts."""
+    return f"{type(e).__name__}: {scrub(getattr(e, 'reason', None) or e, url)}"
+
+
+def http_url(url):
+    """The URL when it is http://host/..., else ValueError (the device downloads over plain http only)."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme.lower() != "http" or not u.hostname:
+        raise ValueError(f"fetch takes an http://host/... URL (the cartridge downloads over plain http only), "
+                         f"not {shown_url(url) if u.scheme and u.hostname else 'that'}")
+    return url
+
+
 def token():
     return "".join(random.choice(string.ascii_lowercase + string.digits) for _ in range(12))
 
@@ -111,13 +180,21 @@ class Files:
         if body is not None:
             headers["Content-Type"] = "application/octet-stream"
         req = urllib.request.Request(url, data=body, method="POST" if body is not None else "GET", headers=headers)
+        # a URL parameter (fetch's) may carry a token: no error text names it
+        hidden = [str(v) for v in (params or {}).values() if re.match(r"(?i)^[a-z][a-z0-9+.-]*://", str(v))]
         try:
             with urllib.request.urlopen(req, timeout=timeout or self.timeout) as r:
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
-            raise FilesError(e.code, f"http_{e.code}", f"{route}: {e.reason}")
+            raise FilesError(e.code, f"http_{e.code}", self._scrub(f"{route}: {e.reason}", url, hidden))
         except NET_ERRORS as e:
-            raise FilesError(0, "unreachable", f"{route}: {getattr(e, 'reason', e)}")
+            raise FilesError(0, "unreachable", self._scrub(f"{route}: {type(e).__name__}: {getattr(e, 'reason', e)}", url, hidden))
+
+    @staticmethod
+    def _scrub(text, url, hidden):
+        for v in hidden:
+            text = scrub(text, v)
+        return scrub(text, url) if hidden else text
 
     def call(self, route, params=None, timeout=None, body=None):
         _, payload = self.raw(route, params, timeout, body)
@@ -192,6 +269,7 @@ class Files:
 
     def ren(self, path, newname):
         folder, name = split(path)
+        one_name(newname, "the new name")
         return self.call("ren.cgi", {"folder": folder, "src": name, "dst": newname})
 
     def attr(self, path, hidden=None, readonly=None):
@@ -225,13 +303,16 @@ class Files:
                             time.sleep(1.5)
                 if on_progress:
                     on_progress(min(len(data), (i + 1) * size), len(data))
-        except BaseException:
+            self.call("upload_end.cgi", {"token": tk})
+        except BaseException as e:
             try:
                 self.call("upload_cancel.cgi", {"token": tk})
-            except FilesError:
-                pass
+            except FilesError as ce:
+                if isinstance(e, FilesError):
+                    raise FilesError(e.status, e.code, f"{e.message}; then the cancel failed too ({ce}): "
+                                                       f"what {path} holds on the card is not known") from e
+                raise e  # an interrupt stays an interrupt; the failed cancel rides along as its context
             raise
-        self.call("upload_end.cgi", {"token": tk})
 
     def get(self, path, on_progress=None):
         folder, name = split(path)
@@ -266,7 +347,8 @@ class Files:
 
     def follow(self, status_route, done=("completed",), failed=("failed", "cancelled"), timeout=900, on_tick=None):
         deadline = time.time() + timeout
-        last = None
+        last = None  # the last state handed to on_tick
+        before = None  # the status of the poll before this one
         while time.time() < deadline:
             time.sleep(1.0)
             try:
@@ -283,8 +365,9 @@ class Files:
                 return d
             if st in failed:
                 raise FilesError(200, "failed", f"{status_route}: {d.get('error') or st}")
-            if st == "idle" and last is not None and last.get("status") not in (None, "idle"):
+            if st == "idle" and before not in (None, "idle"):
                 return d
+            before = st
         raise FilesError(0, "timeout", f"{status_route}: not finished after {timeout} s")
 
     def booster(self):
@@ -294,7 +377,9 @@ class Files:
 # ---------------------------------------------------------------- the floppy database
 
 def db_search(words, limit=40):
-    """Entries of the public floppy database whose name holds every word. One CSV per first character."""
+    """(url, hits, shard): entries of the public floppy database whose name holds every word, searched in the
+    database's one CSV for the first word's first character (it keeps one per first character). A name
+    filed under another character is not searched."""
     words = [w.lower() for w in words if w]
     if not words:
         raise ValueError("db needs at least one word")
@@ -313,7 +398,7 @@ def db_search(words, limit=40):
             hits.append({"name": f[0], "label": f[4], "path": f[5]})
             if len(hits) >= limit:
                 break
-    return url, hits
+    return url, hits, letter
 
 
 # ---------------------------------------------------------------- verbs
@@ -387,11 +472,24 @@ def main(argv):
     fm = Files(host)
     try:
         if verb == "db":
-            url, hits = db_search(rest)
+            url, hits, shard = db_search(rest)
             for h in hits:
                 emit("db_hit", **h)
-            emit("db", source=url, count=len(hits), words=rest)
+            emit("db", source=url, count=len(hits), words=rest, shard=shard,
+                 scope=f"only the database's list for {shard!r} (one list per first character) was searched "
+                       f"for names holding every word; names filed under another character were not searched")
             return 0
+        if verb in ("rm", "imgrm") and not flag(rest, "--yes"):
+            emit("error", error=f"{verb} deletes on the card with no backup; pass --yes to go ahead")
+            return 4
+        if verb == "fetch" and rest:
+            http_url(rest[0])
+        if verb == "ren" and len(rest) >= 2:  # these three are checked before the device is asked anything
+            one_name(rest[1], "the new name")
+        if verb == "imgren" and len(rest) >= 3:
+            one_name(rest[2], "the new name")
+        if verb == "mkst" and len(rest) >= 2:
+            one_name(rest[1], "the image name")
         version = need(fm)
         if version is None:
             return 2
@@ -422,7 +520,18 @@ def main(argv):
             if mk:
                 fm.mkdirs(folder)
             existed = fm.exists(rest[1]) is not None
-            fm.put(rest[1], data)
+            try:
+                fm.put(rest[1], data)
+            except FilesError as e:
+                # the upload broke (perhaps only its last answer was lost): say what the card lists now
+                try:
+                    seen, why = fm.exists(rest[1]), None
+                except FilesError as le:
+                    seen, why = None, str(le)
+                emit("error", error=str(e), status=e.status, code=e.code, remote=clean(rest[1]), expected_bytes=len(data),
+                     listed_size=seen["size"] if seen else None, listing_error=why,
+                     note="the card's copy is not verified: compare listed_size with expected_bytes, or put again")
+                return 2 if why and e.code == "unreachable" else 3  # 2 only when the listing could not reach it either
             seen = fm.exists(rest[1])
             ok = bool(seen) and seen["size"] == len(data)
             emit("transfer", direction="put", local=os.path.abspath(rest[0]), remote=clean(rest[1]), bytes=len(data),
@@ -432,7 +541,7 @@ def main(argv):
             fm.mkdirs(rest[0])
             emit("created", remote=clean(rest[0]))
             return 0
-        if verb == "rm" and rest:
+        if verb == "rm" and [x for x in rest if x != "--recursive"]:
             rec = flag(rest, "--recursive")
             fm.rm(rest[0], rec)
             emit("removed", remote=clean(rest[0]), recursive=rec)
@@ -489,7 +598,7 @@ def main(argv):
             fm.call("copy_reset.cgi")
             emit("copied", remote=clean(rest[0]), image=clean(rest[1]), status=d.get("status"))
             return 0
-        if verb == "imgrm" and len(rest) >= 2:
+        if verb == "imgrm" and len([x for x in rest if x != "--recursive"]) >= 2:
             rec = flag(rest, "--recursive")
             folder, name = split(rest[0])
             fm.call("img_del.cgi", {"folder": folder, "image": name, "srcPath": clean(rest[1]), "recursive": 1 if rec else 0})
@@ -535,13 +644,16 @@ def main(argv):
             emit("unzipped", remote=clean(rest[0]), to=clean(rest[1]), status=d.get("status"), entries=d.get("entriesDone"))
             return 0
         if verb in ("fetch", "dbget") and len(rest) >= 2:
-            url = rest[0] if verb == "fetch" else DB_BASE + "/" + rest[0].lstrip("/")
+            url = http_url(rest[0]) if verb == "fetch" else DB_BASE + "/" + rest[0].lstrip("/")
             if len(url) > 256:
                 emit("error", error="the device takes URLs of 256 characters at most")
                 return 4
-            fm.call("download.cgi", {"folder": clean(rest[1]), "url": url})
-            d = fm.follow("download_status.cgi", timeout=600)
-            emit("fetched", url=url, folder=clean(rest[1]), status=d.get("status"))
+            try:
+                fm.call("download.cgi", {"folder": clean(rest[1]), "url": url})
+                d = fm.follow("download_status.cgi", timeout=600)
+            except FilesError as e:  # the device's own error text may echo the URL
+                raise FilesError(e.status, e.code, scrub(e.message, url)) from None
+            emit("fetched", url=shown_url(url), folder=clean(rest[1]), status=d.get("status"))
             return 0
         if verb == "booster":
             d = fm.booster()

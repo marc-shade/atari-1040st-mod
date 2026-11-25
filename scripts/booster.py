@@ -15,18 +15,28 @@ powered-off ST: all read as 'offline'.
 Verbs (JSON Lines out, one {"ev": ...} per line):
   status                   one 'cartridge' event: mode devops | files | booster | offline, version, detail
   apps                     the apps installed on the card (Booster only), one 'app' event each
-  catalog                  the app catalog the device points at, one 'app' event each
+  catalog                  the app catalog the device points at, one 'app' event each; when that one
+                           does not answer (or the setting cannot be read) a 'log' line says so and
+                           which catalog served instead
   launch APP [--wait]      Booster only. APP is a uuid or an alias: devops, files, studio (= drives,
                            emulator: the Drives Emulator), dongle, rom, debug, mdnet. --wait then waits
-                           for the app: DevOps or the File Manager until it answers (up to 90 s), any
-                           other until Booster's page stops answering (up to 60 s).
+                           for the app: DevOps or the File Manager until it answers (up to 90 s,
+                           confirmed: true), any other until Booster's page has stayed away for three
+                           probes in a row (up to 60 s; confirmed: false, since such an app has no
+                           network side to confirm it by). Another manage app answering instead is an
+                           error.
   back [--wait]            File Manager only: return the cartridge to Booster (resets the ST).
   install APP              Booster only: send the app's catalog entry to Booster's downloader and
-                           follow /dlstat.shtml until it is installed.
-  update APP               the same with Booster's update flag (replaces the installed version).
+                           follow /dlstat.shtml until it is installed, then read Booster's app list back:
+                           the app must be listed, at the catalog's version. Refused for an app that is
+                           already installed (that is update). The events name the catalog used.
+  update APP --yes         the same with Booster's update flag (replaces the installed version); the
+                           app must be installed already.
   delete APP --yes         Booster only: remove an installed app from the card.
   info                     Booster only: system info (SD card, SSID, IP, MAC, signal), device and
-                           network settings, whether Booster offers a newer firmware.
+                           network settings, whether Booster offers a newer firmware. A setting whose
+                           name looks secret (PASS, PSK, SECRET, TOKEN, CREDENTIAL, KEY) reads
+                           "(set, not shown)", and URLs lose any user, password or query.
   wifi                     Booster only: the networks Booster's last scan saw.
   set KEY VALUE --yes      Booster only: change one device setting. Allowed: HOSTNAME,
                            SD_BAUD_RATE_KB (1000..24000), WIFI_COUNTRY (2 letters or XX),
@@ -74,6 +84,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card as cardmod  # noqa: E402  (same scripts folder: mode detection shared with the card layer)
+from files import scrub, shown_url, why  # noqa: E402  (URLs and error text for output, without secrets)
 
 DEFAULT_HOST = os.environ.get("SIDECART_HOST") or "sidecart.local"
 CATALOGS = ["https://md-store.sidecartridge.com/atari-st/apps.json", "https://atarist.sidecartridge.com/apps.json"]
@@ -100,6 +111,8 @@ ALIASES = {
     "mdnet": ("6952d09f-2fbf-41f0-90d6-bfc89d293c7e", "MD/Net"),
 }
 NAMES = {uuid: name for uuid, name in ALIASES.values()}
+SECRET = re.compile(r"PASS|PSK|SECRET|TOKEN|CREDENTIAL|(?:^|_)KEY(?:$|_)", re.I)
+GONE_POLLS = 3  # probes in a row with Booster away before a launch of an app with no network side is taken
 UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
@@ -111,8 +124,24 @@ def emit(ev, **fields):
 
 
 def get(url, timeout):
-    """(status, body bytes) or raises OSError / HTTPException / URLError."""
-    req = urllib.request.Request(url, headers={"User-Agent": "atari-1040st/1.0"})
+    """(status, body bytes) or raises OSError / HTTPException / URLError. A user and password in the URL go
+    as HTTP Basic auth, never in the request line (http.client would echo them in its errors); the
+    fragment is dropped; the query is sent as given, since a catalog may need it."""
+    headers = {"User-Agent": "atari-1040st/1.0"}
+    u = urllib.parse.urlsplit(url)
+    if "@" in u.netloc:
+        try:
+            port = u.port
+        except ValueError:
+            raise OSError(f"the URL {shown_url(url)} has a port that is not a number") from None
+        cred = f"{urllib.parse.unquote(u.username or '')}:{urllib.parse.unquote(u.password or '')}"
+        headers["Authorization"] = "Basic " + base64.b64encode(cred.encode()).decode()
+        host = u.hostname or ""
+        host = f"[{host}]" if ":" in host else host
+        url = urllib.parse.urlunsplit((u.scheme, host + (f":{port}" if port else ""), u.path, u.query, ""))
+    elif u.fragment:
+        url = urllib.parse.urlunsplit((u.scheme, u.netloc, u.path, u.query, ""))
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.status, r.read()
 
@@ -164,24 +193,31 @@ def app_json(body):
         return None
 
 
-def cmd_apps(host):
-    if require_booster(host) is None:
-        return 2
+def installed_apps(host):
+    """The apps Booster lists as installed, one dict each; raises what get raises."""
     found = []
     url = f"http://{host}/mngr_fsfirst.cgi"
     for _ in range(64):
-        try:
-            _, b = get(url, 10)
-        except NET_ERRORS as e:
-            emit("error", error=f"listing apps: {e}")
-            return 3
+        _, b = get(url, 10)
         d = app_json(b)
         if not d or not d.get("uuid"):
             break
         found.append(d)
+        url = f"http://{host}/mngr_fsnext.cgi"
+    return found
+
+
+def cmd_apps(host):
+    if require_booster(host) is None:
+        return 2
+    try:
+        found = installed_apps(host)
+    except NET_ERRORS as e:
+        emit("error", error=f"listing apps: {e}")
+        return 3
+    for d in found:
         emit("app", uuid=d.get("uuid"), name=d.get("name"), version=d.get("version"), installed=True,
              known_as=NAMES.get(d.get("uuid")))
-        url = f"http://{host}/mngr_fsnext.cgi"
     emit("apps", host=host, count=len(found))
     return 0
 
@@ -194,40 +230,52 @@ def device_params(host, page):
 
 
 def catalog(host=None):
-    """(apps, url): the catalog the device points at when Booster answers, else the public ones."""
+    """(apps, url, notes): the catalog the device points at when Booster answers, else the public ones.
+    notes are what the caller must tell: the device's setting unreadable, a catalog that did not answer
+    and which one served instead. Nothing falls back silently."""
     urls = list(CATALOGS)
+    notes = []
     if host:
         try:
             own = device_params(host, "deviceconf").get("APPS_CATALOG_URL") or ""
-            if own.startswith("http") and own not in urls:
-                urls.insert(0, own)
-            elif own in urls:
+        except (ValueError, *NET_ERRORS) as e:
+            own = ""
+            notes.append(f"the device's catalog setting could not be read ({e}); asking the public catalogs")
+        if own.startswith("http"):
+            if own in urls:
                 urls.remove(own)
-                urls.insert(0, own)
-        except (ValueError, *NET_ERRORS):
-            pass
-    last = None
+            urls.insert(0, own)
+        elif own:
+            notes.append("the device's catalog setting is not an http URL; asking the public catalogs")
+    last, failed = None, []
     for url in urls:
         try:
             _, b = get(url, 30)
             apps = json.loads(b)
-            return (apps if isinstance(apps, list) else apps.get("apps", [])), url
-        except (ValueError, *NET_ERRORS) as e:
-            last = e
+            apps = apps if isinstance(apps, list) else apps.get("apps", [])
+        except (ValueError, AttributeError, *NET_ERRORS) as e:
+            last = why(e, url)
+            failed.append(f"{shown_url(url)} ({last})")
+            continue
+        if failed:
+            notes.append(f"catalog {'; '.join(failed)} did not answer; the apps come from {shown_url(url)} instead")
+        return apps, url, notes
     raise OSError(f"no catalog answered ({last})")
 
 
 def cmd_catalog(host):
     mode, _, _ = probe(host)
     try:
-        apps, url = catalog(host if mode == "booster" else None)
+        apps, url, notes = catalog(host if mode == "booster" else None)
     except NET_ERRORS as e:
         emit("error", error=f"catalog: {e}")
         return 2
+    for text in notes:
+        emit("log", text=text)
     for d in apps:
         emit("app", uuid=d.get("uuid"), name=d.get("name"), version=d.get("version"), installed=None,
              known_as=NAMES.get(d.get("uuid")), description=(d.get("description") or "")[:200] or None)
-    emit("apps", host=url, count=len(apps))
+    emit("apps", host=shown_url(url), count=len(apps))
     return 0
 
 
@@ -271,37 +319,66 @@ def cmd_launch(host, arg, wait):
             mode, version, extra = probe(host, 2.5)
             if mode == want:
                 emit("cartridge", host=host, mode=mode, version=version, detail=cardmod.DETAIL[mode],
-                     uptime_s=extra.get("uptime_s"))
+                     uptime_s=extra.get("uptime_s"), confirmed=True)
                 return 0
         emit("error", error=f"{name} did not answer within 90 s of the launch")
         return 6
+    # An app with no network side cannot be seen to start: what can be seen is Booster's page staying away
+    # (a single missed probe is not that), and no manage app answering in its place.
     deadline = time.time() + 60
+    gone = 0
     while time.time() < deadline:
         time.sleep(2)
         mode, _, _ = probe(host, 2.5)
-        if mode != "booster":
-            emit("cartridge", host=host, mode=mode, version=None,
-                 detail=f"{name} launched: Booster's page went away" + (", nothing answers on the network now" if mode == "offline" else ""))
+        if mode in ("devops", "files"):
+            emit("error", error=f"{mode} answers after the launch of {name}: that is not the app asked for", mode=mode)
+            return 3
+        gone = gone + 1 if mode != "booster" else 0
+        if gone >= GONE_POLLS:
+            emit("cartridge", host=host, mode=mode, version=None, confirmed=False,
+                 detail=f"Booster's page went away after the launch of {name} and stayed away; {name} has no "
+                        f"network side, so that it runs cannot be confirmed from here (look at the ST)")
             return 0
-    emit("error", error=f"Booster's page is still answering 60 s after launching {name}")
+    emit("error", error=f"Booster's page did not stay away within 60 s of launching {name}")
     return 6
 
 
-def cmd_install(host, arg, update=False):
+def bare(version):
+    """A version for comparison: 'v1.2.0 ' and '1.2.0' are the same."""
+    return str(version or "").strip().lstrip("vV")
+
+
+def cmd_install(host, arg, update=False, yes=False):
     uuid, name = resolve_app(arg)
     if not uuid:
         emit("error", error=f"{arg!r} is neither a uuid nor one of {', '.join(sorted(ALIASES))}")
         return 4
+    if update and not yes:
+        emit("error", error=f"update replaces the installed {name} with the catalog's version; pass --yes to go ahead")
+        return 4
     if require_booster(host) is None:
         return 2
     try:
-        apps, url = catalog(host)
+        had = next((x for x in installed_apps(host) if x.get("uuid") == uuid), None)
+    except NET_ERRORS as e:
+        emit("error", error=f"listing apps, to see whether {name} is installed: {e}")
+        return 3
+    if had and not update:
+        emit("error", error=f"{name} is already installed ({had.get('version')}); `update {arg} --yes` replaces it")
+        return 4
+    if update and not had:
+        emit("error", error=f"{name} is not installed, so there is nothing to update; `install {arg}` installs it")
+        return 4
+    try:
+        apps, url, notes = catalog(host)
         entry = next((x for x in apps if x.get("uuid") == uuid), None)
     except NET_ERRORS as e:
         emit("error", error=f"catalog: {e}")
         return 2
+    for text in notes:
+        emit("log", text=text)
     if not entry:
-        emit("error", error=f"{uuid} is not in {url}")
+        emit("error", error=f"{uuid} is not in {shown_url(url)}")
         return 4
     # the same payload the Apps page builds: client-only fields dropped to keep the URL short
     for k in ("previous_versions", "allVersions", "selectedVersion", "installedVersion"):
@@ -313,7 +390,8 @@ def cmd_install(host, arg, update=False):
     except NET_ERRORS as e:
         emit("error", error=f"download request: {e}")
         return 3
-    emit("install", uuid=uuid, name=entry.get("name") or name, version=entry.get("version"), status=status, update=update)
+    emit("install", uuid=uuid, name=entry.get("name") or name, version=entry.get("version"), status=status, update=update,
+         catalog=shown_url(url), replaces=had.get("version") if had else None)
     deadline = time.time() + 600
     last = None
     while time.time() < deadline:
@@ -327,7 +405,21 @@ def cmd_install(host, arg, update=False):
             emit("install_progress", phase=d.get("ph"), pct=d.get("pct"), rx=d.get("rx"), total=d.get("tot"))
             last = state
         if d.get("ph") == 5:
-            emit("installed", uuid=uuid, name=entry.get("name") or name, version=entry.get("version"))
+            # phase 5 is Booster's one download slot, not this app: the app list says what is on the card
+            try:
+                now = next((x for x in installed_apps(host) if x.get("uuid") == uuid), None)
+            except NET_ERRORS as e:
+                emit("error", error=f"Booster reports the install done, but its app list could not be read back: {e}")
+                return 3
+            if not now:
+                emit("error", error=f"Booster reports the install done, but {uuid} is not in its app list")
+                return 3
+            if bare(now.get("version")) != bare(entry.get("version")):
+                emit("error", error=f"Booster reports the install done, but lists {name} at {now.get('version')}, "
+                                    f"not the catalog's {entry.get('version')}")
+                return 3
+            emit("installed", uuid=uuid, name=entry.get("name") or name, version=entry.get("version"),
+                 installed_version=now.get("version"), catalog=shown_url(url), update=update)
             return 0
         if d.get("ph") == 6:
             emit("error", error=f"install failed: {d.get('err')} {d.get('msg')}")
@@ -389,6 +481,21 @@ def cmd_delete(host, arg, yes):
     return 0 if status == 200 else 3
 
 
+def redact(d):
+    """A copy of a settings map fit for output: a secret-looking name's value is not shown, URLs lose any
+    user, password, query or fragment. Nested maps are treated the same way."""
+    out = {}
+    for k, v in d.items():
+        if isinstance(v, dict):
+            v = redact(v)
+        elif SECRET.search(str(k)) and v not in ("", None):
+            v = "(set, not shown)"
+        elif isinstance(v, str) and re.match(r"(?i)^[a-z][a-z0-9+.-]*://", v) and ("@" in v or "?" in v or "#" in v):
+            v = shown_url(v)
+        out[k] = v
+    return out
+
+
 def cmd_info(host):
     version = require_booster(host)
     if version is None:
@@ -412,7 +519,7 @@ def cmd_info(host):
     except NET_ERRORS:
         info["newer_firmware_offered"] = None
     info["settable"] = {k: v[2] for k, v in SETTABLE.items()}
-    emit("device", **info)
+    emit("device", **redact(info))
     return 0
 
 
@@ -507,8 +614,8 @@ def main(argv):
         return cmd_catalog(host)
     if verb == "back":
         return cmd_back(host, "--wait" in rest)
-    if verb == "update" and rest:
-        return cmd_install(host, rest[0], update=True)
+    if verb == "update" and [x for x in rest if x != "--yes"]:
+        return cmd_install(host, [x for x in rest if x != "--yes"][0], update=True, yes="--yes" in rest)
     if verb == "delete" and rest:
         return cmd_delete(host, rest[0], "--yes" in rest)
     if verb == "info":
