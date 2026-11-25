@@ -17,7 +17,8 @@ Usage:
                                               a 'tree' summary last
   sidecart.py get REMOTE LOCAL                download a file from the card
   sidecart.py put LOCAL REMOTE [--overwrite]  upload (4 MB cap, FAT 8.3 names)
-  sidecart.py rm REMOTE | mkdir REMOTE | rmdir REMOTE (empty folder) | mv FROM TO | mvdir FROM TO
+  sidecart.py rm REMOTE --yes | rmdir REMOTE --yes (empty folder)   delete with no backup (refused without --yes)
+  sidecart.py mkdir REMOTE | mv FROM TO | mvdir FROM TO
   sidecart.py remove REMOTE --backup DIR [--known LOCAL]
         delete a file or a whole folder the careful way: every file is downloaded into DIR
         first and its size checked against the listing (--known LOCAL: a single file is also
@@ -33,7 +34,7 @@ Usage:
         On TOS 1.00/1.02 the GEMDRIVE loader's final Pexec(6) returns -32 without
         running the program and leaks the TPA, so the NEXT run bombs (md-devops v1.1.0).
   sidecart.py load PATH [CMDLINE...] | unload | meminfo
-  sidecart.py reset                           reset the ST from the VBL hook (md-devops calls it a cold reset;
+  sidecart.py reset --yes                     reset the ST from the VBL hook (md-devops calls it a cold reset;
                                               works when a program has bombed)
   sidecart.py cd PATH                         change the runner's working folder (Dsetpath)
   sidecart.py res low|med                     switch the ST's screen resolution (colour monitors only)
@@ -1107,6 +1108,15 @@ def main(argv):
         print(__doc__)
         return 4
     verb, rest = args[0], args[1:]
+    if verb in ("rm", "rmdir", "reset"):
+        # these delete with no backup or reset the ST: refused here, before the cartridge is asked anything
+        yes = "--yes" in rest
+        rest = [x for x in rest if x != "--yes"]
+        if not yes and (rest or verb == "reset"):
+            what = {"rm": "deletes that file on the card with no backup", "rmdir": "deletes that folder on the card",
+                    "reset": "cold-resets the Atari: whatever runs on it is lost"}[verb]
+            emit("error", where=verb, error=f"{verb} {what}; pass --yes to go ahead")
+            return 4
     c = Client(host)
     try:
         if verb in ("status", "ping"):

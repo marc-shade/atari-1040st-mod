@@ -147,5 +147,56 @@ class StwriteGateTest(unittest.TestCase):
         self.assertIsNone(sidecart.start_gate("/TOOLS/STWRITEX.TOS"))
 
 
+def run_main(argv):
+    import io, contextlib, json
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = sidecart.main(["sidecart.py", *argv])
+    return rc, [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+
+
+class Recorder:
+    """A Client that records the destructive calls and answers them as md-devops does."""
+    def __init__(self, host):
+        self.host, self.calls = host, []
+
+    def rm(self, rel):
+        self.calls.append(("rm", rel))
+        return 200, {}
+
+    def rmdir(self, rel):
+        self.calls.append(("rmdir", rel))
+        return 200, {}
+
+    def reset(self):
+        self.calls.append(("reset",))
+        return 202, {"ok": True}
+
+
+class ConfirmTest(unittest.TestCase):
+    """rm, rmdir and reset delete with no backup or reset the ST: the worker refuses them without --yes (G03)."""
+
+    def test_rm_rmdir_and_reset_refuse_without_yes_and_contact_nothing(self):
+        for argv in (["rm", "/STUDIO.INF"], ["rmdir", "/OLD"], ["reset"]):
+            with mock.patch.object(sidecart, "Client", NoDevice):
+                rc, evs = run_main(argv)
+            self.assertEqual(rc, 4, argv)
+            self.assertIn("--yes", evs[-1]["error"])
+
+    def test_with_yes_they_run(self):
+        made = []
+
+        def client(host):
+            made.append(Recorder(host))
+            return made[-1]
+
+        for argv, call in ((["rm", "/STUDIO.INF", "--yes"], ("rm", "/STUDIO.INF")), (["rmdir", "--yes", "/OLD"], ("rmdir", "/OLD")),
+                           (["reset", "--yes"], ("reset",))):
+            with mock.patch.object(sidecart, "Client", client):
+                rc, evs = run_main(argv)
+            self.assertEqual(rc, 0, (argv, evs))
+            self.assertEqual(made[-1].calls, [call])
+
+
 if __name__ == "__main__":
     unittest.main()

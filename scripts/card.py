@@ -14,7 +14,8 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   detect                     one 'cartridge' event: mode devops | files | booster | offline
   status                     the manage app, its version, the volume when the app reports one
   ls [PATH] | tree [PATH]
-  get REMOTE LOCAL | put LOCAL REMOTE [--mkdirs] | mkdir PATH | rm PATH | rmdir PATH | mv FROM TO
+  get REMOTE LOCAL | put LOCAL REMOTE [--mkdirs] | mkdir PATH | mv FROM TO
+  rm PATH --yes | rmdir PATH --yes   delete a file / an empty folder with no backup (refused without --yes)
   remove PATH --backup DIR   delete a file or folder the careful way: every file is downloaded into
                              DIR and compared in size with the listing before anything is deleted
   sync LOCALDIR REMOTEDIR [--dry]   upload a host folder (names mapped to upper-case 8.3), skipping
@@ -401,6 +402,15 @@ def main(argv):
         print(__doc__)
         return 4
     verb, rest = args[0], args[1:]
+    if verb in ("rm", "rmdir"):
+        # these delete with no backup: refused here, before the cartridge is asked anything, unless --yes is given
+        yes = "--yes" in rest
+        rest = [x for x in rest if x != "--yes"]
+        if rest and not yes:
+            what = "that file" if verb == "rm" else "that folder"
+            emit("error", error=f"{verb} deletes {what} on the card with no backup; pass --yes to go ahead "
+                                f"(remove PATH --backup DIR keeps a copy first)")
+            return 4
     try:
         if verb == "detect":
             mode, version, extra = detect(host)
