@@ -17,7 +17,8 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   menu push                   upload the master list to /STUDIO.INF and fetch it back to confirm
   menu pull                   the reverse: the card's list replaces the master (a .bak copy is kept)
   build                       run mkstudio.sh, then upload STUDIO.ST (/FLOPPIES), STUDIO.PRG (/TOOLS) and
-                              STUDIO.INF (/), each fetched back and compared
+                              STUDIO.INF (/) as STUDIO.NEW beside each, each fetched back and compared; only
+                              when all three are there do they replace the live files (delete, then rename)
   verify [--fix]              the music library against the card: hands over to library.py verify
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 Paths, under $ATARI_HOME (else ~/atari-st): build/studio/STUDIO.INF (master list), floppies/STUDIO.ST,
@@ -28,7 +29,10 @@ arguments; 5 a build or verify run failed.
 
 Gaps / not covered: the parser follows STUDIO.PRG's rules (studio.c parse) but was checked against
 its C only by reading; nothing here restarts the ST (the card's new list is read at the next boot
-or menu return); whether a menu entry's program starts on the real 1040ST is not known here.
+or menu return); whether a menu entry's program starts on the real 1040ST is not known here. The card
+has no way to replace three files at once: build keeps the live set whole through the uploads, but an
+interruption during the final delete-and-rename steps (seconds) can still leave it mixed, with the new
+copy of each file not yet in place left as STUDIO.NEW in its folder.
 """
 import json
 import os
@@ -187,14 +191,15 @@ def cmd_menu_edit(sub, args):
     return 0
 
 
-def put_and_check(c, local, remote):
-    """Upload local to remote (overwrite), fetch it back, compare. Emits one 'transfer' event."""
+def put_and_check(c, local, remote, final=None):
+    """Upload local to remote (overwrite), fetch it back, compare. Emits one 'transfer' event.
+    final: the live name a staged upload is for (the event then names both)."""
     with open(local, "rb") as f:
         data = f.read()
     c.put(remote, data, overwrite=True)
     back = c.get(remote)
-    emit("transfer", direction="put", local=os.path.abspath(local), remote=remote, bytes=len(data), via=c.mode,
-         verified=(back == data))
+    emit("transfer", direction="put", local=os.path.abspath(local), remote=final or remote, bytes=len(data), via=c.mode,
+         verified=(back == data), **({"staged": remote} if final else {}))
     return back == data
 
 
@@ -211,8 +216,12 @@ def cmd_menu_push(c):
 
 def cmd_menu_pull(c):
     data = fetch_card(c)
+    bak = INF_LOCAL + ".bak"
+    if os.path.islink(bak) or os.path.islink(INF_LOCAL):
+        emit("error", error=f"{bak if os.path.islink(bak) else INF_LOCAL} is a symbolic link; not writing through it")
+        return 4
     if os.path.exists(INF_LOCAL):
-        shutil.copy2(INF_LOCAL, INF_LOCAL + ".bak")
+        shutil.copy2(INF_LOCAL, bak)
     with open(INF_LOCAL, "wb") as f:
         f.write(data)
     wait, entries, _ = parse(data.decode("latin-1"))
@@ -233,16 +242,58 @@ def cmd_build(c):
     if r.returncode != 0:
         emit("error", error=f"mkstudio.sh exited {r.returncode}")
         return 5
-    all_ok = True
-    for local, remote in ((IMAGE_LOCAL, IMAGE_REMOTE), (PRG_LOCAL, PRG_REMOTE), (INF_LOCAL, INF_REMOTE)):
+    files = ((IMAGE_LOCAL, IMAGE_REMOTE), (PRG_LOCAL, PRG_REMOTE), (INF_LOCAL, INF_REMOTE))
+    for local, _ in files:
         if not os.path.exists(local):
             emit("error", error=f"{local} is missing after the build")
             return 5
-        all_ok = put_and_check(c, local, remote) and all_ok
+    # Stage all three beside the live files first, so a failed or interrupted upload leaves the live set whole.
+    staged = []
+    for local, remote in files:
+        tmp = staged_name(remote)
+        try:
+            ok = put_and_check(c, local, tmp, final=remote)
+        except CardError as e:
+            emit("error", error=f"{tmp}: {e}; the live files are unchanged")
+            ok = False
+        staged.append((tmp, remote, os.path.getsize(local)))
+        if not ok:
+            drop_staged(c, staged)
+            emit("build", image=IMAGE_LOCAL, remote=IMAGE_REMOTE, verified=False, live_changed=False)
+            return 3
+    all_ok = True
+    for tmp, remote, size in staged:
+        try:
+            if c.stat(remote):
+                c.rm(remote)
+            c.mv(tmp, remote)
+        except CardError as e:
+            emit("error", error=f"{remote}: {e}; its new copy is {tmp} on the card, and the live set may be mixed")
+            emit("build", image=IMAGE_LOCAL, remote=IMAGE_REMOTE, verified=False, live_changed=True)
+            return 3
+        st = c.stat(remote)
+        placed = bool(st) and st["size"] == size
+        emit("log", text=f"{remote}: {'replaced' if placed else 'NOT in place'} ({size} bytes)")
+        all_ok = all_ok and placed
     wait, entries, _ = parse(load_text(INF_LOCAL))
     menu_event(wait, entries, card_same=all_ok, source="built")
-    emit("build", image=IMAGE_LOCAL, remote=IMAGE_REMOTE, verified=all_ok)
+    emit("build", image=IMAGE_LOCAL, remote=IMAGE_REMOTE, verified=all_ok, live_changed=True)
     return 0 if all_ok else 3
+
+
+def staged_name(remote):
+    """/FLOPPIES/STUDIO.ST -> /FLOPPIES/STUDIO.NEW: the upload's name until all three are on the card."""
+    folder, name = remote.rsplit("/", 1)
+    return f"{folder}/{name.rsplit('.', 1)[0]}.NEW"
+
+
+def drop_staged(c, staged):
+    for tmp, _, _ in staged:
+        try:
+            if c.stat(tmp):
+                c.rm(tmp)
+        except CardError as e:
+            emit("log", text=f"{tmp} left on the card: {e}")
 
 
 def cmd_verify(host, fix):

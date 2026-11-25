@@ -350,7 +350,7 @@ export const SPECS: Spec[] = [
   { group: 'menu', verb: 'wait', usage: 'SECONDS', help: 'the countdown before entry 1 starts by itself (0 = none)', pos: ['seconds'], need: ['seconds'] },
   { group: 'menu', verb: 'push', usage: '', help: 'upload the list to /STUDIO.INF and read it back (the ST reads it at the next boot or menu return)' },
   { group: 'menu', verb: 'pull', usage: '', help: 'replace the list on this host with the card\'s copy (the old one is kept as .bak)' },
-  { group: 'studio', verb: 'build', usage: '', help: 'rebuild STUDIO.ST (mkstudio.sh) and push STUDIO.ST, STUDIO.PRG and STUDIO.INF, each read back', plan: (() => ({ script: 'studio.py', args: ['build'], slow: 'studio build' })) },
+  { group: 'studio', verb: 'build', usage: '', help: 'rebuild STUDIO.ST (mkstudio.sh) and push STUDIO.ST, STUDIO.PRG and STUDIO.INF: each is uploaded beside the live file and read back, and only then are all three put in place', plan: (() => ({ script: 'studio.py', args: ['build'], slow: 'studio build' })) },
   { group: 'studio', verb: 'start', usage: '', help: 'studio mode: Booster launches the Drives Emulator (then power-cycle the ST)' },
 
   // ---- the library

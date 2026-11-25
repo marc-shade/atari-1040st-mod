@@ -12,10 +12,13 @@ manifest.tsv keeps the download URL and the page the licence wording was read on
 Verbs (JSON Lines out, one {"ev": ...} per line):
   status                      local only: one 'title' event per title, then a 'shelf' summary by category
   programs [CAT/]DIR          the programs of one title as D: paths, ready for a menu entry
-  verify [--fix] [--cat C] [--title DIR]
+  verify [--fix] [--bytes] [--cat C] [--title DIR]
                               compare the library with the card (name and size; a folder the device
-                              cannot list is checked by downloading each file). --fix uploads what is
-                              missing or differs. 'log' lines, then one 'library' summary.
+                              cannot list is checked by downloading each file; --bytes downloads every
+                              file whose size matches and compares its content). --fix uploads what is
+                              missing or differs, reads each upload back, then lists those folders
+                              again before judging. An unknown category, or nothing to check, is an
+                              error, never COMPLETE. 'log' lines, then one 'library' summary.
   intake DIR8 CATEGORY [--from STAGING] [--strip] [--skip GLOB]... [--sub ARCHIVE=FOLDER]...
                               unpack a staged title (STAGING/DIR8/*.zip + SOURCE.txt) into the library.
                               --strip drops a single top folder of each archive; --sub sends one
@@ -25,11 +28,14 @@ $ATARI_HOME/software (ATARI_HOME defaults to ~/atari-st). Staging: $ATARI_STAGIN
 Exit: 0 ok / complete; 1 differences remain; 2 no manage app answering; 3 the device refused; 4 bad arguments;
 5 no library folder on this host.
 
-Gaps / not covered: "on the card" is proven by name and size, by bytes only for folders checked by
-download and for files uploaded by --fix in File Manager mode (read back). Extras on the card are
-reported, never deleted. Nothing here runs a title; whether a program starts on the 1040ST is not
-this script's knowledge. intake trusts nothing in an archive: paths are rebuilt component by
-component, and nothing from it is executed.
+Gaps / not covered: without --bytes, "on the card" is proven by name and size (the summary's by_size),
+by bytes only for folders checked by download, for files uploaded by --fix (read back) and, with
+--bytes, for every listed file (by_bytes). Extras on the card are reported, never deleted. Nothing here
+runs a title; whether a program starts on the 1040ST is not this script's knowledge. intake trusts
+nothing in an archive: paths are rebuilt component by component, and nothing from it is executed; it
+refuses a symbolic link in the staged folder or in the title's folder, and a --sub folder that leaves
+the title. The 7z fallback unpacks into a scratch folder first; what 7z itself does with links inside
+an archive is 7z's own check.
 """
 import fnmatch
 import json
@@ -186,8 +192,13 @@ def cmd_programs(spec):
 
 # ---------------------------------------------------------------- verify
 
-def cmd_verify(host, fix, only_cat, only_title, report):
+def cmd_verify(host, fix, only_cat, only_title, report, deep=False):
     exp = expected(only_cat, only_title)
+    if not exp:
+        emit("log", text=f"library: nothing to verify in {only_title or only_cat or ROOT}")
+        emit("library", host=host, fix=fix, exit=5, complete=False, files=0, titles=0, report=None,
+             scope=only_title or only_cat or "all", error="the library holds no files to verify here")
+        return 5
     titles = len({tuple(p.split("/")[2:4]) for p in exp if p.startswith("/SOFTWARE/")}) + (1 if any(p.startswith("/CUBLITE/") for p in exp) else 0)
     lines = []
 
@@ -218,13 +229,31 @@ def cmd_verify(host, fix, only_cat, only_title, report):
     def hidden(p):
         return any(p.startswith(u + "/") for u in unlistable)
 
+    def same_bytes(p, lp):
+        """True / False, or None when the card would not give the file."""
+        try:
+            with open(lp, "rb") as fh:
+                return c.get(p) == fh.read()
+        except CardError:
+            return None
+
     def compare():
-        missing, wrong, by_download = [], [], 0
+        missing, wrong, by_download, by_size, by_bytes = [], [], 0, 0, 0
         for p in sorted(exp):
             lp, size = exp[p]
             if p in have:
                 if have[p] != size:
                     wrong.append(p)
+                elif not deep:
+                    by_size += 1
+                else:
+                    same = same_bytes(p, lp)
+                    if same is None:
+                        missing.append(p)
+                    elif not same:
+                        wrong.append(p)
+                    else:
+                        by_bytes += 1
             elif hidden(p):
                 try:
                     with open(lp, "rb") as fh:
@@ -239,9 +268,9 @@ def cmd_verify(host, fix, only_cat, only_title, report):
                     by_download += 1
             else:
                 missing.append(p)
-        return missing, wrong, by_download
+        return missing, wrong, by_download, by_size, by_bytes
 
-    missing, wrong, by_download = compare()
+    missing, wrong, by_download, by_size, by_bytes = compare()
     extra = sorted(p for p in have if p not in exp) if not (only_cat or only_title) else []
     say(f"verified by download: {by_download}")
     say(f"missing on card: {len(missing)}")
@@ -254,7 +283,7 @@ def cmd_verify(host, fix, only_cat, only_title, report):
     fixed_ok = fixed_failed = None
     if fix and (missing or wrong):
         fixed_ok = fixed_failed = 0
-        made = set()
+        made, touched = set(), set()
         todo = missing + wrong
         for i, p in enumerate(todo):
             lp, size = exp[p]
@@ -273,9 +302,9 @@ def cmd_verify(host, fix, only_cat, only_title, report):
                         time.sleep(2)
                 if err:
                     raise err
-                if c.mode == "files" and c.get(p) != data:
+                touched.add(p.rsplit("/", 1)[0])
+                if c.get(p) != data:
                     raise CardError(0, "readback", "read back differs")
-                have[p] = size
                 fixed_ok += 1
             except (CardError, OSError) as e:
                 fixed_failed += 1
@@ -283,7 +312,16 @@ def cmd_verify(host, fix, only_cat, only_title, report):
             if (i + 1) % 25 == 0 or i + 1 == len(todo):
                 emit("log", text=f"uploading: {i + 1} of {len(todo)} ({fixed_failed} failed)")
         say(f"fix: {fixed_ok} uploaded, {fixed_failed} failed")
-        missing, wrong, more = compare()
+        # judge the repair from what the card lists now, not from what was meant to land
+        for folder in sorted(touched):
+            if hidden(folder + "/x"):
+                continue
+            for q in [q for q in have if q.rsplit("/", 1)[0] == folder]:
+                del have[q]
+            for e in c.ls(folder):
+                if not e["is_dir"]:
+                    have[folder + "/" + e["name"]] = e["size"]
+        missing, wrong, more, by_size, by_bytes = compare()
         by_download += more
         say(f"after fix: missing {len(missing)}, mismatched {len(wrong)}")
     complete = not missing and not wrong
@@ -296,7 +334,8 @@ def cmd_verify(host, fix, only_cat, only_title, report):
             say(f"report not written: {e}")
             report = None
     emit("library", host=host, fix=fix, exit=code, complete=complete, report=report, mode=c.mode, files=len(exp), titles=titles,
-         listed=len(have), unlistable=len(unlistable), by_download=by_download, missing=len(missing), mismatched=len(wrong),
+         listed=len(have), unlistable=len(unlistable), by_download=by_download, by_size=by_size, by_bytes=by_bytes,
+         missing=len(missing), mismatched=len(wrong),
          extra=len(extra), fixed_ok=fixed_ok, fixed_failed=fixed_failed, scope=only_title or only_cat or "all")
     return code
 
@@ -351,10 +390,22 @@ def unpack(archive, dest, strip, skips):
             continue
         out = os.path.join(dest, *parts[drop:])
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        with open(out, "wb") as f:
-            f.write(data)
+        write_file(out, data)
         written += 1
     return written, skipped
+
+
+def write_file(path, data):
+    """Create or replace one file, never through a symbolic link at that name."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
+def copy_file(src, dst):
+    with open(src, "rb") as f:
+        write_file(dst, f.read())
+    shutil.copystat(src, dst, follow_symlinks=False)
 
 
 def cmd_intake(dir8, cat, staging, strip, skips, subs):
@@ -368,25 +419,40 @@ def cmd_intake(dir8, cat, staging, strip, skips, subs):
         return 4
     home = os.path.join(ROOT, cat, dir8)
     files = os.path.join(home, "files")
-    if os.path.exists(files):
+    if os.path.lexists(files):
         emit("error", error=f"{files} exists already; remove it first if the title is to be unpacked again")
+        return 4
+    sub_parts = {}
+    for archive, folder in subs.items():
+        parts = safe_parts(folder)
+        if not parts:
+            emit("error", error=f"--sub {archive}={folder}: the folder must stay inside the title (no '..', not empty)")
+            return 4
+        sub_parts[archive] = parts
+    staged = sorted(os.listdir(src))
+    links = [n for n in staged if os.path.islink(os.path.join(src, n))]
+    links += [os.path.join(home, n) for n in staged if os.path.islink(os.path.join(home, n))]
+    links += [home] if os.path.islink(home) else []
+    if links:
+        emit("error", error=f"{', '.join(links)}: a symbolic link; intake copies only plain files and never writes through a link")
         return 4
     os.makedirs(files)
     total = 0
-    for name in sorted(os.listdir(src)):
+    for name in staged:
         lp = os.path.join(src, name)
         if not os.path.isfile(lp):
             continue
-        shutil.copy2(lp, os.path.join(home, name))
+        copy_file(lp, os.path.join(home, name))
         if name.lower().endswith(".zip"):
-            sub = subs.get(name) or subs.get(name.lower())
-            dest = os.path.join(files, sub) if sub else files
+            parts = sub_parts.get(name) or sub_parts.get(name.lower())
+            sub = "/".join(parts) if parts else None
+            dest = os.path.join(files, *parts) if parts else files
             os.makedirs(dest, exist_ok=True)
             w, s = unpack(lp, dest, strip, skips)
             total += w
             emit("log", text=f"{name}: {w} files unpacked{f' into {sub}' if sub else ''}, {s} left out")
         elif name != "SOURCE.txt":
-            shutil.copy2(lp, os.path.join(files, name))
+            copy_file(lp, os.path.join(files, name))
             total += 1
     tree = cardmod.local_tree(files, f"/SOFTWARE/{cat}/{dir8}")  # raises on an 8.3 clash
     longest = max((len(p) for p in tree), default=0)
@@ -428,9 +494,12 @@ def main(argv):
         if verb == "programs" and rest:
             return cmd_programs(rest[0])
         if verb == "verify":
-            fix = "--fix" in rest
-            rest = [x for x in rest if x != "--fix"]
+            fix, deep = "--fix" in rest, "--bytes" in rest
+            rest = [x for x in rest if x not in ("--fix", "--bytes")]
             cat, title, report = take(rest, "--cat"), take(rest, "--title"), take(rest, "--report")
+            if cat and not title and cat.upper() not in categories():
+                emit("error", error=f"{cat!r} is not a category of the library ({', '.join(categories()) or 'none'})")
+                return 4
             if title:
                 found = find_title(title)
                 if not found:
@@ -439,7 +508,7 @@ def main(argv):
                 cat, title = found
             if report is None and not (cat or title):
                 report = os.path.join(ROOT, time.strftime("verify-%Y%m%d-%H%M.txt", time.gmtime()))
-            return cmd_verify(host, fix, cat.upper() if cat else None, title, report)
+            return cmd_verify(host, fix, cat.upper() if cat else None, title, report, deep)
         if verb == "intake" and len(rest) >= 2:
             staging = take(rest, "--from") or STAGING
             skips = take(rest, "--skip", many=True)
