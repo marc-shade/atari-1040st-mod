@@ -1,6 +1,6 @@
 # Atari 1040ST
 
-A Claude Code mod that puts every control a Linux host has over an Atari 1040ST music workstation in one place:
+A Claude Code mod that puts the controls a Linux host has over an Atari 1040ST music workstation in one place:
 the SidecarTridge Multi-device cartridge and its apps, the microSD card, the DevOps runner (programs on the ST and
 its drive A:), a USB floppy drive on the host, floppy image files, a STUDIO boot menu and a music software library.
 
@@ -99,8 +99,10 @@ These refuse without `--yes` (the tool: `confirm: true`), and the pane has no bu
 card or inside an image without a backup, writing a floppy (`st write`, and `st run` of STWRITE), writing the ST's
 RAM or jumping into it, replacing or removing a cartridge app, changing a cartridge setting, resetting the ST
 (`st reset`, and `probe run --rom`, whose STPROBE restarts the ST) or rebooting the cartridge. `st run` of any other
-program is not gated: the mod cannot tell what a program it did not build does. The workers in `scripts/` leave
-these checks to the mod (some take `--yes` of their own); run by hand they do what they are told.
+program is not gated: the mod cannot tell what a program it did not build does (a renamed copy of STWRITE gets
+past the name check). The workers in `scripts/` refuse the same actions without `--yes` of their own when run by
+hand: deleting on the card or in an image, `cart update`, `delete`, `set` and `reboot`, `st reset`, and starting
+STWRITE (`--yes` before the path).
 
 A default `probe run` copies the previous run's report and screenshot from the card to `probes/card-previous/` on
 this host before removing them, and removes nothing when a copy fails.
