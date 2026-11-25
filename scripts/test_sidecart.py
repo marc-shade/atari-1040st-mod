@@ -463,5 +463,132 @@ class RecoveryTest(unittest.TestCase):
         self.assertIn("unload", self.events[-1][1]["error"])      # tells how to free it once the program ended
 
 
+class Clock:
+    """time for sidecart: sleeping moves the clock, so the 15 s drain after an exit takes no real time."""
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def time(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class LinesTail:
+    """A debug stream that delivers the given lines at the first take."""
+    lines = []
+
+    def __init__(self, host):
+        self.pending = list(LinesTail.lines)
+
+    def start(self):
+        pass
+
+    def wait_open(self, s=10):
+        return None
+
+    def take(self):
+        out, self.pending = self.pending, []
+        return out
+
+    def stop(self):
+        pass
+
+
+class Disk:
+    """md-devops around one STIMAGE or STWRITE run that exits 0: the card holds files {path: bytes}."""
+    def __init__(self, files=None):
+        self.host = "fake"
+        self.files = dict(files or {})
+        self.states = [BEFORE, BEFORE, DONE]
+
+    def ls(self, path):
+        return {"entries": [], "truncated": False}
+
+    def runner(self):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def load(self, path, cmdline=""):
+        return 200, {"basepage": 41222}
+
+    def exec_(self):
+        return 202, {"ok": True}
+
+    def unload(self):
+        return 200, {"basepage": 41222}
+
+    def get(self, rel):
+        return self.files[rel]
+
+    def put(self, rel, data, overwrite=False):
+        self.files[rel] = bytes(data)
+        return 200, {}
+
+
+IMAGE = bytes(737280)   # 80 x 2 x 9 x 512
+
+
+class DiskVerdictTest(unittest.TestCase):
+    """A disk job is called complete only with evidence from the ST: its geometry and every track, or its own D line
+    vouching for every track and byte (G19)."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.events = []
+        self.patches = [mock.patch.object(sidecart, "emit", lambda ev, **k: self.events.append((ev, k))),
+                        mock.patch.object(sidecart, "time", Clock()),
+                        mock.patch.object(sidecart, "DebugTail", LinesTail),
+                        mock.patch.object(sidecart, "ensure_tool", lambda c, local, remote: remote),
+                        mock.patch.object(sidecart, "ensure_emutos", lambda c, **k: True)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def image(self, lines):
+        LinesTail.lines = lines
+        out = sidecart.os.path.join(self.tmp.name, "X.ST")
+        rc = sidecart.cmd_image(Disk({"/FLOPPIES/X.ST": IMAGE}), "X", "/FLOPPIES", "C", out, "local", "/TOOLS/STIMAGE.TOS",
+                                900, False)
+        return rc, [k for ev, k in self.events if ev == "image_done"][-1]
+
+    def write(self, lines):
+        LinesTail.lines = lines
+        img = sidecart.os.path.join(self.tmp.name, "IN.ST")
+        with open(img, "wb") as f:
+            f.write(IMAGE)
+        rc = sidecart.cmd_write(Disk(), img, True, False, False, "C", "/TOOLS/STWRITE.ST", "local", "/TOOLS/STWRITE.TOS", 1500)
+        return rc, [k for ev, k in self.events if ev == "write_done"][-1]
+
+    def test_an_image_with_no_word_from_the_st_is_not_complete(self):
+        rc, done = self.image([])
+        self.assertEqual((rc, done["verdict"]), (1, "partial"))
+
+    def test_an_image_whose_track_lines_were_lost_is_complete_on_the_st_s_d_line(self):
+        rc, done = self.image(["G 80 2 9 512 bpb", "D 160 0 0 737280"])
+        self.assertEqual((rc, done["verdict"]), (0, "complete"))
+
+    def test_an_image_without_a_geometry_line_is_complete_when_the_d_line_vouches_for_every_byte(self):
+        rc, done = self.image(["D 160 0 0 737280"])
+        self.assertEqual((rc, done["verdict"], done["expected_bytes"]), (0, "complete", 737280))
+
+    def test_an_image_whose_d_line_counts_no_tracks_is_not_complete(self):
+        rc, done = self.image(["G 80 2 9 512 bpb", "D 0 0 0 0"])
+        self.assertEqual((rc, done["verdict"]), (1, "partial"))
+
+    def test_a_write_whose_d_line_counts_no_tracks_is_not_complete(self):
+        rc, done = self.write(["G 80 2 9 512 size", "D 0 0 0 0"])
+        self.assertEqual((rc, done["verdict"]), (1, "partial"))
+
+    def test_a_write_whose_track_lines_were_lost_is_complete_on_the_st_s_d_line(self):
+        rc, done = self.write(["G 80 2 9 512 size", "D 160 0 0 737280"])
+        self.assertEqual((rc, done["verdict"]), (0, "complete"))
+
+
 if __name__ == "__main__":
     unittest.main()

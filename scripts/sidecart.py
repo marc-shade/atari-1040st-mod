@@ -1038,15 +1038,25 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
     sniff = sniff_image(bytearray(data), geo["bps"] if geo else 512)
     listing = fat_listing(out) if sniff.get("kind") in ("fat", "atari") else []
     # The debug ring can drop bytes, which loses whole T lines (seen live: 156 of 160 arrived
-    # for a disk the ST read completely). The ST's own D line and exit code are the authority.
-    if st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0:
+    # for a disk the ST read completely). The ST's own D line and exit code are the authority, when
+    # that line counts every track (as the G line has it) and every byte of the image pulled.
+    vouched = (st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0
+               and st_done.get("good", 0) > 0 and st_done.get("bytes") == len(data)
+               and (geo is None or st_done.get("good") == total_tracks))
+    if vouched and geo is None:
+        expected = st_done["bytes"]
+        emit("log", text=f"no geometry line arrived on the debug stream; the Atari's D line vouches for "
+                         f"{st_done['good']} good tracks, {len(data)} bytes")
+    elif vouched:
         if ok_sectors != total_sectors:
             emit("log", text=f"{total_tracks - done_tracks} track lines lost on the debug stream; "
                              f"the Atari reports all {st_done.get('good')} tracks good")
         ok_sectors = total_sectors
-    complete = ok_sectors == total_sectors and exit_code == 0 and (expected is None or expected == len(data))
+    # complete needs evidence: a known size that matches, and every sector read (track lines or the D line)
+    size_ok = expected is not None and expected == len(data)
+    complete = exit_code == 0 and size_ok and (ok_sectors == total_sectors if geo else vouched)
     emit("image_done", out=out, path=out, remote=remote_img, bytes=len(data), expected_bytes=expected,
-         size_ok=(expected is None or expected == len(data)), ok_sectors=ok_sectors, total_sectors=total_sectors,
+         size_ok=size_ok, ok_sectors=ok_sectors, total_sectors=total_sectors,
          unread_sectors=max(0, total_sectors - ok_sectors), bad_tracks=bad_tracks, st=st_done, exit_code=exit_code,
          sniff=sniff, listing=listing, verdict=("complete" if complete else "partial"),
          elapsed=round(time.time() - started, 1), source="atari")
@@ -1217,8 +1227,10 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
         reason = (st_error or {}).get("text") or f"STWRITE exit {exit_code}"
         return refuse(5, reason, exit_code=exit_code, st_code=(st_error or {}).get("code"), done=state["done"], total=total_tracks)
     ok_sectors = state["ok"]
-    # The debug ring can drop whole T lines; the ST's own D line and exit code are the authority.
-    if st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0:
+    # The debug ring can drop whole T lines; the ST's own D line and exit code are the authority, when that line
+    # counts every track of the image and every byte of it.
+    if (st_done is not None and exit_code == 0 and st_done.get("partial") == 0 and st_done.get("bad") == 0
+            and st_done.get("good") == total_tracks and st_done.get("bytes") == len(data)):
         if ok_sectors != total_sectors:
             emit("log", text=f"{total_tracks - state['done']} track lines lost on the debug stream; "
                              f"the Atari reports all {st_done.get('good')} tracks good")
