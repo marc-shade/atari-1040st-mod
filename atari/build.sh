@@ -31,28 +31,22 @@ CFLAGS="-m68000 -mpcrel -Os -ffreestanding -fno-builtin -fno-common -fno-tree-lo
 $CC $CFLAGS -c "$here/crt0.S" -o "$obj/crt0.o"
 
 # TOS traps may change d0-d2/a0-a2 (the Atari calling convention), but GCC's m68k convention expects
-# d2/a2 to survive a call, and the stubs in crt0.S do not save them. A program named here is compiled
-# to treat d2/a2 as scratch. STPROBE needs it: TOS 1.00's Iorec loads a2, and the probe then jumped
-# through the clobbered a2 (seen in Hatari, 2026-11-23). The older programs are left as built and
-# proven; they carry the same latent risk.
-trap_safe=" stprobe "
-
-# A program named here starts by moving its supervisor stack into its own bss (crt0.S, OWN_SSTACK): TOS 1.00
-# hands every program the top of its boot stack, which a caller inside TOS's boot (the DevOps runner) is still
-# using. It links its own build of crt0; the other programs keep the plain one and stay byte-identical.
-own_sstack=" stprobe "
-$CC $CFLAGS -DOWN_SSTACK -c "$here/crt0.S" -o "$obj/own_sstack_crt0.o"
+# d2/a2 to survive a call, and the stubs in crt0.S do not save them. Every program is compiled to treat
+# d2/a2 as scratch (TOS 1.00's Iorec loads a2, and STPROBE then jumped through the clobbered a2, seen in
+# Hatari 2026-11-23).
+TRAP_SAFE="-fcall-used-d2 -fcall-used-a2"
+# Every program also starts by moving its supervisor stack into its own bss (crt0.S): TOS 1.00 hands each
+# program the top of its boot stack, which a caller inside TOS's boot (the DevOps runner) is still using.
+# test_sstack_hatari.sh checks that for each program, test_stprobe_hatari.sh for STPROBE.
 
 build_one() {
-  local src=$1 name=$2 extra=() cflags=$CFLAGS crt0="$obj/crt0.o"
-  [[ "$own_sstack" == *" $src "* ]] && crt0="$obj/own_sstack_crt0.o"
-  [[ "$trap_safe" == *" $src "* ]] && cflags="$CFLAGS -fcall-used-d2 -fcall-used-a2"
+  local src=$1 name=$2 extra=() cflags="$CFLAGS $TRAP_SAFE" crt0="$obj/crt0.o"
   $CC $cflags -c "$here/$src.c" -o "$obj/$src.o"
   if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
     echo "$src.o needs a GOT; -mpcrel did not take" >&2
     exit 1
   fi
-  # a program with its own stubs (<src>_sys.S) links them after crt0, so other programs stay byte-identical
+  # a program with its own stubs (<src>_sys.S) links them after crt0
   if [ -f "$here/${src}_sys.S" ]; then
     $CC $CFLAGS -c "$here/${src}_sys.S" -o "$obj/${src}_sys.o"
     extra=("$obj/${src}_sys.o")
@@ -73,8 +67,8 @@ build_one() {
 
 # STIMAGE.TOS is only rebuilt when named: the copy on the card (3,280 bytes,
 # built 2026-10-24) is the one proven on the real 1040ST, sidecart.py re-uploads
-# the tool whenever its size differs, and a rebuild from today's crt0.S is a
-# different (larger) binary that has only been tested in Hatari.
+# the tool whenever its size differs, and a rebuild from today's sources (own
+# supervisor stack) is a different binary that has only been tested in Hatari.
 progs=("${@:2}")
 [ ${#progs[@]} -eq 0 ] && progs=(stwrite runargs)
 for p in "${progs[@]}"; do
