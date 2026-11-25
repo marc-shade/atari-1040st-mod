@@ -363,5 +363,105 @@ class DebugTailTest(unittest.TestCase):
         self.assertTrue(t.opened.is_set())
 
 
+class Emu:
+    """A cartridge for ensure_emutos, launch and cmd_exec: meminfo answers in turn (an Exception is raised), runner
+    states in turn, and an exec that can fail."""
+    def __init__(self, meminfos=({"basepage": 0xFC0000},), states=(BEFORE,), exec_error=None):
+        self.host = "fake"
+        self.meminfos, self.states, self.exec_error = list(meminfos), list(states), exec_error
+        self.calls = []
+
+    def meminfo(self):
+        a = self.meminfos.pop(0) if len(self.meminfos) > 1 else self.meminfos[0]
+        if isinstance(a, Exception):
+            raise a
+        return a
+
+    def runner(self):
+        return self.states.pop(0) if len(self.states) > 1 else self.states[0]
+
+    def load(self, path, cmdline=""):
+        self.calls.append("load")
+        return 200, {"basepage": 41222}
+
+    def exec_(self):
+        self.calls.append("exec")
+        if self.exec_error:
+            raise self.exec_error
+        return 202, {"ok": True}
+
+    def unload(self):
+        self.calls.append("unload")
+        return 200, {"basepage": 41222}
+
+
+LOADED = {"active": True, "busy": False, "last_command": "PEXEC_LOAD", "last_exit_code": None,
+          "last_finished_at_ms": 3045974, "loaded_basepage": 41222}
+
+
+class RecoveryTest(unittest.TestCase):
+    """ensure_emutos, launch and cmd_exec when the cartridge answers badly or not at all (G18)."""
+
+    def setUp(self):
+        self.events = []
+        self.patches = [mock.patch.object(sidecart, "emit", lambda ev, **k: self.events.append((ev, k))),
+                        mock.patch.object(sidecart.time, "sleep", lambda s: None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def logs(self):
+        return " | ".join(k.get("text") or k.get("error") or "" for _, k in self.events)
+
+    def test_a_meminfo_reply_without_the_os_header_is_a_no_not_a_crash(self):
+        notes = []
+        self.assertFalse(sidecart.ensure_emutos(Emu([{"membottom": 40960}]), notes=notes))
+        self.assertIn("OS header", notes[-1])
+
+    def test_a_failed_first_meminfo_is_a_no_with_its_reason(self):
+        notes = []
+        self.assertFalse(sidecart.ensure_emutos(Emu([NO_ANSWER]), notes=notes))
+        self.assertIn("Runner did not respond", notes[-1])
+
+    def test_errors_while_waiting_for_emutos_are_reported(self):
+        c = Emu([{"basepage": 0xFC0000}, NO_ANSWER], states=[BEFORE])
+        notes = []
+        self.assertFalse(sidecart.ensure_emutos(c, wait=0.05, notes=notes))
+        self.assertIn("Runner did not respond", self.logs())
+        self.assertIn("Runner did not respond", notes[-1])
+
+    def test_an_exec_refused_after_a_load_frees_the_loaded_program(self):
+        c = Emu(states=[BEFORE, LOADED], exec_error=sidecart.ApiError(409, "runner_inactive", "runner not active"))
+        with self.assertRaises(sidecart.ApiError) as cm:
+            sidecart.launch(c, "/TOOLS/X.TOS", "")
+        self.assertEqual(c.calls, ["load", "exec", "unload"])
+        self.assertIn("freed", cm.exception.message)
+
+    def test_a_lost_exec_answer_while_the_program_runs_leaves_its_memory_alone(self):
+        c = Emu(states=[BEFORE, BUSY], exec_error=sidecart.ApiError(0, "unreachable", "timed out"))
+        with self.assertRaises(sidecart.ApiError) as cm:
+            sidecart.launch(c, "/TOOLS/X.TOS", "")
+        self.assertNotIn("unload", c.calls)
+        self.assertEqual(cm.exception.code, "exec_uncertain")
+        self.assertIn("may be running", cm.exception.message)
+
+    def test_exec_does_not_free_the_memory_of_a_program_that_may_still_run(self):
+        class NoTail:
+            def __init__(self, host): self.opened = __import__("threading").Event()
+            def start(self): self.opened.set()
+            def wait_open(self, s=10): return None
+            def take(self): return []
+            def stop(self): pass
+        c = Emu(states=[BEFORE, BUSY])
+        with mock.patch.object(sidecart, "DebugTail", NoTail):
+            rc = sidecart.cmd_exec(c, "/TOOLS/X.TOS", "", 0.01)
+        self.assertEqual(rc, 6)
+        self.assertNotIn("unload", c.calls)
+        self.assertIn("unload", self.events[-1][1]["error"])      # tells how to free it once the program ended
+
+
 if __name__ == "__main__":
     unittest.main()

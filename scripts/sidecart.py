@@ -281,7 +281,9 @@ def parse_address(text):
 
 
 def launch(c, path, cmdline):
-    """load then exec; returns (runner state before exec, start time). Raises ApiError on a refused load."""
+    """load then exec; returns (runner state before exec, start time). Raises ApiError on a refused load, and on an
+    exec that failed: a program the runner still holds merely loaded is freed first (code kept, message says so);
+    when the runner shows it running, or cannot say, its memory is left alone (code exec_uncertain)."""
     for attempt in range(3):
         try:
             status, d = c.load(path, cmdline)
@@ -299,7 +301,23 @@ def launch(c, path, cmdline):
         raise ApiError(0, "load_failed", f"{path}: no load succeeded after 3 tries")
     emit("runner_load", path=norm_path(path), cmdline=cmdline, status=status, basepage=d.get("basepage"))
     before = c.runner()
-    status, d = c.exec_()
+    try:
+        status, d = c.exec_()
+    except ApiError as e:
+        try:
+            r = c.runner()
+        except ApiError:
+            r = None
+        if r and not r.get("busy") and r.get("last_command") == "PEXEC_LOAD" and r.get("loaded_basepage"):
+            finish(c)
+            err = ApiError(e.status, e.code, f"exec of {norm_path(path)} failed ({e.message}); the loaded program was freed")
+        else:
+            seen = ("busy" if r.get("busy") else f"last command {r.get('last_command')}") if r else "no answer"
+            err = ApiError(e.status, "exec_uncertain", f"exec of {norm_path(path)}: {e.message}; the runner reports {seen}: "
+                           f"the program may be running on the ST, so its memory was left alone (sidecart.py unload "
+                           f"frees it once it has ended)")
+        err.stage = "exec"
+        raise err
     emit("runner_exec", path=norm_path(path), status=status, response=d)
     return before, time.time()
 
@@ -307,7 +325,7 @@ def launch(c, path, cmdline):
 DEFAULT_EMUTOS_REMOTE = "/TOOLS/EMUTOS.PRG"
 
 
-def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
+def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150, notes=None):
     """Start the RAM version of EmuTOS through the runner when the ST still runs its ROM TOS.
 
     Seen live 2026-10-24 on a TOS 1.00 1040ST with md-devops v1.1.0: programs run by the
@@ -315,29 +333,47 @@ def ensure_emutos(c, remote=DEFAULT_EMUTOS_REMOTE, wait=150):
     and under EmuTOS 1.4 (emu256us.prg) they run clean. The OS header pointer at $4F2
     (meminfo `basepage`) is $FC0000 for the ROM and a RAM address once EmuTOS is loaded.
     The DevOps runner starts before the AUTO folder, so this cannot happen at boot.
-    Returns True when the ST runs a RAM OS at the end."""
-    m = c.meminfo()
-    if m.get("basepage", 0) < 0xE00000:
-        emit("log", text=f"OS already in RAM (header at {m.get('basepage'):#x}); EmuTOS not reloaded")
+    Returns True when the ST runs a RAM OS at the end. When it returns False, the reason is
+    logged and, given a list as notes, appended to it."""
+    def no(why):
+        emit("log", text=why)
+        if notes is not None:
+            notes.append(why)
+        return False
+
+    try:
+        m = c.meminfo()
+    except ApiError as e:
+        return no(f"meminfo failed, so which OS runs is unknown: {e}")
+    header = m.get("basepage")
+    if not isinstance(header, int):
+        return no(f"meminfo gave no OS header address (basepage {header!r}), so which OS runs is unknown")
+    if header < 0xE00000:
+        emit("log", text=f"OS already in RAM (header at {header:#x}); EmuTOS not reloaded")
         return True
-    emit("log", text=f"ROM TOS (header at {m.get('basepage'):#x}): starting EmuTOS from {remote}")
+    emit("log", text=f"ROM TOS (header at {header:#x}): starting EmuTOS from {remote}")
     try:
         launch(c, remote, "")
     except ApiError as e:
-        emit("log", text=f"EmuTOS load failed: {e}")
-        return False
+        return no(f"the Atari runs ROM TOS and EmuTOS could not be started: {e}")
     time.sleep(15)
     deadline = time.time() + wait
+    said = None
     while time.time() < deadline:
         try:
             m = c.meminfo()
-            if m.get("basepage", 0xFFFFFF) < 0xE00000:
-                emit("log", text=f"EmuTOS running (OS header at {m.get('basepage'):#x}, membottom {m.get('membottom')})")
+            header = m.get("basepage")
+            if isinstance(header, int) and header < 0xE00000:
+                emit("log", text=f"EmuTOS running (OS header at {header:#x}, membottom {m.get('membottom')})")
                 return True
-        except ApiError:
-            pass
+            now = f"OS header at {header:#x}" if isinstance(header, int) else f"no OS header address ({header!r})"
+        except ApiError as e:
+            now = f"meminfo failed: {e}"
+        if now != said:
+            emit("log", text=f"waiting for EmuTOS: {now}")
+            said = now
         time.sleep(5)
-    return False
+    return no(f"EmuTOS was started but not seen running within {wait:g} s (last: {said})")
 
 
 LOST = "the program never returned: the runner is idle again with no exit code (the ST crashed or restarted)"
@@ -762,7 +798,7 @@ def cmd_exec(c, path, cmdline, timeout):
         before, started = launch(c, path, cmdline)
     except ApiError as e:
         tail.stop()
-        emit("error", where="load", error=str(e), code=e.code, status=e.status)
+        emit("error", where=getattr(e, "stage", "load"), error=str(e), code=e.code, status=e.status)
         return 5
 
     def tick():
@@ -775,13 +811,15 @@ def cmd_exec(c, path, cmdline, timeout):
         time.sleep(0.2)
         tick()
     tail.stop()
-    finish(c)
     if r is None:
-        emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s")
+        # the program may still be running: freeing its memory now would pull it out from under it
+        emit("error", where="exec", error=f"no exit code from the Atari within {timeout:g} s; the program may still run, "
+                                          f"so its memory was not freed (sidecart.py unload once it has ended)")
         return 6
     if r.get("lost"):
-        emit("error", where="exec", error=LOST)
+        emit("error", where="exec", error=LOST)   # the ST restarted: its memory, the loaded program with it, is gone
         return 6
+    finish(c)
     emit("runner_exit", path=norm_path(path), exit_code=r.get("last_exit_code"), elapsed=round(time.time() - started, 1))
     return 0 if r.get("last_exit_code") == 0 else 1
 
@@ -854,8 +892,9 @@ def cmd_image(c, name, folder, drive, out, tool_local, tool_remote, timeout, qui
     except FileNotFoundError as e:
         emit("image_error", reason=str(e), error=str(e))
         return 4
-    if not ensure_emutos(c):
-        reason = "the Atari runs ROM TOS and EmuTOS could not be started (STIMAGE crashes under the TOS 1.00 runner)"
+    notes = []
+    if not ensure_emutos(c, notes=notes):
+        reason = f"EmuTOS is not running and STIMAGE crashes under the TOS 1.00 runner: {notes[-1] if notes else 'no reason given'}"
         emit("image_error", reason=reason, error=reason)
         return 3
     try:
@@ -1074,8 +1113,10 @@ def cmd_write(c, image, yes, fmt, noverify, drive, remote, tool_local, tool_remo
         if back != data:
             return refuse(3, f"{remote_img}: the copy on the card does not read back identical; nothing written to the floppy")
         emit("log", text=f"image uploaded to {remote_img} and read back identical")
-    if not ensure_emutos(c):
-        return refuse(3, "the Atari runs ROM TOS and EmuTOS could not be started (the runner's programs crash under TOS 1.00)")
+    notes = []
+    if not ensure_emutos(c, notes=notes):
+        return refuse(3, "EmuTOS is not running and the runner's programs crash under TOS 1.00: "
+                         f"{notes[-1] if notes else 'no reason given'}")
     before = c.runner()
     if not before.get("active"):
         return refuse(3, RUNNER_OFF)
