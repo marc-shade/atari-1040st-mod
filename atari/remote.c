@@ -8,27 +8,40 @@
  *            ring  else, when Iorec(1) returns a sane keyboard record
  *            none  else
  * Loop: evnt_multi(MU_TIMER | MU_MESAG, 200 ms) for ever (a zero delay misbehaves on TOS 1.00). After each return,
- * in accessory context (never from an interrupt), D:\REMOTE\CMD.TXT is opened; a batch whose session and seq differ
- * from the last one run is run, and ACK.TXT is written:
+ * in accessory context (never from an interrupt), D:\REMOTE\CMD.TXT is read (poll):
+ *   - Reading: Fread in even chunks of CHUNK (2,000) bytes until one returns fewer than asked (EOF: GEMDRIVE v1.1.0's
+ *     Fread returns what the card file holds and 0 after it) or BATCH_MAX bytes are in. Nothing depends on how a read
+ *     past the end answers: the batch is run only when its own count and sum check out.
+ *   - Header: "RC1 <session:8 hex> <seq:decimal> <count:decimal> <sum:4 hex>\r\n". The sum is the 16-bit sum of the
+ *     bytes of the first <count> lines after it; bytes after those lines are ignored. A batch whose session and seq
+ *     are the last one seen is skipped. The batch present at the first look (after a reset or load) is only recorded
+ *     as seen: it is neither run nor answered. A header that does not start "RC1 <8 hex> <decimal>" is ignored.
+ *   - A batch that is seen is run at most once: it is marked seen before its commands run. A bad header, fewer than
+ *     <count> complete lines, or a wrong sum is answered "err" with "E 0 header|count|sum" and nothing runs.
+ *   - The ACK is kept until it is written. When ACK.TXT cannot be written the same ACK is retried on later ticks
+ *     (no new batch is read meanwhile) and the commands are not run again.
+ * ACK.TXT:
  *   RC1 <session> <seq> ok|err <mouse x> <mouse y> <rez>
- *   [E <command index, 1-based> <reason word>]                      (the first command that failed; none after it run)
- *   [V REMOTE 1 rom=<crc> inject=rom|ring|none menu=<id> shift=<Kbshift, 2 hex> buttons=<mouse buttons held>]
- *                                                                    (after hello)
+ *   [E <index> <reason word>]        index 0: the header (reason header, count or sum); 1-based: the first command
+ *                                    that failed, none after it run
+ *   [V REMOTE 1 rom=<crc> inject=rom|ring|none menu=<id> shift=<Kbshift, 2 hex> buttons=<held-button mask>]
+ *                                    (after hello; buttons is graf_mkstate's mask: bit 0 left, bit 1 right)
  * ACK.TXT is written as ACK.TMP, then an old ACK.TXT is deleted (GEMDOS rename refuses an existing name), then
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
  * Commands in this version: hello (rewrite KEYTBL.BIN: Keytbl's unshifted, shifted and Caps Lock tables, 128 bytes
- * each). Anything else: err, "E <i> unknown". A header that is not "RC1 <8 hex> <decimal> ..." is ignored.
+ * each). Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch to
+ * an even size that way).
  *
  * GEMDRIVE v1.1.0 rules kept: every path handed to Fopen/Fcreate/Fdelete/Frename sits in a 256-byte zero-padded
  * buffer, reads and writes are even-sized and at most 4,000 bytes, no Fseek, the Fclose result counts.
  * Files written: only D:\REMOTE\ACK.TXT, ACK.TMP and KEYTBL.BIN.
  *
- * Gaps / not covered: the batch header's count and sum are not checked yet, a batch already there when the
- * accessory starts is run, and a batch longer than BATCH bytes is cut (the plan's Task 3 adds those rules). CMD.TXT is
- * read with one Fread of BATCH bytes, more than the file holds: GEMDRIVE v1.1.0's answer to a read past the end of
- * a file is not established (rccheck.c), so only the real ST shows whether that is safe. Desk menu clicks (AC_OPEN)
- * are ignored. Tested in Hatari only (atari/test_remote_hatari.py), with Hatari's GEMDOS drive standing in for
- * GEMDRIVE; the "ring" and "none" answers are not reached on Marc's ROM.
+ * Gaps / not covered: GEMDRIVE v1.1.0's Fread is known only from reading its source (md-devops gemdrive.s .Fread_core,
+ * rp/src/gemdrive.c handleReadBuffCall), not from a real ST: end of file shows as a short read there, and an odd-sized
+ * read comes back with its last byte unswapped (hence the host's even padding). A batch longer than BATCH_MAX bytes
+ * loses its lines past that and is refused by count or sum. Desk menu clicks (AC_OPEN) are ignored. Tested in Hatari
+ * only (atari/test_remote_hatari.py), with Hatari's GEMDOS drive standing in for GEMDRIVE; the "ring" and "none"
+ * answers are not reached on Marc's ROM.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -61,10 +74,11 @@ extern i32 sv_readable(i32 addr, i32 word);
 #define ROM_BASE 0xFC0000UL
 #define ROM_SIZE 0x30000UL             /* 192 KB */
 #define ROM_CRC 0xD331AF30UL           /* Marc's TOS 1.00 (1040ST, dumped 2026-10-25) */
-#define BATCH 2048                     /* CMD.TXT bytes read: even, under GEMDRIVE's 4,000-byte limit */
+#define CHUNK 2000                     /* one Fread: even, under GEMDRIVE's 4,000-byte limit */
+#define BATCH_MAX 6000                 /* CMD.TXT bytes kept: a multiple of CHUNK */
 
 static char path[256], path2[256];
-static char cmdbuf[BATCH + 2];
+static char cmdbuf[BATCH_MAX + 2];
 static char ack[256];
 static u8 keytbl[384];
 static u32 crc_table[256];
@@ -75,6 +89,9 @@ static i32 menu_id = -1;
 static char last_session[9];
 static u32 last_seq;
 static int have_last;
+static int started;                    /* the first look at CMD.TXT is done */
+static int ack_pending;                /* ack[0..ack_len) still has to reach ACK.TXT */
+static i32 ack_len;
 
 /* a GEMDRIVE path: the whole 256-byte buffer is readable and zero past the name */
 static const char *at(char *buf, const char *s)
@@ -179,7 +196,7 @@ static char *put_version(char *p)
     p = put_str(p, " shift=");
     p = put_hex(p, (u32)sh & 0xff, 2);
     p = put_str(p, " buttons=");
-    p = put_num(p, (ms[2] & 1) + ((ms[2] >> 1) & 1));
+    p = put_num(p, ms[2] & 3);
     return put_str(p, "\r\n");
 }
 
@@ -187,11 +204,11 @@ static char *put_version(char *p)
 
 static int is_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }
 
-/* the line starting at s equals word (the line ends at '\r', '\n' or the end of the batch) */
+/* the command line s (NUL-terminated, trailing spaces already cut) equals word */
 static int line_is(const char *s, const char *word)
 {
     while (*word) if (*s++ != *word++) return 0;
-    return *s == '\r' || *s == '\n' || *s == 0;
+    return *s == 0;
 }
 
 static i32 write_ack(const char *text, i32 n)
@@ -208,72 +225,43 @@ static i32 write_ack(const char *text, i32 n)
     return gd_frename(at(path, "D:\\REMOTE\\ACK.TMP"), path2);
 }
 
-/* one look at CMD.TXT: run it when it is a batch not run before */
-static void poll(void)
+/* CMD.TXT into cmdbuf: 0 read (*len bytes), 1 no such file, -1 could not be read (nothing is known of the batch) */
+static int read_batch(i32 *len)
 {
-    i32 fh, n, c;
-    char *s, *p, *session;
-    u32 seq = 0;
-    int i, idx, err = 0, hello = 0;
-    const char *why = 0;
-    i16 ms[4];
-
+    i32 fh, n, total = 0;
     fh = gd_fopen(at(path, "D:\\REMOTE\\CMD.TXT"), 0);
-    if (fh < 0) return;
-    n = gd_fread(fh, BATCH, cmdbuf);
-    c = gd_fclose(fh);
-    if (n < 0 || c < 0) return;
-    cmdbuf[n] = 0;
-
-    /* "RC1 <session:8 hex> <seq:decimal> ...": count and sum are Task 3's */
-    s = cmdbuf;
-    if (n < 15 || s[0] != 'R' || s[1] != 'C' || s[2] != '1' || s[3] != ' ') return;
-    session = s + 4;
-    for (i = 0; i < 8; i++) if (!is_hex(session[i])) return;
-    if (session[8] != ' ') return;
-    p = session + 9;
-    if (*p < '0' || *p > '9') return;
-    for (i = 0; *p >= '0' && *p <= '9'; i++, p++) {
-        if (i == 9) return;
-        seq = seq * 10 + (u32)(*p - '0');
+    if (fh < 0) return (fh == -33 || fh == -34) ? 1 : -1;     /* EFILNF, EPTHNF */
+    while (total < BATCH_MAX) {
+        n = gd_fread(fh, CHUNK, cmdbuf + total);
+        if (n < 0 || n > CHUNK) { gd_fclose(fh); return -1; }
+        total += n;
+        if (n < CHUNK) break;                                 /* a short read, or 0: the end of the file */
     }
-    if (*p != ' ' && *p != '\r' && *p != '\n') return;
-    if (have_last && seq == last_seq) {
-        for (i = 0; i < 8 && session[i] == last_session[i]; i++) ;
-        if (i == 8) return;                                /* already run */
-    }
-    for (i = 0; i < 8; i++) last_session[i] = session[i];
-    last_seq = seq;
-    have_last = 1;
+    if (gd_fclose(fh) < 0) return -1;
+    cmdbuf[total] = 0;
+    *len = total;
+    return 0;
+}
 
-    while (*p && *p != '\n') p++;                         /* past the header line */
-    for (idx = 1; *p && !err; idx++) {
-        p++;
-        if (!*p) break;
-        if (*p == '\r' || *p == '\n') { idx--; continue; } /* an empty line is not a command */
-        if (line_is(p, "hello")) {
-            if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
-            else hello = 1;
-        } else {
-            err = idx;
-            why = "unknown";
-        }
-        while (*p && *p != '\n') p++;
-    }
-
+/* the ACK for a batch, left in ack[] for deliver_ack to write */
+static void make_ack(const char *session, u32 seq, int err, const char *why, int hello)
+{
+    char *p;
+    int i;
+    i16 ms[4];
     graf_mkstate(ms);
     p = put_str(ack, "RC1 ");
     for (i = 0; i < 8; i++) *p++ = session[i];
     *p++ = ' ';
     p = put_num(p, (i32)seq);
-    p = put_str(p, err ? " err " : " ok ");
+    p = put_str(p, err >= 0 ? " err " : " ok ");
     p = put_num(p, ms[0]);
     *p++ = ' ';
     p = put_num(p, ms[1]);
     *p++ = ' ';
     p = put_num(p, xb_getrez());
     p = put_str(p, "\r\n");
-    if (err) {
+    if (err >= 0) {
         p = put_str(p, "E ");
         p = put_num(p, err);
         *p++ = ' ';
@@ -282,7 +270,107 @@ static void poll(void)
     }
     if (hello) p = put_version(p);
     if ((p - ack) & 1) { p[-2] = ' '; p[-1] = '\r'; *p++ = '\n'; }   /* even length: a space before the last \r\n */
-    write_ack(ack, (i32)(p - ack));
+    ack_len = (i32)(p - ack);
+    ack_pending = 1;
+}
+
+static void deliver_ack(void)
+{
+    if (write_ack(ack, ack_len) >= 0) ack_pending = 0;
+}
+
+/* one look at CMD.TXT: run it when it is a batch not seen before, once */
+static void poll(void)
+{
+    i32 n, count = 0, sum = 0, blen;
+    char *s, *p, *session, *body, *end, *q, *line;
+    u32 seq = 0;
+    int i, idx, err = -1, hello = 0, r;
+    const char *why = 0;
+
+    if (ack_pending) { deliver_ack(); return; }          /* the batch ran; its answer is not out yet */
+    r = read_batch(&n);
+    if (r < 0) return;
+    if (r == 1) { started = 1; return; }
+    s = cmdbuf;
+    if (n < 15 || s[0] != 'R' || s[1] != 'C' || s[2] != '1' || s[3] != ' ') { started = 1; return; }
+    session = s + 4;
+    for (i = 0; i < 8; i++) if (!is_hex(session[i])) { started = 1; return; }
+    if (session[8] != ' ') { started = 1; return; }
+    p = session + 9;
+    if (*p < '0' || *p > '9') { started = 1; return; }
+    for (i = 0; *p >= '0' && *p <= '9'; i++, p++) {
+        if (i == 9) { started = 1; return; }
+        seq = seq * 10 + (u32)(*p - '0');
+    }
+    if (*p != ' ' && *p != '\r' && *p != '\n') { started = 1; return; }
+    if (have_last && seq == last_seq) {
+        for (i = 0; i < 8 && session[i] == last_session[i]; i++) ;
+        if (i == 8) { started = 1; return; }               /* seen already */
+    }
+    for (i = 0; i < 8; i++) last_session[i] = session[i];
+    last_seq = seq;
+    have_last = 1;
+    if (!started) { started = 1; return; }                 /* there before this accessory ran: seen, not run */
+
+    /* " <count:decimal> <sum:4 hex>\r\n", then the lines the sum covers */
+    end = cmdbuf + n;
+    why = "header";
+    if (*p != ' ') goto refuse;
+    p++;
+    if (*p < '0' || *p > '9') goto refuse;
+    for (i = 0; *p >= '0' && *p <= '9'; i++, p++) {
+        if (i == 4) goto refuse;
+        count = count * 10 + (*p - '0');
+    }
+    if (*p != ' ') goto refuse;
+    p++;
+    for (i = 0; i < 4; i++, p++) {
+        if (!is_hex(*p)) goto refuse;
+        sum = sum * 16 + (*p <= '9' ? *p - '0' : *p - 'a' + 10);
+    }
+    if (p[0] != '\r' || p[1] != '\n') goto refuse;
+    body = p + 2;
+    why = "count";
+    if (count < 1) goto refuse;
+    q = body;
+    for (i = 0; i < count; i++) {
+        while (q < end && *q != '\n') q++;
+        if (q >= end) goto refuse;                         /* fewer complete lines than the header says */
+        q++;
+    }
+    blen = (i32)(q - body);
+    {
+        u32 t = 0;
+        for (i = 0; i < blen; i++) t += (u8)body[i];
+        why = "sum";
+        if ((t & 0xffff) != (u32)sum) goto refuse;
+    }
+
+    why = 0;
+    line = body;
+    for (idx = 1; idx <= count && err < 0; idx++) {
+        char *e = line, *t;
+        while (*e != '\n') e++;
+        *e = 0;
+        t = e;
+        while (t > line && (t[-1] == '\r' || t[-1] == ' ')) *--t = 0;
+        if (t == line) { err = idx; why = "empty"; }
+        else if (line_is(line, "hello")) {
+            if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
+            else hello = 1;
+        } else {
+            err = idx;
+            why = "unknown";
+        }
+        line = e + 1;
+    }
+    make_ack(session, seq, err, why, hello);
+    deliver_ack();
+    return;
+refuse:
+    make_ack(session, seq, 0, why, 0);
+    deliver_ack();
 }
 
 i32 main(const u8 *basepage)

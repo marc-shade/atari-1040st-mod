@@ -27,6 +27,14 @@ Cases (default: all):
              dump ('a' and 'A' at scancode $1E), nothing but CMD.TXT, ACK.TXT and KEYTBL.BIN may be left, and the
              trace must show GDSHIM.PRG started from A:\\AUTO and kept resident (Ptermres)
 
+  once       the same CMD.TXT bytes written twice (the ACK deleted between): one ACK, one run, no ACK for the copy
+  badsum     a wrong sum and a body byte changed: "err", "E 0 sum", nothing run
+  count      fewer lines than count, a file cut mid-line, count 0: "E 0 count", nothing run; lines after count lines
+             are ignored
+  onstart    a valid CMD.TXT (seq 9) on the card before boot: no ACK, nothing run; a later seq 10 runs
+  long       a 250-line, 5,500-byte batch: count and sum are checked over all of it (three Freads)
+  ackretry   ACK.TMP is a folder, so ACK.TXT cannot be written: the batch runs once, the same ACK arrives later
+
 --work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
 /usr/share/hatari/tos.img, the tools each case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote
 gdshim; nothing here builds them), and for the REMOTE.ACC cases mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30)
@@ -322,14 +330,208 @@ def hello_case(work, tools, check):
                  f"ACK {data!r}, KEYTBL.BIN 384 bytes found in the ROM, GDSHIM resident, nothing else in D:\\REMOTE")
 
 
+# ---- batch cases: header checks, run once, never on start
+
+def settle(seconds):
+    """real time for the accessory to poll many times (Hatari runs fast-forward; a poll is every 200 ms emulated)"""
+    time.sleep(seconds)
+
+
+def read_ack(d):
+    try:
+        with open(os.path.join(d, "REMOTE", "ACK.TXT"), "rb") as f:
+            return remote.parse_ack(f.read())
+    except FileNotFoundError:
+        return None
+
+
+def send_raw(d, data):
+    """CMD.TXT with exactly these bytes, through the transport (upload, then rename)"""
+    remote.Transport(remote.LocalCard(d)).write_batch("CMD.TMP", "CMD.TXT", data)
+
+
+def wait_ack(d, seq, seconds=60, session=SESSION):
+    """the ACK for (session, seq), or None"""
+    t = remote.Transport(remote.LocalCard(d))
+    got = t.wait_for("ACK.TXT", lambda b: (lambda a: a is not None and a["session"] == session and a["seq"] == seq)(
+        remote.parse_ack(b)), seconds, 0.2)
+    return remote.parse_ack(got) if got else None
+
+
+def count_in_trace(work, needle):
+    try:
+        with open(os.path.join(work, "trace.txt"), "rb") as f:
+            return f.read().count(needle)
+    except FileNotFoundError:
+        return 0
+
+
+def drop_ack(d):
+    p = os.path.join(d, "REMOTE", "ACK.TXT")
+    if os.path.exists(p):
+        os.unlink(p)
+
+
+def hand_batch(session, seq, lines, count=None, sum_delta=0, cut=0):
+    """A batch assembled by hand: header count (default len(lines)), sum of the body plus sum_delta, the last cut bytes
+    of the file removed"""
+    body = "".join(x + "\r\n" for x in lines).encode()
+    head = f"RC1 {session} {seq} {len(lines) if count is None else count} {(sum(body) + sum_delta) & 0xFFFF:04x}\r\n"
+    data = head.encode() + body
+    return data[:len(data) - cut] if cut else data
+
+
+def once_case(work, tools, check):
+    """the same bytes written twice: one ACK, one run (one Fcreate of KEYTBL.BIN), no ACK for the copy"""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools)
+    try:
+        if why:
+            return check("once", False, why)
+        data = remote.make_batch(SESSION, 1, ["hello"])
+        send_raw(d, data)
+        first = wait_ack(d, 1)
+        if first is None:
+            return check("once", False, f"no ACK for seq 1; trace ends {tail(os.path.join(work, 'trace.txt'))!r}")
+        drop_ack(d)
+        send_raw(d, data)
+        settle(3)
+        again = read_ack(d)
+        runs = count_in_trace(work, b'Fcreate("D:\\REMOTE\\KEYTBL.BIN"')
+    finally:
+        h.quit()
+    ok = first["ok"] and again is None and runs == 1
+    return check("once", ok, f"first ACK {first['status']}, ACK after the second write {again}, KEYTBL.BIN created {runs} time(s)")
+
+
+def badsum_case(work, tools, check):
+    """a wrong sum: err, E 0 sum, hello not run (no KEYTBL.BIN); a one-byte change to the body does the same"""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools)
+    try:
+        if why:
+            return check("badsum", False, why)
+        send_raw(d, hand_batch(SESSION, 1, ["hello"], sum_delta=1))
+        a1 = wait_ack(d, 1)
+        drop_ack(d)
+        data = bytearray(remote.make_batch(SESSION, 2, ["hello", "hello"]))
+        data[-3] ^= 0x01                                  # a body byte changed after the sum was made
+        send_raw(d, bytes(data))
+        a2 = wait_ack(d, 2)
+        settle(1)
+    finally:
+        h.quit()
+    made = os.path.exists(os.path.join(d, "REMOTE", "KEYTBL.BIN"))
+    ok = bool(a1 and a2 and (a1["status"], a1["error"]) == ("err", (0, "sum")) and
+              (a2["status"], a2["error"]) == ("err", (0, "sum")) and not made)
+    return check("badsum", ok, f"ACKs {a1 and (a1['status'], a1['error'])}, {a2 and (a2['status'], a2['error'])}, "
+                               f"KEYTBL.BIN written: {made}")
+
+
+def count_case(work, tools, check):
+    """fewer lines than count, and a file cut in the middle of its last line: err, E 0 count, nothing run. Extra lines
+    after count lines are ignored (not part of the sum): the batch runs."""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools)
+    try:
+        if why:
+            return check("count", False, why)
+        send_raw(d, hand_batch(SESSION, 1, ["hello", "hello"], count=3))
+        a1 = wait_ack(d, 1)
+        drop_ack(d)
+        full = remote.make_batch(SESSION, 2, ["hello", "hello"])
+        send_raw(d, full[:-4])                            # cut inside the last line
+        a2 = wait_ack(d, 2)
+        drop_ack(d)
+        send_raw(d, hand_batch(SESSION, 3, ["hello"], count=0))
+        a3 = wait_ack(d, 3)
+        made_before = os.path.exists(os.path.join(d, "REMOTE", "KEYTBL.BIN"))
+        drop_ack(d)
+        body = b"hello\r\n"
+        send_raw(d, b"RC1 %s 4 1 %04x\r\n" % (SESSION.encode(), sum(body)) + body + b"junk that is not a command\r\n")
+        a4 = wait_ack(d, 4)
+    finally:
+        h.quit()
+    want = ("err", (0, "count"))
+    ok = bool(a1 and a2 and a3 and a4 and (a1["status"], a1["error"]) == want and (a2["status"], a2["error"]) == want
+              and (a3["status"], a3["error"]) == want and not made_before and a4["status"] == "ok")
+    return check("count", ok, f"ACKs {[a and (a['status'], a['error']) for a in (a1, a2, a3, a4)]}, "
+                              f"KEYTBL.BIN before the last batch: {made_before}")
+
+
+def onstart_case(work, tools, check):
+    """CMD.TXT seq 9 on the card before boot: no ACK for it and nothing run; a later seq 10 runs"""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools, {"CMD.TXT": remote.make_batch(SESSION, 9, ["hello"])})
+    try:
+        if why:
+            return check("onstart", False, why)
+        settle(3)
+        early = read_ack(d)
+        made_early = os.path.exists(os.path.join(d, "REMOTE", "KEYTBL.BIN"))
+        send_raw(d, remote.make_batch(SESSION, 10, ["hello"]))
+        a10 = wait_ack(d, 10)
+    finally:
+        h.quit()
+    ok = early is None and not made_early and bool(a10 and a10["ok"])
+    return check("onstart", ok, f"ACK before seq 10: {early}, KEYTBL.BIN before seq 10: {made_early}, "
+                                f"seq 10 ACK {a10 and a10['status']}")
+
+
+def long_case(work, tools, check):
+    """a batch of 250 lines (5,500 bytes, three reads): count and sum hold over all of it, so the first command, which
+    is unknown, is what fails, not the header"""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools)
+    try:
+        if why:
+            return check("long", False, why)
+        data = remote.make_batch(SESSION, 1, ["nope" + "x" * 16] * 250)
+        send_raw(d, data)
+        a = wait_ack(d, 1)
+    finally:
+        h.quit()
+    ok = bool(a and (a["status"], a["error"]) == ("err", (1, "unknown")))
+    return check("long", ok, f"{len(data)} byte batch, ACK {a and (a['status'], a['error'])}")
+
+
+def ackretry_case(work, tools, check):
+    """ACK.TMP is a folder, so the ACK cannot be written: the batch is not run again while the accessory retries, and
+    the same ACK arrives once the folder is gone"""
+    os.makedirs(work, exist_ok=True)
+    h, d, why = boot_remote(work, tools, {})
+    try:
+        if why:
+            return check("ackretry", False, why)
+        os.mkdir(os.path.join(d, "REMOTE", "ACK.TMP"))
+        send_raw(d, remote.make_batch(SESSION, 1, ["hello"]))
+        settle(4)
+        blocked = read_ack(d)
+        os.rmdir(os.path.join(d, "REMOTE", "ACK.TMP"))
+        a = wait_ack(d, 1)
+        settle(2)
+        runs = count_in_trace(work, b'Fcreate("D:\\REMOTE\\KEYTBL.BIN"')
+    finally:
+        h.quit()
+    ok = blocked is None and bool(a and a["ok"] and a["version"]) and runs == 1
+    return check("ackretry", ok, f"ACK while ACK.TMP was a folder: {blocked}, then {a and a['status']}, "
+                                 f"KEYTBL.BIN created {runs} time(s)")
+
+
 CASES = {
     "check": lambda work, tools, check: check_case(work, tools, check, bad=False),
     "check-bad": lambda work, tools, check: check_case(work, tools, check, bad=True),
     "hello": hello_case,
+    "once": once_case,
+    "badsum": badsum_case,
+    "count": count_case,
+    "onstart": onstart_case,
+    "long": long_case,
+    "ackretry": ackretry_case,
 }
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
-         "hello": ("REMOTE.ACC", "GDSHIM.PRG")}
-ON_TOS100 = {"hello"}
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry")}}
+ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry"}
 
 
 def main(argv):

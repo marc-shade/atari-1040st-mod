@@ -283,3 +283,165 @@ class BatchFormatTest(unittest.TestCase):
         for text in (b"", b"RC1 0000abcd 7 maybe 1 2 0\r\n", b"RC2 0000abcd 7 ok 1 2 0\r\n", b"RC1 0000abcd x ok 1 2 0\r\n",
                      b"\xff\xfe"):
             self.assertIsNone(remote.parse_ack(text), text)
+
+    def test_encode_header_sum(self):
+        """encode is make_batch: the header's sum is the 16-bit sum of the bytes after the header line"""
+        data = remote.encode("0000abcd", 7, ["hello", "wait 100", "tap 1E"])
+        head, body = data.split(b"\r\n", 1)
+        f = head.split()
+        self.assertEqual((f[0], f[1], f[2], f[3]), (b"RC1", b"0000abcd", b"7", b"3"))
+        self.assertEqual(int(f[4], 16), sum(body) & 0xFFFF)
+        changed = bytearray(data)
+        changed[-3] ^= 0x01
+        self.assertNotEqual(sum(bytes(changed).split(b"\r\n", 1)[1]) & 0xFFFF, int(f[4], 16))
+
+    def test_encode_pads_the_file_to_an_even_size(self):
+        """GEMDRIVE v1.1.0 hands back an odd-sized read with its last byte unswapped: the file is even"""
+        for cmds in (["hello"], ["tap 1E"], ["hello", "hello"], ["wait 1", "wait 22", "wait 333"]):
+            for seq in (1, 12, 123):
+                data = remote.encode("0000abcd", seq, cmds)
+                head, body = data.split(b"\r\n", 1)
+                self.assertEqual(len(data) % 2, 0, (cmds, seq))
+                self.assertEqual(int(head.split()[4], 16), sum(body) & 0xFFFF)
+                self.assertEqual([x.rstrip(b" ") for x in body.split(b"\r\n")[:-1]], [c.encode() for c in cmds])
+
+    def test_parse_ack_gives_ok_as_a_bool(self):
+        self.assertIs(remote.parse_ack(b"RC1 0000abcd 7 ok 1 2 0\r\n")["ok"], True)
+        a = remote.parse_ack(b"RC1 0000abcd 7 err 1 2 0\r\nE 0 sum\r\n")
+        self.assertIs(a["ok"], False)
+        self.assertEqual(a["error"], (0, "sum"))
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+    def sleep(self, s):
+        self.now += s
+
+
+class RemoteSendTest(unittest.TestCase):
+    """Remote.send over a Transport on a host folder standing in for D:\\REMOTE, with a clock that only the test moves."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state", "atari-remote.json")
+        self.card = remote.LocalCard(os.path.join(self.tmp.name, "d"))
+        self.card.mkdirs("/REMOTE")
+        self.clock = FakeClock()
+        self.t = remote.Transport(self.card, sleep=self.clock.sleep, clock=self.clock)
+
+    def answer(self, session, seq, text):
+        self.card.put("/REMOTE/ACK.TXT", f"RC1 {session} {seq} {text}".encode())
+
+    def test_session_is_made_once_and_seq_counts_up(self):
+        r = remote.Remote(self.t, self.state)
+        r.send(["hello"], timeout_s=1)
+        with open(self.state) as f:
+            s1 = json.load(f)
+        self.assertRegex(s1["session"], r"^[0-9a-f]{8}$")
+        self.assertEqual(s1["seq"], 1)
+        r2 = remote.Remote(self.t, self.state)
+        r2.send(["hello"], timeout_s=1)
+        with open(self.state) as f:
+            s2 = json.load(f)
+        self.assertEqual((s2["session"], s2["seq"]), (s1["session"], 2))
+
+    def test_send_returns_the_ack_for_its_own_batch(self):
+        r = remote.Remote(self.t, self.state)
+        real_sleep = self.clock.sleep
+        sent = []
+
+        def sleep(s):
+            if not sent:                                    # first poll found nothing: the ST answers now
+                batch = self.t.read("CMD.TXT")
+                f = batch.split(b"\r\n")[0].split()
+                sent.append(batch)
+                self.answer("ffffffff", 1, "ok 0 0 0\r\n")  # another session's: not ours
+                real_sleep(s)
+                self.answer(f[1].decode(), int(f[2]) - 1, "ok 0 0 0\r\n")   # an older seq: not ours
+                self.card.put("/REMOTE/ACK.TXT", b"RC1 %s %s ok 160 100 0\r\n" % (f[1], f[2]))
+            else:
+                real_sleep(s)
+        self.t.sleep = sleep
+        res = r.send(["hello"], timeout_s=20)
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["x"], res["y"], res["seq"]), (160, 100, 1))
+
+    def test_an_err_ack_is_returned_with_its_error(self):
+        r = remote.Remote(self.t, self.state)
+
+        def sleep(s):
+            f = self.t.read("CMD.TXT").split(b"\r\n")[0].split()
+            self.card.put("/REMOTE/ACK.TXT", b"RC1 %s %s err 1 2 0\r\nE 0 sum\r\n" % (f[1], f[2]))
+        self.t.sleep = sleep
+        res = r.send(["hello"], timeout_s=20)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], (0, "sum"))
+
+    def test_send_times_out_with_the_last_ack_seen(self):
+        r = remote.Remote(self.t, self.state)
+        self.answer("ffffffff", 5, "ok 3 4 0\r\n")           # an ACK from someone else's batch: the last one seen
+        res = r.send(["hello"], timeout_s=2)
+        self.assertEqual(res["ok"], False)
+        self.assertEqual(res["error"], "timeout")
+        self.assertEqual((res["last"]["session"], res["last"]["seq"], res["last"]["x"]), ("ffffffff", 5, 3))
+        self.assertGreaterEqual(self.clock.now, 2)
+
+    def test_timeout_without_any_ack_has_no_last(self):
+        res = remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        self.assertEqual((res["ok"], res["error"], res["last"]), (False, "timeout", None))
+
+    def test_seq_saved_before_write(self):
+        seen = []
+        real = self.t.write_batch
+
+        def write_batch(*a):
+            with open(self.state) as f:
+                seen.append(json.load(f)["seq"])
+            return real(*a)
+        self.t.write_batch = write_batch
+        remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        self.assertEqual(seen, [1, 2])
+
+    def test_a_failed_write_does_not_reuse_the_seq(self):
+        def boom(*a):
+            raise card.CardError(500, "io_error", "no")
+        real, self.t.write_batch = self.t.write_batch, boom
+        with self.assertRaises(card.CardError):
+            remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        self.t.write_batch = real
+        remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        with open(self.state) as f:
+            self.assertEqual(json.load(f)["seq"], 2)
+
+    def test_state_path_env_and_default(self):
+        with mock.patch.dict(os.environ, {"ATARI_REMOTE_STATE": "/x/y.json"}):
+            self.assertEqual(remote.state_path(), "/x/y.json")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ATARI_REMOTE_STATE", None)
+            self.assertEqual(remote.state_path(), os.path.expanduser("~/.local/state/atari-remote.json"))
+
+    def test_cli_send_and_status_emit_the_result(self):
+        def run(argv):
+            out = io.StringIO()
+            with mock.patch.dict(os.environ, {"ATARI_REMOTE_STATE": self.state}), \
+                    mock.patch.object(card, "open_card", return_value=self.card), contextlib.redirect_stdout(out):
+                with mock.patch.object(remote, "SEND_TIMEOUT_S", 1):
+                    rc = remote.main(argv)
+            return rc, [json.loads(x) for x in out.getvalue().splitlines()]
+        rc, ev = run(["remote.py", "send", "hello", "tap 1E"])
+        self.assertEqual(rc, 3)
+        self.assertEqual((ev[-1]["ev"], ev[-1]["error"]), ("send", "timeout"))
+        batch = self.card.get("/REMOTE/CMD.TXT")
+        self.assertIn(b"hello\r\ntap 1E\r\n", batch)
+        rc, ev = run(["remote.py", "status"])
+        self.assertIn(b"hello", self.card.get("/REMOTE/CMD.TXT"))
+        self.assertEqual(self.card.get("/REMOTE/CMD.TXT").split(b"\r\n")[0].split()[3], b"1")
+        rc, ev = run(["remote.py", "send"])
+        self.assertEqual(rc, 4)

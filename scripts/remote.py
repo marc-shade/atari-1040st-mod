@@ -14,12 +14,17 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  "big":"ok"|<what failed>}. seen: the ST read the host's CHECK.IN intact; write_ms /
                                  read_ms: the ST's own 200 Hz timing of a 32,000-byte write and read-back through
                                  GEMDRIVE; api_ms: how long the cartridge took to hand CHECK.OUT over
+  send CMD...                    one batch of commands (each argument one command: remote.py send hello "tap 1E"),
+                                 then wait up to 20 s for its ACK: {"ev":"send","ok":bool,"session","seq","x","y",
+                                 "rez","error":[index,word]|null|"timeout","version":...,"last":...}. Session and seq
+                                 live in $ATARI_REMOTE_STATE (default ~/.local/state/atari-remote.json)
+  status                         send "hello" (KEYTBL.BIN rewritten, version, ROM check in the V line)
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 
 For the Hatari harness and later verbs: LocalCard(root) is a host folder with the card calls Transport makes;
 make_batch builds CMD.TXT and parse_ack reads ACK.TXT (formats: the plan's Protocol section).
 Exit: 0 ok; 1 the ST did not see CHECK.IN or its 32 KB check failed; 2 no manage app answering; 3 the device refused,
-or no CHECK.OUT in time; 4 bad arguments.
+or no CHECK.OUT in time (send, status: also an ACK that says err, or no ACK in time); 4 bad arguments.
 
 Gaps / not covered: run only against a fake card and Hatari (atari/test_remote_hatari.py), never yet against the
 cartridge in [G] mode, so the API answering while the ST runs, and GEMDRIVE's real speed, are unmeasured. Replacing
@@ -28,8 +33,10 @@ not seen on the device): for that moment the name is absent, which the ST must t
 file left by a failed rename stays on the card until the next write replaces it. LocalCard models only the rename
 refusal and missing-file errors, not GEMDRIVE's limits or the device's timing.
 """
+import json
 import os
 import re
+import secrets
 import sys
 import time
 
@@ -167,20 +174,29 @@ HEX8 = re.compile(r"^[0-9a-f]{8}$")
 
 def make_batch(session, seq, commands):
     """CMD.TXT: 'RC1 <session:8 hex> <seq> <count> <sum:4 hex>\\r\\n', then one command per line; sum is the 16-bit
-    sum of every byte after the header line."""
+    sum of every byte after the header line. A file of odd size gets one space before the last line's '\\r\\n'
+    (counted in the sum; the ST ignores trailing spaces): GEMDRIVE v1.1.0 hands back an odd-sized read with its
+    last byte unswapped, so the file is always even."""
     if not HEX8.match(session) or not isinstance(seq, int) or seq < 0:
         raise ValueError(f"a batch needs an 8-digit lower-case hex session and a seq >= 0, not {session!r} {seq!r}")
-    if any(not c or "\r" in c or "\n" in c for c in commands):
-        raise ValueError("each command is one non-empty line")
-    body = "".join(c + "\r\n" for c in commands).encode("ascii")
+    if not commands or any(not c.strip() or "\r" in c or "\n" in c for c in commands):
+        raise ValueError("a batch is one or more commands, each one non-empty line")
+    body = "".join(c.rstrip(" ") + "\r\n" for c in commands).encode("ascii")
+    head_len = len(f"RC1 {session} {seq} {len(commands)} 0000\r\n")
+    if (head_len + len(body)) % 2:
+        body = body[:-2] + b" \r\n"
     return f"RC1 {session} {seq} {len(commands)} {sum(body) & 0xFFFF:04x}\r\n".encode("ascii") + body
+
+
+encode = make_batch      # the one implementation; the plan's name for it
 
 
 ACK_HEAD = re.compile(r"^RC1 ([0-9a-f]{8}) (\d+) (ok|err) (-?\d+) (-?\d+) (\d+)$")
 
 
 def parse_ack(data):
-    """ACK.TXT -> {session, seq, status, x, y, rez, error: (command index, word) | None, version: {...} | None}, or
+    """ACK.TXT -> {session, seq, status 'ok'|'err', ok (bool), x, y, rez, error: (command index, word) | None (index 0:
+    the batch header or its count or sum), version: {...} | None}, or
     None when the first line is not an ACK. The V line (after hello) gives version and its key=value fields."""
     try:
         lines = [x.strip() for x in data.decode("ascii").split("\n") if x.strip()]
@@ -189,7 +205,7 @@ def parse_ack(data):
     m = ACK_HEAD.match(lines[0]) if lines else None
     if not m:
         return None
-    a = {"session": m.group(1), "seq": int(m.group(2)), "status": m.group(3), "x": int(m.group(4)),
+    a = {"session": m.group(1), "seq": int(m.group(2)), "status": m.group(3), "ok": m.group(3) == "ok", "x": int(m.group(4)),
          "y": int(m.group(5)), "rez": int(m.group(6)), "error": None, "version": None}
     for x in lines[1:]:
         f = x.split()
@@ -198,6 +214,60 @@ def parse_ack(data):
         elif f[0] == "V" and len(f) >= 3 and f[1] == "REMOTE":
             a["version"] = {"version": f[2], **dict(y.split("=", 1) for y in f[3:] if "=" in y)}
     return a
+
+
+# ---------------------------------------------------------------- sending a batch
+
+SEND_TIMEOUT_S = 20
+STATE_ENV = "ATARI_REMOTE_STATE"
+
+
+def state_path():
+    return os.environ.get(STATE_ENV) or os.path.expanduser("~/.local/state/atari-remote.json")
+
+
+class Remote:
+    """Batches to the accessory over a Transport. The state file holds {"session": 8 hex digits, "seq": n}: the
+    session is made when the file is created, seq counts every batch sent and is saved before the batch is written, so
+    a failed or timed-out send never gives its seq to a later batch."""
+
+    def __init__(self, transport, state_file):
+        self.t, self.state_file = transport, state_file
+
+    def _next_seq(self):
+        try:
+            with open(self.state_file) as f:
+                st = json.load(f)
+            if not HEX8.match(st["session"]) or not isinstance(st["seq"], int):
+                raise ValueError("bad state")
+        except (OSError, ValueError, KeyError, TypeError):
+            st = {"session": secrets.token_hex(4), "seq": 0}
+        st["seq"] += 1
+        os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, self.state_file)
+        return st["session"], st["seq"]
+
+    def send(self, cmds, timeout_s=SEND_TIMEOUT_S):
+        """Write one batch and wait for its ACK: parse_ack's dict for it ('ok' tells whether every command ran), or
+        {"ok": False, "error": "timeout", "last": <the last ACK read, whoever's, or None>}. CardError from the card
+        propagates."""
+        session, seq = self._next_seq()
+        data = make_batch(session, seq, cmds)
+        last = []
+
+        def ours(b):
+            a = parse_ack(b)
+            if a is not None:
+                last[:] = [a]
+            return a is not None and a["session"] == session and a["seq"] == seq
+        self.t.write_batch("CMD.TMP", "CMD.TXT", data)
+        got = self.t.wait_for("ACK.TXT", ours, timeout_s, 0.2)
+        if got is None:
+            return {"ok": False, "error": "timeout", "session": session, "seq": seq, "last": last[0] if last else None}
+        return parse_ack(got)
 
 
 # ---------------------------------------------------------------- the transport check (RCCHECK.TOS)
@@ -254,17 +324,30 @@ def check_read(host, wait_s):
     return 0 if d["seen"] and d["big"] == "ok" else 1
 
 
+def send_verb(host, cmds):
+    res = Remote(Transport(card.open_card(host)), state_path()).send(cmds, SEND_TIMEOUT_S)
+    emit("send", **res)
+    return 0 if res["ok"] else 3
+
+
 def main(argv):
     args = list(argv[1:])
     host = card.DEFAULT_HOST
     if len(args) >= 2 and args[0] == "--host":
         host = args[1]
         args = args[2:]
-    if not args or args[0] != "check":
+    if not args or args[0] not in ("check", "send", "status"):
         print(__doc__)
         return 4
     rest = args[1:]
     try:
+        if args[0] == "status":
+            return send_verb(host, ["hello"])
+        if args[0] == "send":
+            if not rest:
+                emit("error", error="send needs at least one command, e.g. remote.py send hello")
+                return 4
+            return send_verb(host, rest)
         if "--upload" in rest:
             tool = rest[rest.index("--tool") + 1] if "--tool" in rest[:-1] else default_tool()
             if not os.path.isfile(tool):
