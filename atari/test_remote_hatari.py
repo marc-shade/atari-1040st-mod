@@ -8,13 +8,13 @@ D: stands for the card's GEMDRIVE folder, so D:\\REMOTE\\ is the card's /REMOTE/
   the case's work folder). Programs are started by RUNARGS.TOS (Hatari's --auto passes no command line) through
   GDBUGS.TOS, which refuses the GEMDOS calls DevOps GEMDRIVE v1.1.0 gets wrong (Fseek, Fread over 4,096 bytes or of
   an odd count).
-- REMOTE.ACC cases: Marc's TOS 1.00 dump in low resolution, booting from a floppy image A: built with
+- REMOTE.ACC cases: TOS 1.00 or 1.04 in low resolution, booting from a floppy image A: built with
   scripts/stdisk.py (FLOPPY: REMOTE.ACC and DESKTOP.INF, from atari/remote_desk.inf, in the root, AUTO\\GDSHIM.PRG,
-  which keeps the GDBUGS refusals resident; the dclick and click cases add KEYTEST.PRG to the root), with one GEMDOS
-  drive D: on the host folder d/ of the case's work folder. Hatari's own boot-from-hard-disk default is turned off (tos100_args). The host side writes batches into
-  d/REMOTE with remote.Transport over remote.LocalCard, exactly as remote.py does over the cartridge, and reads
-  ACK.TXT back. Every GEMDOS call is traced to trace.txt; a batch is sent only once the trace shows the accessory
-  looking for D:\\REMOTE\\CMD.TXT.
+  which keeps the GDBUGS refusals resident; cases using KEYTEST add KEYTEST.PRG to the root), with one GEMDOS drive
+  D: on the host folder d/ of the case's work folder. Hatari boots from the floppy (floppy_args). The host side
+  writes batches into d/REMOTE with remote.Transport over remote.LocalCard and reads ACK.TXT back. Every GEMDOS
+  call is traced to trace.txt. The host starts sending batches once the trace shows the accessory looking for
+  D:\\REMOTE\\CMD.TXT.
 
 A case that raises an exception is reported as FAIL with the exception, and the suite goes on.
 
@@ -65,14 +65,17 @@ Cases (default: all):
              including repeated input in real time to measure keyboard pacing
   keyfull    KEYTEST started as in dclick: an 80-make burst gives E 64 full; 63 keys arrive and a later tap works.
              A full queue still allows modifier edges, ordinary breaks and Alt+Up, then refuses a character tap.
+  tos104     TOS 1.04 reports a different CRC and inject=ring. KEYTEST records unshifted and shifted taps and a
+             mouse click. A Shift edge is accepted without a key word, and the full ring accepts taps after draining.
   held       Shift down alone, on a failed batch, and before shot: no Shift stays held and shot refuses the key
   wait       at normal Hatari speed, wait 1000 adds about one second to the ACK; invalid delays give E <i> args
 
---work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
-/usr/share/hatari/tos.img, the tools each case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote
-gdshim keytest; nothing here builds them), and for the REMOTE.ACC cases mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30)
-from $TOS100, else $ATARI_HOME/roms/tos100-own-1040st-20261025.img. Hatari runs those without --fast-boot, which
-patches the ROM in memory and so changes the CRC the accessory checks.
+--work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and the tools each
+case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote gdshim keytest). The RCCHECK cases use
+/usr/share/hatari/tos.img. The REMOTE.ACC cases need mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30) from
+$TOS100 or $ATARI_HOME/roms/tos100-own-1040st-20261025.img. The tos104 case uses $TOS104 or
+/data/retro/roms/tos104us.img and reports SKIP if that ROM is absent. Hatari runs the accessory cases without
+--fast-boot, which patches the ROM in memory and so changes the CRC the accessory checks.
 
 Gaps / not covered: EmuTOS and Hatari's GEMDOS drive stand in for TOS 1.00 and the cartridge's GEMDRIVE; GDBUGS and
 GDSHIM reproduce only the refusals, none of GEMDRIVE's other behavior, and nothing here limits writes to 4,000 bytes.
@@ -92,6 +95,7 @@ import io
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -107,7 +111,7 @@ EMUTOS = "/usr/share/hatari/tos.img"
 
 class Hatari:
     """One Hatari run: a 1040ST with 1 MB, the ST's console text in hatari.out, keys through the command fifo.
-    tos_args picks the TOS and the drives: emutos_args (the default, EmuTOS with --auto PROGRAM) or tos100_args."""
+    tos_args picks the TOS and the drives: emutos_args (the default, EmuTOS with --auto PROGRAM) or floppy_args."""
 
     def __init__(self, work, auto=None, tos_args=None):
         self.work = work
@@ -164,8 +168,8 @@ def emutos_args(drives, auto):
     return ["--tos", EMUTOS, "--tos-res", "med", "--harddrive", drives, "--auto", auto, "--fast-boot", "on"]
 
 
-def tos100_args(work, rom, floppy, d):
-    """Marc's TOS 1.00 in low resolution, booting from floppy A:, one GEMDOS drive D: on the host folder d, and a
+def floppy_args(work, rom, floppy, d):
+    """TOS in low resolution, booting from floppy A:, one GEMDOS drive D: on the host folder d, and a
     trace of every GEMDOS call in trace.txt. Hatari's --harddrive also makes the hard disk the boot drive; the
     configuration file given after it turns that off, so TOS boots from A: (AUTO folder, accessories, DESKTOP.INF)
     as the real ST does. --alert-level fatal: Hatari's warning that its GEMDOS drive wants TOS 1.04 or later would
@@ -182,6 +186,10 @@ def tos100_rom():
     """Marc's TOS 1.00 dump: $TOS100, else $ATARI_HOME/roms (as atari/test_stprobe_hatari.sh)"""
     home = os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
     return os.environ.get("TOS100") or os.path.join(home, "roms", "tos100-own-1040st-20261025.img")
+
+
+def tos104_rom():
+    return os.environ.get("TOS104") or "/data/retro/roms/tos104us.img"
 
 
 def rom_crc(path):
@@ -304,9 +312,10 @@ def tail(path, n=600):
         return ""
 
 
-def boot_remote(work, tools, rd_files=None, extra=()):
+def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
     """D: (host folder work/d) with an empty REMOTE folder plus rd_files {name: bytes}, the test floppy, and Hatari
-    booted on TOS 1.00 until REMOTE.ACC's first look for D:\\REMOTE\\CMD.TXT shows in the GEMDOS trace.
+    booted on the supplied ROM (default TOS 1.00) until REMOTE.ACC's first look for D:\\REMOTE\\CMD.TXT shows in
+    the GEMDOS trace.
     -> (Hatari, D: host path, None) or (Hatari, D: host path, what went wrong)."""
     d = os.path.join(work, "d")
     shutil.rmtree(d, ignore_errors=True)
@@ -319,7 +328,7 @@ def boot_remote(work, tools, rd_files=None, extra=()):
     trace = os.path.join(work, "trace.txt")
     if os.path.exists(trace):
         os.unlink(trace)
-    h = Hatari(work, tos_args=tos100_args(work, tos100_rom(), img, d))
+    h = Hatari(work, tos_args=floppy_args(work, rom or tos100_rom(), img, d))
     if not h.wait_for(lambda: trace_has(trace, b'Fopen("D:\\REMOTE\\CMD.TXT"'), 90):
         return h, d, f"REMOTE.ACC never looked for D:\\REMOTE\\CMD.TXT; trace ends {tail(trace)!r}"
     return h, d, None
@@ -723,10 +732,11 @@ def frame_at(pal, scr, x, y, w, h):
 PARK = (300, 195)                                 # the pointer's place while a screenshot is taken: desktop, no icon
 
 
-def open_a_window(r, d, check, name):
+def open_a_window(r, d, check, name, bounds=None):
     """double-click the A: icon (DESKTOP.INF puts it in the desktop's first row, first column, so it is the topmost
     icon image on the accessory's screenshot) and check, on the next screenshot, that the A: window's frame is where
-    DESKTOP.INF's first #W line puts it -> (x, y, w, h, [palette], screen) or None (check already failed)"""
+    DESKTOP.INF's first #W line puts it (or at the supplied bounds) -> (x, y, w, h, [palette], screen) or None
+    (check already failed)"""
     a, shot = take_shot(r, d)
     if shot is None:
         check(name, False, f"first shot failed: {a}")
@@ -744,7 +754,7 @@ def open_a_window(r, d, check, name):
     time.sleep(2)                                 # the window is drawn
     a, shot = take_shot(r, d)
     try:
-        wx, wy, ww, wh = inf_window()
+        wx, wy, ww, wh = bounds if bounds is not None else inf_window()
     except (OSError, ValueError) as e:
         check(name, False, f"could not read the A: window position: {e}")
         return None
@@ -754,13 +764,13 @@ def open_a_window(r, d, check, name):
     return wx, wy, ww, wh, shot[0], shot[1]
 
 
-def start_keytest(r, d, check, name):
+def start_keytest(r, d, check, name, bounds=None):
     """open the A: window, find KEYTEST.PRG's icon in it and double-click that; -> None when KEYTEST.TXT starts with
     START, else check already failed (False). The window lists A:'s root by name: AUTO, DESKTOP.INF, KEYTEST.PRG,
     REMOTE.ACC, so KEYTEST.PRG is the third icon image from the left; the screenshot must agree: four icon images in
     the window, the second and fourth the same picture (two documents), the third unlike both of the first two (an
     application, not a folder or a document)."""
-    got = open_a_window(r, d, check, name)
+    got = open_a_window(r, d, check, name, bounds)
     if got is None:
         return False
     wx, wy, ww, wh, pal, scr = got
@@ -795,12 +805,12 @@ def wait_file(path, pred, seconds):
 KEYTEST_FLOPPY = [("KEYTEST.PRG", "/", "KEYTEST.PRG")]
 
 
-def mouse_boot(work, tools, extra=()):
+def mouse_boot(work, tools, extra=(), rom=None):
     os.makedirs(work, exist_ok=True)
     st = os.path.join(work, "state.json")
     if os.path.exists(st):
         os.unlink(st)
-    h, d, why = boot_remote(work, tools, extra=extra)
+    h, d, why = boot_remote(work, tools, extra=extra, rom=rom)
     if why is None:
         time.sleep(3)                             # the desktop is drawn
     return h, d, why, remote.Remote(remote.Transport(remote.LocalCard(d)), st)
@@ -1118,6 +1128,55 @@ def keyfull_case(work, tools, check):
         return check(name, False, str(e))
 
 
+def tos104_case(work, tools, check):
+    name = "tos104"
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY, rom=tos104_rom())
+    try:
+        if why:
+            return check(name, False, why)
+        hello = r.send(["hello"], 10)
+        version = hello.get("version") or {}
+        crc = version.get("rom", "")
+        if not hello["ok"] or not re.fullmatch(r"[0-9a-f]{8}", crc) or int(crc, 16) == TOS100_CRC \
+                or version.get("inject") != "ring":
+            return check(name, False, f"expected a non-TOS 1.00 CRC and inject=ring; hello ACK {hello}")
+        # TOS 1.04 opens A: at a different position with the same DESKTOP.INF.
+        if start_keytest(r, d, check, name, bounds=(0, 56, 304, 96)) is False:
+            return False
+        if why := real_time(h):
+            return check(name, False, why)
+
+        keytest = os.path.join(d, "KEYTEST.TXT")
+        for cmd in ("tap 1E", "tap 1E s", "key 2A d", "click 100 120 l"):
+            ack = r.send([cmd], 10)
+            if not ack["ok"]:
+                return check(name, False, f"{cmd}: ACK {ack}")
+        want = ["K 1e61", "K 1e41"]
+        click = wait_file(keytest, lambda b: any(line.rstrip() == b"B 100 120 1 1" for line in b.splitlines()), 8)
+        log = tail(keytest)
+        if not click or key_words(log.encode("latin-1")) != want:
+            return check(name, False, f"expected unshifted and shifted taps, no Shift word, and a click; log {log!r}")
+
+        ack = r.send(["key 1E d"] * 80, 10)
+        if (ack.get("status"), ack["error"]) != ("err", (64, "full")):
+            return check(name, False, f"expected E 64 full; ACK {ack}")
+        want.extend(["K 1e61"] * 63)
+        drained = wait_file(keytest, lambda b: len(key_words(b)) >= len(want), 8)
+        if not drained:
+            return check(name, False, f"timed out draining the ring; KEYTEST.TXT ends {tail(keytest)!r}")
+
+        ack = r.send(["tap 30", "tap 30 s"], 10)
+        want.extend(["K 3062", "K 3042"])
+        seen = wait_file(keytest, lambda b: len(key_words(b)) >= len(want), 8)
+        got = key_words(tail(keytest, 3000).encode("latin-1"))
+        if not ack["ok"] or not seen or got != want:
+            return check(name, False, f"expected 63 burst words and two recovery taps; ACK {ack}, words {got}")
+        return check(name, True, f"rom={crc} inject=ring; K 1e61 and K 1e41, Shift produced no word, click arrived; "
+                                 "E 64 full, 63 burst words and both recovery taps arrived")
+    finally:
+        h.quit()
+
+
 def held_case(work, tools, check):
     name = "held"
     h, d, why, r = mouse_boot(work, tools)
@@ -1190,6 +1249,7 @@ CASES = {
     "heldshot": heldshot_case,
     "type": type_case,
     "keyfull": keyfull_case,
+    "tos104": tos104_case,
     "held": held_case,
     "wait": wait_case,
 }
@@ -1197,7 +1257,7 @@ NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("R
          **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
                                                    "range", "menu", "drag", "release", "twoclick", "heldshot", "held",
                                                    "wait")},
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type", "keyfull")}}
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type", "keyfull", "tos104")}}
 ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
              "drag", "release", "twoclick", "heldshot", "type", "keyfull", "held", "wait"}
 
@@ -1229,6 +1289,7 @@ def main(argv):
                                                os.path.join(HERE, "..", "scripts", "stdisk.py"))
                              if not os.path.isfile(path)]
     results = []
+    skipped = 0
 
     def check(name, ok, detail):
         results.append(ok)
@@ -1236,6 +1297,20 @@ def main(argv):
         return ok
 
     for n in names:
+        if n == "tos104":
+            path = tos104_rom()
+            try:
+                mode = os.stat(path).st_mode
+            except FileNotFoundError:
+                print(f"SKIP {n}: TOS 1.04 ROM is absent at {path} ($TOS104)", flush=True)
+                skipped += 1
+                continue
+            except OSError as e:
+                check(n, False, f"cannot check TOS 1.04 ROM at {path}: {e}")
+                continue
+            if not stat.S_ISREG(mode):
+                check(n, False, f"TOS 1.04 ROM at {path} is not a regular file")
+                continue
         missing = [t for t in NEEDS[n] if not os.path.isfile(os.path.join(tools, t))]
         if missing:
             check(n, False, f"missing {', '.join(missing)} in {tools}")
@@ -1243,10 +1318,10 @@ def main(argv):
         if not have_hatari:
             check(n, False, "hatari is missing")
             continue
-        if n in ON_TOS100:
-            if not rom_ok:
-                check(n, False, f"needs Marc's TOS 1.00 dump (CRC-32 $D331AF30) at {rom} ($TOS100)")
-                continue
+        if n in ON_TOS100 and not rom_ok:
+            check(n, False, f"needs Marc's TOS 1.00 dump (CRC-32 $D331AF30) at {rom} ($TOS100)")
+            continue
+        if n in ON_TOS100 or n == "tos104":
             if missing_mtools or missing_floppy_inputs:
                 check(n, False, f"missing {', '.join(missing_mtools + missing_floppy_inputs)}")
                 continue
@@ -1257,8 +1332,8 @@ def main(argv):
             CASES[n](os.path.join(work, n), tools, check)
         except Exception as e:                    # a case that raises fails; the suite goes on to the next one
             check(n, False, f"the case raised {type(e).__name__}: {e}")
-    print(f"remote hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail", flush=True)
-    return 0 if results and all(results) else 1
+    print(f"remote hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip", flush=True)
+    return 0 if all(results) else 1
 
 
 if __name__ == "__main__":
