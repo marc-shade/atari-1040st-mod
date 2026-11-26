@@ -29,8 +29,20 @@
  * ACK.TXT is written as ACK.TMP, then an old ACK.TXT is deleted (GEMDOS rename refuses an existing name), then
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
  * Commands in this version: hello (rewrite KEYTBL.BIN: Keytbl's unshifted, shifted and Caps Lock tables, 128 bytes
- * each); shot (SCREEN.PI, below). Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch to
- * an even size that way).
+ * each); shot (SCREEN.PI, below); the mouse commands (below). Anything else: err, "E <i> unknown". Trailing spaces on
+ * a command line are ignored (the host pads a batch to an even size that way).
+ *
+ * Mouse: move <x> <y>, down l|r, up l|r, click <x> <y> l|r, dclick <x> <y> (left), drag <x1> <y1> <x2> <y2> (left).
+ * Coordinates are screen pixels; a point outside the current resolution (low 320 x 200, medium 640 x 200, high
+ * 640 x 400) is refused with "E <i> range" before anything is sent; a malformed line is "E <i> args". Every packet is
+ * one IKBD relative packet [$F8 | held buttons, dx, dy] handed to the live mousevec (aes.S mouse_packet: Supexec,
+ * IPL 6, accessory context only), then a 20 ms AES timer wait so GEM sees it. A move reads the position with
+ * graf_mkstate, sends deltas of at most 100 per packet, reads back and corrects, four rounds in all; still more than
+ * 1 pixel off: "E <i> move". The held buttons stay set in the packets of a move (a drag). After a button edge the
+ * pointer stays still for 600 ms before it moves again: the AES reports a press only once its double-click wait is
+ * over, with the pointer position of that moment (in Hatari a drag that moved 400 ms after the press was taken as a
+ * click where the pointer had gone; 500 ms worked). A click or double-click is all its edges, 20 ms apart, inside
+ * one command. When the batch ends, ran or failed, every button still held is released (one packet).
  *
  * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
  * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
@@ -49,7 +61,11 @@
  * read comes back with its last byte unswapped (hence the host's even padding). A batch longer than BATCH_MAX bytes
  * loses its lines past that and is refused by count or sum. Desk menu clicks (AC_OPEN) are ignored. Tested in Hatari
  * only (atari/test_remote_hatari.py), with Hatari's GEMDOS drive standing in for GEMDRIVE; the "ring" and "none"
- * answers are not reached on Marc's ROM.
+ * answers are not reached on Marc's ROM. Mouse: tested in low resolution only; the 600 ms settle is measured against
+ * Hatari's default double-click rate, not a rate set slower with the Control Panel, nor on the real ST; a program
+ * that replaces mousevec or scales the motion gets "E <i> move" after four rounds; two clicks at one spot in
+ * successive commands come within the double-click wait and may count as a double-click; the right button is not
+ * exercised by any test.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -79,6 +95,8 @@ extern i32 xb_setcolor(i32 index, i32 color);
 extern i32 wind_update(i32 mode);
 extern i32 bi_kbshift(i32 mode);
 extern i32 sv_readable(i32 addr, i32 word);
+extern i32 evnt_timer(i32 ms);
+extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
 
 #define VERSION "1"
 #define MU_MESAG 0x10
@@ -91,6 +109,12 @@ extern i32 sv_readable(i32 addr, i32 word);
 #define SHOT_CHUNK 4000                /* one Fwrite of a shot: even, GEMDRIVE's limit */
 #define SHOT_SIZE (34 + 32000)
 #define BATCH_MAX 6000                 /* CMD.TXT bytes kept: a multiple of CHUNK */
+#define PACE_MS 20                     /* the AES timer wait after every mouse packet */
+#define STEP_MAX 100                   /* the largest delta in one packet */
+#define SETTLE_MS 600                  /* after a button edge, before the pointer moves again */
+#define MOVE_ROUNDS 4                  /* a move, then up to 3 corrections */
+#define IK_LEFT 2                      /* IKBD packet button bits */
+#define IK_RIGHT 1
 
 static char path[256], path2[256];
 static char cmdbuf[BATCH_MAX + 2];
@@ -107,6 +131,8 @@ static int have_last;
 static int started;                    /* the first look at CMD.TXT is done */
 static int ack_pending;                /* ack[0..ack_len) still has to reach ACK.TXT */
 static i32 ack_len;
+static int held;                       /* the IKBD button bits this accessory pressed and has not released */
+static int edged;                      /* a button edge was sent since the pointer last moved */
 
 /* a GEMDRIVE path: the whole 256-byte buffer is readable and zero past the name */
 static const char *at(char *buf, const char *s)
@@ -231,6 +257,154 @@ static int do_shot(void)
     if (w < 0 || c < 0) return -1;
     gd_fdelete(at(path2, "D:\\REMOTE\\SCREEN.PI"));     /* Frename will not replace an existing name */
     return gd_frename(at(path, "D:\\REMOTE\\SCREEN.TMP"), path2) >= 0 ? 0 : -1;
+}
+
+/* ---- the mouse ---- */
+
+/* one packet with the held buttons and this motion, then PACE_MS for GEM to see it */
+static void packet(i32 dx, i32 dy)
+{
+    mouse_packet(0xF8 | held, dx & 0xff, dy & 0xff);
+    evnt_timer(PACE_MS);
+}
+
+/* the pointer to (x, y), already checked against the screen: 0 there (within 1 pixel), -1 not */
+static int move_to(i32 x, i32 y)
+{
+    i16 ms[4];
+    i32 dx, dy, sx, sy;
+    int round;
+    for (round = 0; round < MOVE_ROUNDS; round++) {
+        graf_mkstate(ms);
+        dx = x - ms[0];
+        dy = y - ms[1];
+        if (!dx && !dy) return 0;
+        if (edged) {
+            evnt_timer(SETTLE_MS);
+            edged = 0;
+        }
+        while (dx || dy) {
+            sx = dx > STEP_MAX ? STEP_MAX : dx < -STEP_MAX ? -STEP_MAX : dx;
+            sy = dy > STEP_MAX ? STEP_MAX : dy < -STEP_MAX ? -STEP_MAX : dy;
+            packet(sx, sy);
+            dx -= sx;
+            dy -= sy;
+        }
+    }
+    graf_mkstate(ms);
+    dx = x - ms[0];
+    dy = y - ms[1];
+    return (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) ? 0 : -1;
+}
+
+/* one button edge at the pointer's position */
+static void button(int bit, int down)
+{
+    held = down ? held | bit : held & ~bit;
+    packet(0, 0);
+    edged = 1;
+}
+
+/* every button this accessory holds up again (batch end, any error) */
+static void release_all(void)
+{
+    if (held) {
+        held = 0;
+        packet(0, 0);
+        edged = 1;
+    }
+}
+
+/* the arguments of a mouse command: decimal numbers (a leading '-' allowed, so a negative one reads as out of range)
+   and, last, an optional l or r. -> how many numbers, -1 when the line is not that shape */
+static int args(const char *s, i32 *num, int max, int *bit)
+{
+    int n = 0, neg;
+    i32 v;
+    *bit = 0;
+    for (;;) {
+        if (*s == 0) return n;
+        if (*s != ' ') return -1;
+        while (*s == ' ') s++;
+        if ((s[0] == 'l' || s[0] == 'r') && (s[1] == 0 || s[1] == ' ')) {
+            if (*bit) return -1;
+            *bit = s[0] == 'l' ? IK_LEFT : IK_RIGHT;
+            s++;
+            while (*s == ' ') s++;
+            return *s ? -1 : n;
+        }
+        neg = *s == '-';
+        if (neg) s++;
+        if (*s < '0' || *s > '9' || n == max) return -1;
+        for (v = 0; *s >= '0' && *s <= '9'; s++) {
+            if (v > 99999) return -1;
+            v = v * 10 + (*s - '0');
+        }
+        num[n++] = neg ? -v : v;
+    }
+}
+
+/* the word after the command name, or 0 when line does not start with name followed by a space or its end */
+static const char *after(const char *line, const char *name)
+{
+    while (*name) if (*line++ != *name++) return 0;
+    return (*line == ' ' || *line == 0) ? line : 0;
+}
+
+/* a point on the screen in the current resolution: low 320 x 200, medium 640 x 200, high 640 x 400 */
+static int on_screen(i32 x, i32 y)
+{
+    i32 rez = xb_getrez(), w = rez == 0 ? 320 : 640, h = rez == 2 ? 400 : 200;
+    return x >= 0 && x < w && y >= 0 && y < h;
+}
+
+/* a mouse command: 0 done, 1 not a mouse command, else *why set and -1 */
+static int mouse_cmd(const char *line, const char **why)
+{
+    const char *a;
+    i32 v[4];
+    int bit;
+    if ((a = after(line, "move")) != 0) {
+        if (args(a, v, 2, &bit) != 2 || bit) goto bad;
+        if (!on_screen(v[0], v[1])) goto range;
+        if (move_to(v[0], v[1]) < 0) goto missed;
+    } else if ((a = after(line, "down")) != 0 || (a = after(line, "up")) != 0) {
+        if (args(a, v, 0, &bit) != 0 || !bit) goto bad;
+        button(bit, line[0] == 'd');
+    } else if ((a = after(line, "click")) != 0) {
+        if (args(a, v, 2, &bit) != 2 || !bit) goto bad;
+        if (!on_screen(v[0], v[1])) goto range;
+        if (move_to(v[0], v[1]) < 0) goto missed;
+        button(bit, 1);
+        button(bit, 0);
+    } else if ((a = after(line, "dclick")) != 0) {
+        if (args(a, v, 2, &bit) != 2 || bit) goto bad;
+        if (!on_screen(v[0], v[1])) goto range;
+        if (move_to(v[0], v[1]) < 0) goto missed;
+        button(IK_LEFT, 1);
+        button(IK_LEFT, 0);
+        button(IK_LEFT, 1);
+        button(IK_LEFT, 0);
+    } else if ((a = after(line, "drag")) != 0) {
+        if (args(a, v, 4, &bit) != 4 || bit) goto bad;
+        if (!on_screen(v[0], v[1]) || !on_screen(v[2], v[3])) goto range;
+        if (move_to(v[0], v[1]) < 0) goto missed;
+        button(IK_LEFT, 1);
+        if (move_to(v[2], v[3]) < 0) goto missed;
+        button(IK_LEFT, 0);
+    } else {
+        return 1;
+    }
+    return 0;
+bad:
+    *why = "args";
+    return -1;
+range:
+    *why = "range";
+    return -1;
+missed:
+    *why = "move";
+    return -1;
 }
 
 static char *put_version(char *p)
@@ -412,12 +586,15 @@ static void poll(void)
             else hello = 1;
         } else if (line_is(line, "shot")) {
             if (do_shot() < 0) { err = idx; why = "shot"; }
-        } else {
+        } else if ((r = mouse_cmd(line, &why)) < 0) {
+            err = idx;
+        } else if (r == 1) {
             err = idx;
             why = "unknown";
         }
         line = e + 1;
     }
+    release_all();                                         /* nothing stays held after a batch, ended or failed */
     make_ack(session, seq, err, why, hello);
     deliver_ack();
     return;

@@ -23,12 +23,20 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  "x":..,"y":..}. An old SCREEN.PI on the card is removed first, and a timeout, an err
                                  ACK or an unusable SCREEN.PI gives {"ok":false,...} with no "png"
   status                         send "hello" (KEYTBL.BIN rewritten, version, ROM check in the V line)
+  move X Y                       the mouse: each verb is one batch of one command (mouse_command), its ACK
+  click X Y [--button B]         emitted as send's is but with ev the verb's name. move: the pointer to screen pixel
+  dclick X Y                     X, Y; click: move, press, release (B left or right, default left); dclick: two
+  drag X1 Y1 X2 Y2               left clicks; drag: to X1 Y1, left down, to X2 Y2, left up; down / up: one edge
+  down [--button B]              of button B where the pointer is. Coordinates are whole numbers >= 0; whether they
+  up [--button B]                are on the screen is the ST's call (current resolution: "E 1 range" in the ACK,
+                                 nothing pressed). The ST releases every button still held when a batch ends
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 
 For the Hatari harness and later verbs: LocalCard(root) is a host folder with the card calls Transport makes;
 make_batch builds CMD.TXT and parse_ack reads ACK.TXT (formats: the plan's Protocol section).
 Exit: 0 ok; 1 the ST did not see CHECK.IN or its 32 KB check failed; 2 no manage app answering; 3 the device refused,
-or no CHECK.OUT in time (send, status: also an ACK that says err, or no ACK in time); 4 bad arguments.
+or no CHECK.OUT in time (send, status, shot and the mouse verbs: also an ACK that says err, or no ACK in time);
+4 bad arguments.
 
 Gaps / not covered: run only against a fake card and Hatari (atari/test_remote_hatari.py), never yet against the
 cartridge in [G] mode, so the API answering while the ST runs, and GEMDRIVE's real speed, are unmeasured. Replacing
@@ -357,10 +365,36 @@ def check_read(host, wait_s):
     return 0 if d["seen"] and d["big"] == "ok" else 1
 
 
-def send_verb(host, cmds):
+def send_verb(host, cmds, ev="send"):
     res = Remote(Transport(card.open_card(host)), state_path()).send(cmds, SEND_TIMEOUT_S)
-    emit("send", **res)
+    emit(ev, **res)
     return 0 if res["ok"] else 3
+
+
+# verb -> how many coordinates, whether --button is taken
+MOUSE_VERBS = {"move": (2, False), "click": (2, True), "dclick": (2, False), "drag": (4, False), "down": (0, True),
+               "up": (0, True)}
+BUTTONS = {"left": "l", "right": "r"}
+
+
+def mouse_command(verb, args):
+    """remote.py's mouse verb arguments -> the batch command (the plan's Protocol): 'click 10 20 --button left' ->
+    'click 10 20 l'. The button defaults to left. Raises ValueError for anything else."""
+    n, takes_button = MOUSE_VERBS[verb]
+    args = list(args)
+    button = "left"
+    if "--button" in args:
+        i = args.index("--button")
+        if not takes_button or i + 1 >= len(args) or args[i + 1] not in BUTTONS:
+            raise ValueError(f"{verb}: --button takes left or right" if takes_button else f"{verb} takes no --button")
+        button = args[i + 1]
+        del args[i:i + 2]
+    if len(args) != n or not all(re.fullmatch(r"[0-9]{1,5}", a) for a in args):
+        raise ValueError(f"{verb} needs {n} pixel coordinates (whole numbers >= 0), not {' '.join(args) or 'none'}")
+    words = [verb, *[str(int(a)) for a in args]]
+    if takes_button:
+        words.append(BUTTONS[button])
+    return " ".join(words)
 
 
 def shot_verb(host, out):
@@ -375,7 +409,7 @@ def main(argv):
     if len(args) >= 2 and args[0] == "--host":
         host = args[1]
         args = args[2:]
-    if not args or args[0] not in ("check", "send", "status", "shot"):
+    if not args or args[0] not in ("check", "send", "status", "shot", *MOUSE_VERBS):
         print(__doc__)
         return 4
     rest = args[1:]
@@ -387,6 +421,8 @@ def main(argv):
                 emit("error", error="usage: remote.py shot [--out PNG]")
                 return 4
             return shot_verb(host, rest[1] if rest else None)
+        if args[0] in MOUSE_VERBS:
+            return send_verb(host, [mouse_command(args[0], rest)], args[0])
         if args[0] == "send":
             if not rest:
                 emit("error", error="send needs at least one command, e.g. remote.py send hello")

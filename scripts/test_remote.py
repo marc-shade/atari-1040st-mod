@@ -552,3 +552,77 @@ class ShotTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual((ev["ev"], ev["png"], ev["rez"], ev["x"], ev["y"]), ("shot", self.out, 1, 160, 100))
         self.assertTrue(os.path.isfile(self.out))
+
+
+class MouseVerbTest(unittest.TestCase):
+    """The host's mouse verbs: each one is one batch of one command, in the plan's Protocol words."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state.json")
+        self.card = remote.LocalCard(os.path.join(self.tmp.name, "d"))
+        self.card.mkdirs("/REMOTE")
+
+    def test_mouse_command_lines(self):
+        m = remote.mouse_command
+        self.assertEqual(m("click", ["10", "20", "--button", "left"]), "click 10 20 l")
+        self.assertEqual(m("click", ["10", "20", "--button", "right"]), "click 10 20 r")
+        self.assertEqual(m("click", ["10", "20"]), "click 10 20 l")
+        self.assertEqual(m("move", ["0", "199"]), "move 0 199")
+        self.assertEqual(m("dclick", ["36", "28"]), "dclick 36 28")
+        self.assertEqual(m("drag", ["160", "21", "200", "41"]), "drag 160 21 200 41")
+        self.assertEqual(m("down", []), "down l")
+        self.assertEqual(m("down", ["--button", "right"]), "down r")
+        self.assertEqual(m("up", ["--button", "left"]), "up l")
+
+    def test_mouse_command_refuses_bad_arguments(self):
+        for verb, a in (("click", ["10"]), ("click", ["10", "20", "--button", "middle"]), ("move", ["a", "b"]),
+                        ("move", ["1", "2", "3"]), ("dclick", ["1", "2", "--button", "left"]), ("drag", ["1", "2", "3"]),
+                        ("down", ["5"]), ("up", ["--button"]), ("move", ["-1", "2"]), ("move", ["1.5", "2"])):
+            with self.assertRaises(ValueError, msg=f"{verb} {a}"):
+                remote.mouse_command(verb, a)
+
+    def run_cli(self, argv, answer=None):
+        """remote.main with the local card; answer: an ACK status the fake ST writes for the batch, else no ACK"""
+        clock = FakeClock()
+        t = remote.Transport(self.card, sleep=clock.sleep, clock=clock)
+        if answer:
+            def sleep(s):
+                f = t.read("CMD.TXT").split(b"\r\n")[0].split()
+                self.card.put("/REMOTE/ACK.TXT", b"RC1 %s %s %s 10 20 0\r\n" % (f[1], f[2], answer.encode()))
+                clock.sleep(s)
+            t.sleep = sleep
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"ATARI_REMOTE_STATE": self.state}), \
+                mock.patch.object(card, "open_card", return_value=self.card), \
+                mock.patch.object(remote, "Transport", return_value=t), \
+                mock.patch.object(remote, "SEND_TIMEOUT_S", 1), contextlib.redirect_stdout(out):
+            rc = remote.main(argv)
+        return rc, [json.loads(x) for x in out.getvalue().splitlines()]
+
+    def body(self):
+        return self.card.get("/REMOTE/CMD.TXT").split(b"\r\n", 1)[1]
+
+    def test_cli_click_sends_one_batch_and_emits_the_ack(self):
+        rc, ev = self.run_cli(["remote.py", "click", "10", "20", "--button", "left"], answer="ok")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.body().rstrip(b" \r\n"), b"click 10 20 l")
+        self.assertEqual((ev[-1]["ev"], ev[-1]["ok"], ev[-1]["x"], ev[-1]["y"]), ("click", True, 10, 20))
+
+    def test_cli_each_mouse_verb(self):
+        for argv, line in ((["move", "5", "6"], b"move 5 6"), (["dclick", "7", "8"], b"dclick 7 8"),
+                           (["drag", "1", "2", "3", "4"], b"drag 1 2 3 4"), (["down", "--button", "right"], b"down r"),
+                           (["up"], b"up l")):
+            rc, ev = self.run_cli(["remote.py", *argv])
+            self.assertEqual(rc, 3, argv)
+            self.assertEqual(self.body().rstrip(b" \r\n"), line)
+            self.assertEqual((ev[-1]["ev"], ev[-1]["error"]), (argv[0], "timeout"))
+
+    def test_cli_err_ack_exits_3_and_bad_arguments_exit_4_without_a_batch(self):
+        rc, ev = self.run_cli(["remote.py", "click", "999", "999"], answer="err")
+        self.assertEqual((rc, ev[-1]["ok"]), (3, False))
+        self.card.rm("/REMOTE/CMD.TXT")
+        rc, ev = self.run_cli(["remote.py", "click", "10"])
+        self.assertEqual((rc, ev[-1]["ev"]), (4, "error"))
+        self.assertIsNone(self.card.stat("/REMOTE/CMD.TXT"))

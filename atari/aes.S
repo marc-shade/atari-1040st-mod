@@ -7,12 +7,17 @@
 | PC-relative addresses on every call, since a position-independent program holds no absolute address.
 | d0-d2/a0-a2 are scratch across every function here (build.sh compiles C with TRAP_SAFE).
 |
+| KEYTEST.PRG (keytest.c, a Hatari test program) links this file through keytest_sys.S with AES_ONLY defined: it has
+| crt0.S's start code and stubs already, so crt0.S is not included a second time.
+|
 | Gaps / not covered: one parameter block, so the functions are not reentrant (an accessory is one thread);
-| evnt_multi waits for the timer and messages only (every mouse and button field is 0); no AES call checks the
-| application id that appl_init returned.
+| evnt_multi waits for the timer and messages only (every mouse and button field is 0; evnt_button_key has them);
+| no AES call checks the application id that appl_init returned.
 
+#ifndef AES_ONLY
 #define TRAPS_ONLY
 #include "crt0.S"
+#endif
 
         .text
 
@@ -78,6 +83,31 @@ evnt_multi:
         move.l  12(%sp),(%a0)           | ev_mmgpbuff
         bra     aes_trap
 
+        .globl  evnt_button_key         | long evnt_button_key(long flags, long clicks, long mask, long state, long ms,
+evnt_button_key:                        |                      short out[6]): evnt_multi with the button fields set;
+        ctl     25, 16, 7, 1, 0         | out = mouse x, y, buttons, shift keys, key word, clicks
+        lea     aes_intin(%pc),%a0
+        moveq   #15,%d0
+1:      clr.w   (%a0)+                  | both mouse rectangles 0
+        dbra    %d0,1b
+        lea     aes_intin(%pc),%a0
+        move.w  6(%sp),(%a0)            | ev_mflags
+        move.w  10(%sp),2(%a0)          | ev_mbclicks
+        move.w  14(%sp),4(%a0)          | ev_mbmask
+        move.w  18(%sp),6(%a0)          | ev_mbstate
+        move.w  22(%sp),28(%a0)         | ev_mtlocount
+        move.w  20(%sp),30(%a0)         | ev_mthicount
+        lea     aes_addrin(%pc),%a0
+        lea     aes_msg(%pc),%a1
+        move.l  %a1,(%a0)               | ev_mmgpbuff: our own (MU_MESAG is not asked for, but the AES may look)
+        bsr     aes_trap
+        move.l  24(%sp),%a0
+        lea     aes_intout+2(%pc),%a1
+        moveq   #5,%d1
+2:      move.w  (%a1)+,(%a0)+
+        dbra    %d1,2b
+        rts
+
         .globl  evnt_timer              | long evnt_timer(long ms)
 evnt_timer:
         ctl     24, 2, 1, 0, 0
@@ -109,6 +139,53 @@ wind_update:
         lea     aes_intin(%pc),%a0
         move.w  6(%sp),(%a0)
         bra     aes_trap
+
+| ---- the mouse: one IKBD relative packet through the live mousevec ----
+|
+| long mouse_packet(long b0, long dx, long dy): the 3-byte packet [b0, dx, dy] (b0 = $F8 | buttons, IKBD bit 1 left,
+| bit 0 right; dx, dy signed bytes) handed to *(Kbdvbase() + $10) the way the ROM's IKBD interrupt code does: a0 and
+| the long on the stack both point at the packet, and the vector returns with RTS. It runs through Supexec (the
+| vector table and the handler are supervisor business) with the SR raised to IPL 6, the level the IKBD/MIDI
+| interrupt itself runs at, so a real IKBD interrupt cannot come in half way through. Called from accessory context
+| only, never from an interrupt. d2-d7/a2-a6 are saved around the vector (it is ROM code with its own conventions).
+        .globl  mouse_packet
+mouse_packet:
+        lea     mpkt(%pc),%a0
+        move.b  7(%sp),(%a0)+
+        move.b  11(%sp),(%a0)+
+        move.b  15(%sp),(%a0)
+        move.w  #34,-(%sp)              | Kbdvbase
+        trap    #14
+        addq.l  #2,%sp
+        lea     mkbdv(%pc),%a0
+        move.l  %d0,(%a0)
+        pea     sv_mouse(%pc)
+        move.w  #38,-(%sp)              | Supexec
+        trap    #14
+        addq.l  #6,%sp
+        rts
+
+sv_mouse:
+        movem.l %d2-%d7/%a2-%a6,-(%sp)
+        move.w  %sr,-(%sp)
+        move.w  %sr,%d0
+        move.w  %d0,%d1
+        and.w   #0x0700,%d1
+        cmp.w   #0x0600,%d1
+        bcc.s   1f                      | already at IPL 6 or 7
+        and.w   #0xf8ff,%d0
+        or.w    #0x0600,%d0
+        move.w  %d0,%sr
+1:      move.l  mkbdv(%pc),%a0
+        move.l  16(%a0),%a1             | mousevec
+        lea     mpkt(%pc),%a0
+        move.l  %a0,-(%sp)
+        jsr     (%a1)
+        addq.l  #4,%sp
+        move.w  (%sp)+,%sr
+        movem.l (%sp)+,%d2-%d7/%a2-%a6
+        moveq   #0,%d0
+        rts
 
 | ---- XBIOS (trap #14) and BIOS (trap #13) beyond crt0.S's ----
 
@@ -178,4 +255,7 @@ aes_control:    .space  10
 aes_global:     .space  30
 aes_intin:      .space  32
 aes_intout:     .space  14
+aes_msg:        .space  16
+mkbdv:          .space  4
+mpkt:           .space  4
         .balign 2

@@ -10,8 +10,8 @@ D: stands for the card's GEMDRIVE folder, so D:\\REMOTE\\ is the card's /REMOTE/
   an odd count).
 - REMOTE.ACC cases: Marc's TOS 1.00 dump in low resolution, booting from a floppy image A: built with
   scripts/stdisk.py (FLOPPY: REMOTE.ACC and DESKTOP.INF, from atari/remote_desk.inf, in the root, AUTO\\GDSHIM.PRG,
-  which keeps the GDBUGS refusals resident), with one GEMDOS drive D: on the host folder d/ of the case's work
-  folder. Hatari's own boot-from-hard-disk default is turned off (tos100_args). The host side writes batches into
+  which keeps the GDBUGS refusals resident; the dclick and click cases add KEYTEST.PRG to the root), with one GEMDOS
+  drive D: on the host folder d/ of the case's work folder. Hatari's own boot-from-hard-disk default is turned off (tos100_args). The host side writes batches into
   d/REMOTE with remote.Transport over remote.LocalCard, exactly as remote.py does over the cartridge, and reads
   ACK.TXT back. Every GEMDOS call is traced to trace.txt; a batch is sent only once the trace shows the accessory
   looking for D:\\REMOTE\\CMD.TXT.
@@ -39,10 +39,26 @@ Cases (default: all):
              not one flat colour, no SCREEN.TMP left, its Fwrites even and at most 4,000 bytes; then remote.py's
              Remote.shot writes a PNG equal to stprobe.degas_to_png of the SCREEN.PI it fetched
   ackretry   ACK.TMP is a folder, so ACK.TXT cannot be written: the batch runs once, the same ACK arrives later
+  range      move 319 199 is on the low resolution screen; click 999 999 l, move 320 10 and move -1 10 answer E 1 range
+             and leave the pointer there, move 10 answers E 1 args; hello then shows no button held
+  dclick     the floppy also carries KEYTEST.PRG (atari/keytest.c). A double-click on the A: icon (the topmost icon
+             image on the accessory's screenshot: DESKTOP.INF puts A: in the first row) must open the A: window with
+             its frame exactly where remote_desk.inf's first #W line puts it; then a double-click on KEYTEST.PRG's
+             icon in it must start KEYTEST (D:\\KEYTEST.TXT starts with START). KEYTEST.PRG's icon is found on the
+             accessory's screenshot: the window lists A:'s root by name (AUTO, DESKTOP.INF, KEYTEST.PRG,
+             REMOTE.ACC), so it is the third of the four icon images in the window, and the screenshot must agree:
+             the second and fourth images the same picture (documents), the third unlike the first two
+  click      KEYTEST started as in dclick, then click 100 120 l: KEYTEST.TXT gets the line B 100 120 1 1
+  menu       click on the File title (the second word of the menu bar on the accessory's screenshot): more than 200
+             pixels under it change on Hatari's screenshot (the accessory's own shot waits while the open menu holds
+             the screen); click 200 150 l closes the menu: the accessory's next shot shows those pixels as before
+  drag       drag the A: window's title bar by +40, +20: the frame moves 20 lines down and to x + 40 rounded to the
+             nearest multiple of 16 (the desktop keeps window x positions there), and is gone from where it was
+  release    down l alone in a batch, then hello: buttons=0; down l then move 999 0 (E 2 range), then hello: buttons=0
 
 --work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
 /usr/share/hatari/tos.img, the tools each case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote
-gdshim; nothing here builds them), and for the REMOTE.ACC cases mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30)
+gdshim keytest; nothing here builds them), and for the REMOTE.ACC cases mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30)
 from $TOS100, else $ATARI_HOME/roms/tos100-own-1040st-20261025.img. Hatari runs those without --fast-boot, which
 patches the ROM in memory and so changes the CRC the accessory checks.
 
@@ -54,7 +70,10 @@ GDSHIM stayed resident), and does not look at the Desk menu on screen (menu_regi
 write_ms and read_ms RCCHECK reports here are emulated time (fast-forward), not the card's speed. The host's side of
 the transport over the cartridge (remote.py check, check --upload) is not run here: no cartridge is contacted.
 The shot case runs in low resolution only, on the desktop (mostly one colour), and never has a program hold wind_update, so
-the blocking wait is not exercised; Hatari's .neo reference is the screen memory and palette Hatari holds.
+the blocking wait is not exercised; Hatari's .neo reference is the screen memory and palette Hatari holds. The mouse
+cases run in low resolution only and use the left button only; the drag case cannot see an x error of less than the
+desktop's 16-pixel rounding (a drag that delivered 40 to 55 pixels passes); the menu case opens one title only and
+selects no item; the double-click timing is Hatari's default AES double-click rate.
 """
 import os
 import re
@@ -233,7 +252,7 @@ def check_case(work, tools, check, bad):
     h = Hatari(work, "C:\\RUNARGS.TOS")
     try:
         if not h.wait_for(lambda: answer() is not None):
-            return check(name, False, f"no new CHECK.OUT; screen: {h.screen()[-300:]!r}")
+            check(name, False, f"no new CHECK.OUT; screen: {h.screen()[-300:]!r}")
         d = answer()
         h.wait_for(lambda: "press a key" in h.screen(), 20)
         h.key("x")
@@ -608,6 +627,314 @@ def shot_case(work, tools, check):
                  f"screenshot, PNG equal to degas_to_png of the second SCREEN.PI, Fwrite sizes {sizes}")
 
 
+# ---- mouse cases
+
+def screen_pi(d):
+    """D:\\REMOTE\\SCREEN.PI -> ([16 palette words], 32,000 screen bytes), or None"""
+    try:
+        with open(os.path.join(d, "REMOTE", "SCREEN.PI"), "rb") as f:
+            pi = f.read()
+    except FileNotFoundError:
+        return None
+    if len(pi) != 34 + 32000:
+        return None
+    return [int.from_bytes(pi[2 + 2 * i:4 + 2 * i], "big") for i in range(16)], pi[34:]
+
+
+def take_shot(r, d):
+    """the accessory's own screenshot: (ACK, ([palette], screen)) or (ACK, None)"""
+    a = r.send(["shot"], 60)
+    return a, (screen_pi(d) if a["ok"] else None)
+
+
+def is_black(pal, scr, x, y):
+    return pal[low_pixel(scr, x, y)] & 0x777 == 0
+
+
+def blobs(pal, scr, x0, y0, x1, y1, lo=16, hi=48):
+    """the 8-connected black areas inside [x0, x1) x [y0, y1) whose width and height are both lo..hi pixels (icon
+    images; label glyphs, frames and slider bars fall outside that size) -> [(bx0, by0, bx1, by1, mask)], left to
+    right then top to bottom; mask is the frozenset of black (x, y) relative to (bx0, by0)"""
+    black = {(x, y) for y in range(y0, y1) for x in range(x0, x1) if is_black(pal, scr, x, y)}
+    out, seen = [], set()
+    for p in sorted(black, key=lambda q: (q[1], q[0])):
+        if p in seen:
+            continue
+        part, todo = [], [p]
+        seen.add(p)
+        while todo:
+            x, y = todo.pop()
+            part.append((x, y))
+            for q in ((x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+                if q in black and q not in seen:
+                    seen.add(q)
+                    todo.append(q)
+        xs, ys = [q[0] for q in part], [q[1] for q in part]
+        bx0, by0, bx1, by1 = min(xs), min(ys), max(xs) + 1, max(ys) + 1
+        if lo <= bx1 - bx0 <= hi and lo <= by1 - by0 <= hi:
+            out.append((bx0, by0, bx1, by1, frozenset((x - bx0, y - by0) for x, y in part)))
+    return sorted(out, key=lambda b: (b[0], b[1]))
+
+
+def centre(b):
+    return (b[0] + b[2]) // 2, (b[1] + b[3]) // 2
+
+
+def inf_window():
+    """the first window of atari/remote_desk.inf ("#W <h slider> <v slider> <x> <y> <w> <h> ..." in 8-pixel character
+    cells, hex) -> (x, y, w, h) in pixels. Its x is a multiple of 16 on purpose: the desktop moves a window's x to the
+    nearest multiple of 16 (seen in Hatari: x 8 opened at 16; windows dragged to x 56, 52 and 79 landed at 64, 48 and
+    80)."""
+    with open(os.path.join(HERE, "remote_desk.inf"), "rb") as f:
+        for line in f.read().decode("latin-1").splitlines():
+            if line.startswith("#W "):
+                x, y, w, h = (int(v, 16) * 8 for v in line.split()[3:7])
+                return x, y, w, h
+    raise ValueError("remote_desk.inf has no #W line")
+
+
+def frame_at(pal, scr, x, y, w, h):
+    """a window frame with its top left corner on the screen: black rows y and y + h - 1 over x .. x + w - 1, black
+    columns x and x + w - 1 over y .. y + h - 1, as far as they are on the screen (TOS lets a window hang off the
+    right and bottom edges)"""
+    if not (0 <= x < 320 and 0 <= y < 200):
+        return False
+    xs, ys = range(x, min(x + w, 320)), range(y, min(y + h, 200))
+    return (all(is_black(pal, scr, i, y) for i in xs) and all(is_black(pal, scr, x, j) for j in ys)
+            and (y + h > 200 or all(is_black(pal, scr, i, y + h - 1) for i in xs))
+            and (x + w > 320 or all(is_black(pal, scr, x + w - 1, j) for j in ys)))
+
+
+PARK = (300, 195)                                 # the pointer's place while a screenshot is taken: desktop, no icon
+
+
+def open_a_window(r, d, check, name):
+    """double-click the A: icon (DESKTOP.INF puts it in the desktop's first row, first column, so it is the topmost
+    icon image on the accessory's screenshot) and check, on the next screenshot, that the A: window's frame is where
+    DESKTOP.INF's first #W line puts it -> (x, y, w, h, [palette], screen) or None (check already failed)"""
+    a, shot = take_shot(r, d)
+    if shot is None:
+        check(name, False, f"first shot failed: {a}")
+        return None
+    icons = blobs(*shot, 0, 11, 320, 200)
+    if not icons:
+        check(name, False, "no icon on the desktop screenshot")
+        return None
+    top = min(icons, key=lambda b: (b[1], b[0]))
+    ax, ay = centre(top)
+    a = r.send([f"dclick {ax} {ay}", f"move {PARK[0]} {PARK[1]}"], 60)
+    if not a["ok"]:
+        check(name, False, f"dclick on the A: icon at ({ax}, {ay}): {a}")
+        return None
+    time.sleep(2)                                 # the window is drawn
+    a, shot = take_shot(r, d)
+    wx, wy, ww, wh = inf_window()
+    if shot is None or not frame_at(*shot, wx, wy, ww, wh):
+        check(name, False, f"no A: window frame at {(wx, wy, ww, wh)} after the dclick at ({ax}, {ay}): {a}")
+        return None
+    return wx, wy, ww, wh, shot[0], shot[1]
+
+
+def start_keytest(r, d, check, name):
+    """open the A: window, find KEYTEST.PRG's icon in it and double-click that; -> None when KEYTEST.TXT starts with
+    START, else check already failed (False). The window lists A:'s root by name: AUTO, DESKTOP.INF, KEYTEST.PRG,
+    REMOTE.ACC, so KEYTEST.PRG is the third icon image from the left; the screenshot must agree: four icon images in
+    the window, the second and fourth the same picture (two documents), the third unlike both of the first two (an
+    application, not a folder or a document)."""
+    got = open_a_window(r, d, check, name)
+    if got is None:
+        return False
+    wx, wy, ww, wh, pal, scr = got
+    icons = blobs(pal, scr, wx + 1, wy + 1, wx + ww - 1, wy + wh - 1)
+    if len(icons) != 4 or icons[1][4] != icons[3][4] or icons[2][4] in (icons[0][4], icons[1][4]) \
+            or icons[0][4] == icons[1][4]:
+        return check(name, False, f"the A: window does not show folder, document, application, document: "
+                                  f"{[(b[:4], len(b[4])) for b in icons]}")
+    kx, ky = centre(icons[2])
+    a = r.send([f"dclick {kx} {ky}"], 60)
+    kt = os.path.join(d, "KEYTEST.TXT")
+    started = a["ok"] and wait_file(kt, lambda b: b.startswith(b"START"), 60)
+    if not started:
+        return check(name, False, f"dclick on KEYTEST.PRG's icon at ({kx}, {ky}): ACK {a}, KEYTEST.TXT "
+                                  f"{open(kt, 'rb').read() if os.path.exists(kt) else None!r}")
+    return None
+
+
+def wait_file(path, pred, seconds):
+    t0 = time.time()
+    while time.time() - t0 < seconds:
+        try:
+            with open(path, "rb") as f:
+                if pred(f.read()):
+                    return True
+        except FileNotFoundError:
+            pass
+        time.sleep(0.2)
+    return False
+
+
+KEYTEST_FLOPPY = [("KEYTEST.PRG", "/", "KEYTEST.PRG")]
+
+
+def mouse_boot(work, tools, extra=()):
+    os.makedirs(work, exist_ok=True)
+    st = os.path.join(work, "state.json")
+    if os.path.exists(st):
+        os.unlink(st)
+    h, d, why = boot_remote(work, tools, extra=extra)
+    if why is None:
+        time.sleep(3)                             # the desktop is drawn
+    return h, d, why, remote.Remote(remote.Transport(remote.LocalCard(d)), st)
+
+
+def range_case(work, tools, check):
+    """click 999 999 l: E 1 range and nothing sent (the pointer stays, no button); the screen edges 319, 199 are in,
+    320 and -1 are out; a malformed move is E 1 args"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("range", False, why)
+        a0 = r.send(["move 319 199"], 60)
+        a1 = r.send(["click 999 999 l"], 60)
+        a2 = r.send(["move 320 10"], 60)
+        a3 = r.send(["move -1 10"], 60)
+        a4 = r.send(["move 10"], 60)
+        a5 = r.send(["hello"], 60)
+    finally:
+        h.quit()
+    got = [(a["status"], a["error"], a["x"], a["y"]) if "x" in a else a for a in (a0, a1, a2, a3, a4)]
+    want = [("ok", None, 319, 199), ("err", (1, "range"), 319, 199), ("err", (1, "range"), 319, 199),
+            ("err", (1, "range"), 319, 199), ("err", (1, "args"), 319, 199)]
+    buttons = (a5.get("version") or {}).get("buttons")
+    return check("range", got == want and buttons == "0", f"ACKs (status, error, x, y) {got}, then hello buttons={buttons}")
+
+
+def dclick_case(work, tools, check):
+    """double-click A:'s icon, then KEYTEST.PRG's icon in the window: KEYTEST runs (KEYTEST.TXT starts with START)"""
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+    try:
+        if why:
+            return check("dclick", False, why)
+        if start_keytest(r, d, check, "dclick") is False:
+            return False
+    finally:
+        h.quit()
+    return check("dclick", True, "A: window opened where DESKTOP.INF puts it, KEYTEST.PRG started from its icon")
+
+
+def click_case(work, tools, check):
+    """click 100 120 l while KEYTEST runs: KEYTEST logs the press there, one click: B 100 120 1 1"""
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+    try:
+        if why:
+            return check("click", False, why)
+        if start_keytest(r, d, check, "click") is False:
+            return False
+        a = r.send(["click 100 120 l"], 60)
+        kt = os.path.join(d, "KEYTEST.TXT")
+        seen = wait_file(kt, lambda b: b"B 100 120 1 1" in b, 20)
+        log = open(kt, "rb").read()
+    finally:
+        h.quit()
+    lines = [x.strip() for x in log.decode("latin-1").splitlines()]
+    return check("click", a["ok"] and seen and "B 100 120 1 1" in lines, f"ACK {a.get('status')} {a['error']} at ({a.get('x')}, "
+                                                                        f"{a.get('y')}), KEYTEST.TXT {lines}")
+
+
+def menu_bar_words(pal, scr):
+    """the menu bar's titles as (x0, x1) ink runs of rows 0-9, split at gaps of 8 pixels or more"""
+    cols = [x for x in range(320) if any(is_black(pal, scr, x, y) != is_black(pal, scr, 319, 5) for y in range(1, 9))]
+    words = []
+    for x in cols:
+        if words and x - words[-1][1] < 8:
+            words[-1][1] = x
+        else:
+            words.append([x, x])
+    return [tuple(w) for w in words]
+
+
+def region_diff(a, b, x0, y0, x1, y1, skip=()):
+    """pixels of two low resolution screens that differ inside [x0, x1) x [y0, y1), outside 16 x 16 boxes at skip"""
+    return sum(1 for y in range(y0, y1) for x in range(x0, x1)
+               if not any(abs(x - sx) <= 8 and abs(y - sy) <= 8 for sx, sy in skip) and low_pixel(a, x, y) != low_pixel(b, x, y))
+
+
+def menu_case(work, tools, check):
+    """click on the File title (the second word of the menu bar on the accessory's screenshot): the rows under the
+    title change (Hatari's screenshot: the accessory's own shot waits while the menu holds the screen); a click off
+    the menu closes it: the accessory's next shot shows those rows as before"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("menu", False, why)
+        a0, before = take_shot(r, d)
+        words = menu_bar_words(*before) if before else []
+        if len(words) < 2:
+            return check("menu", False, f"menu bar titles not found: {words}, shot {a0}")
+        fx = (words[1][0] + words[1][1]) // 2
+        a1 = r.send([f"click {fx} 4 l"], 60)
+        time.sleep(2)
+        neo = hatari_screenshot(h, work)
+        a2 = r.send(["click 200 150 l"], 60)
+        a3, after = take_shot(r, d)
+    finally:
+        h.quit()
+    if not (a1["ok"] and a2["ok"] and after and neo):
+        return check("menu", False, f"ACKs {a1}, {a2}, shot {a3}, Hatari screenshot {neo}")
+    _, _, opened = neo_pixels(neo)
+    box = (words[1][0] - 8, 11, min(320, words[1][0] + 140), 100)
+    skip = [(a0["x"], a0["y"]), (a1["x"], a1["y"]), (a3["x"], a3["y"])]
+    changed = region_diff(before[1], opened, *box, skip=skip)
+    left = region_diff(before[1], after[1], *box, skip=skip)
+    return check("menu", changed > 200 and left == 0,
+                 f"File title at x {words[1]}: {changed} pixels under it changed with the menu open, {left} differ "
+                 f"after the click off it")
+
+
+def drag_case(work, tools, check):
+    """drag the A: window's title bar by +40, +20: the frame is found 20 lines lower, and at x + 40 rounded to the
+    nearest multiple of 16, since the desktop keeps a window's x on one ((x + 40 + 8) & ~15: 16 -> 64; a drag that
+    delivered 39 or less, or 56 or more, lands elsewhere), and no longer where it was"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("drag", False, why)
+        got = open_a_window(r, d, check, "drag")
+        if got is None:
+            return False
+        wx, wy, ww, wh, _, _ = got
+        gx, gy = wx + ww // 2, wy + 5                 # the middle of the title bar
+        a = r.send([f"drag {gx} {gy} {gx + 40} {gy + 20}", f"move {PARK[0]} {PARK[1]}"], 60)
+        time.sleep(2)
+        a2, shot = take_shot(r, d)
+    finally:
+        h.quit()
+    nx, ny = (wx + 40 + 8) & ~15, wy + 20
+    ok = bool(a["ok"] and shot and frame_at(*shot, nx, ny, ww, wh) and not frame_at(*shot, wx, wy, ww, wh))
+    return check("drag", ok, f"drag ({gx}, {gy}) -> ({gx + 40}, {gy + 20}): ACK {a.get('status')} {a['error']}; frame "
+                             f"{(wx, wy)} -> {(nx, ny)} found: {bool(shot and frame_at(*shot, nx, ny, ww, wh))}, "
+                             f"old frame gone: {bool(shot and not frame_at(*shot, wx, wy, ww, wh))}")
+
+
+def release_case(work, tools, check):
+    """down l alone in a batch: after its ACK, hello's graf_mkstate shows no button held; the same after a batch that
+    presses and then fails (E 2 range)"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("release", False, why)
+        a1 = r.send(["down l"], 60)
+        b1 = r.send(["hello"], 60)
+        a2 = r.send(["down l", "move 999 0"], 60)
+        b2 = r.send(["hello"], 60)
+    finally:
+        h.quit()
+    held = [(b.get("version") or {}).get("buttons") for b in (b1, b2)]
+    ok = a1["ok"] and (a2.get("status"), a2["error"]) == ("err", (2, "range")) and held == ["0", "0"]
+    return check("release", ok, f"down l: {a1.get('status')} {a1['error']}, then buttons={held[0]}; down l + move 999 "
+                                f"0: {a2.get('status')} {a2['error']}, then buttons={held[1]}")
+
+
 CASES = {
     "check": lambda work, tools, check: check_case(work, tools, check, bad=False),
     "check-bad": lambda work, tools, check: check_case(work, tools, check, bad=True),
@@ -619,10 +946,19 @@ CASES = {
     "long": long_case,
     "ackretry": ackretry_case,
     "shot": shot_case,
+    "range": range_case,
+    "dclick": dclick_case,
+    "click": click_case,
+    "menu": menu_case,
+    "drag": drag_case,
+    "release": release_case,
 }
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot")}}
-ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot"}
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
+                                                   "range", "menu", "drag", "release")},
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click")}}
+ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
+             "drag", "release"}
 
 
 def main(argv):
