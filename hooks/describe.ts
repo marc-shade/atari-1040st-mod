@@ -1,5 +1,5 @@
 // What a worker's JSON lines say, as text for the command's reply and the tool's result.
-import { arr, cfg, clock, n, o, s, size } from './state'
+import { arr, cfg, clock, n, o, optNum, optStr, s, size } from './state'
 import type { Ev } from './state'
 
 function entryLine(e: Ev): string {
@@ -16,6 +16,16 @@ function compact(ev: Ev): string {
 
 function geo(ev: Ev): string {
   return `${n(ev.cylinders)} x ${n(ev.heads)} x ${n(ev.spt)}`
+}
+
+/** The accessory's ACK, when the worker received one for this batch. */
+export function remoteAck(ev: Ev): string | undefined {
+  const session = optStr(ev.session), seq = optNum(ev.seq)
+  const x = optNum(ev.x), y = optNum(ev.y), rez = optNum(ev.rez)
+  if (!session || seq === undefined || x === undefined || y === undefined || rez === undefined) return undefined
+  const status = ev.status === 'ok' || ev.status === 'err' ? ev.status : ev.ok === true ? 'ok' : 'err'
+  const error = Array.isArray(ev.error) ? `command ${s(ev.error[0])}: ${s(ev.error[1])}` : s(ev.error)
+  return `ACK ${session} ${seq} ${status}, mouse ${x}, ${y}, rez ${rez}` + (status === 'err' && error ? ` (${error})` : '')
 }
 
 /** One event as zero or more lines. Progress ticks say nothing here: the pane follows them. */
@@ -195,6 +205,21 @@ export function describe(ev: Ev): string[] {
     case 'probe_entry': return [ev.error ? `  ${s(ev.path)}: unreadable: ${s(ev.error)}`
       : `  ${s(ev.stamp, '?').padEnd(16)} ${s(ev.source, '?').padEnd(20)} ${ev.ok === true ? 'intact ' : 'DAMAGED'}  ROM ${s(ev.rom, '?')}  OS ${s(ev.os, '?')}  top of RAM ${s(ev.phystop, '?')}  ${n(ev.keys)} keys`]
     case 'probe_list': return [`${n(ev.count)} report(s) in ${s(ev.store)}`]
+
+    // ---- ST computer use
+    case 'send': case 'shot': {
+      const lines: string[] = []
+      const ack = remoteAck(ev)
+      const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined
+      if (png) lines.push(`screenshot PNG: ${png}`)
+      if (ack) lines.push(ack)
+      if (ev.ok === false && (!ack || ev.status === 'ok')) {
+        lines.push(`remote ${ev.ev} failed: ${s(ev.error, 'unknown error')}${ev.detail ? ` (${s(ev.detail)})` : ''}`)
+      }
+      const { version, ...fields } = o(ev.version)
+      if (version) lines.push([`REMOTE ${s(version)}`, ...Object.entries(fields).map(([key, value]) => `${key}=${s(value)}`)].join(' '))
+      return lines
+    }
     case 'image_error': case 'write_error': case 'verify_error': return [`ERROR: ${s(ev.reason ?? ev.error)}`]
     default: return [compact(ev)]
   }

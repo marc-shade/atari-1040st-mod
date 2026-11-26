@@ -142,6 +142,16 @@ const PROBE_CRASH_ERR = ['Traceback (most recent call last):',
   ...Array.from({ length: 6 }, (_, i) => `  File "/data/projects/atari-1040st/scripts/sidecart.py", line ${300 + i}, in launch\n    status, d = c.load(path, cmdline)`),
   'sidecart.ApiError: 504 gateway_timeout: Runner did not respond within 10 s', ''].join('\n')
 
+// remote.py send and shot, captured with the Python tests' LocalCard and scripted ST replies.
+// The temporary output path is replaced with a path under the test home.
+const REMOTE_PNG = '/home/user/atari-st/remote/shot.png'
+const REMOTE_ACK = { session: '0000abcd', seq: 7, status: 'ok', ok: true, x: 10, y: 20, rez: 0, error: null, version: null }
+const REMOTE_SEND_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'send' })
+const REMOTE_SHOT_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'shot', seq: 8, png: REMOTE_PNG })
+const REMOTE_STATUS_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'send', seq: 9,
+  version: { version: '1', rom: 'd331af30', inject: 'rom', menu: '0', shift: '00', buttons: '0' },
+})
+
 type Seen = { ran: string[]; spawned: string[] }
 
 // Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
@@ -174,6 +184,7 @@ function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
     else if (argv.includes('library.py')) out = LIBRARY_LINES
     else if (argv.includes('stdisk.py')) out = SHELF_LINE
     else if (argv.includes('stprobe.py')) out = argv.includes('"list"') ? PROBE_LIST_LINES : argv.includes('"show"') ? PROBE_SHOW_LINE : PROBE_DIFF_LINE
+    else if (argv.includes('remote.py')) out = argv.includes('"shot"') ? REMOTE_SHOT_LINE : argv.includes('"status"') ? REMOTE_STATUS_LINE : REMOTE_SEND_LINE
     return { value: { exitCode: 0, stdout: out ? out + '\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.spawn', async function* (_, e) {
@@ -509,4 +520,86 @@ test('a job whose worker dies names its run log and ends with the exception, not
   const out = (await $.command.run({ command: 'atari', args: 'probe run --midi 9', ...TYPED })).text ?? ''
   expect(out).toContain('run log: /home/user/atari-st/probes/logs/20261123-140000-run.jsonl')
   expect(out).toMatch(/exit 1: [^]*sidecart\.ApiError: 504 gateway_timeout: Runner did not respond within 10 s/)
+})
+
+test('rc_click and /atari rc click pass coordinates and the button to remote.py', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'rc_click', x: 10, y: 20, button: 'left' })
+  const remoteCalls = () => seen.ran.filter(a => a.includes('remote.py'))
+  expect(remoteCalls().pop()).toMatch(/remote\.py","--host","sidecart\.local","click","10","20","--button","left"\]/)
+  await $.command.run({ command: 'atari', args: 'rc click 0 20 --button right', ...TYPED })
+  expect(remoteCalls().pop()).toMatch(/"click","0","20","--button","right"\]/)
+})
+
+test('rc_type refuses empty text before calling remote.py', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const result = await $.tool.call({ tool: TOOL, action: 'rc_type', text: '' })
+  expect(String(result.result)).toMatch(/\/atari rc type needs text/)
+  expect(seen.ran.some(a => a.includes('remote.py'))).toBe(false)
+})
+
+test('the remote tool rejects invalid coordinates, keys, modifiers, buttons and batches', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const invalid = [
+    [{ action: 'rc_move', x: -1, y: 0 }, /non-negative integer/],
+    [{ action: 'rc_drag', x: 0, y: 1, x2: 2, y2: 1.5 }, /non-negative integer/],
+    [{ action: 'rc_key', scancode: '0x01', edge: 'down' }, /hex digits/],
+    [{ action: 'rc_key', scancode: '1E', edge: 'hold' }, /down or up/],
+    [{ action: 'rc_tap', scancode: '1E', mods: 'sx' }, /letters s, c and a/],
+    [{ action: 'rc_click', x: 10, y: 20, button: 'middle' }, /left or right/],
+    [{ action: 'rc_batch', commands: [] }, /needs commands/],
+    [{ action: 'rc_batch', commands: ['hello\nshot'] }, /one non-empty line/],
+  ] as const
+  for (const [input, message] of invalid) {
+    expect(String((await $.tool.call({ tool: TOOL, ...input })).result)).toMatch(message)
+  }
+  expect(seen.ran.some(a => a.includes('remote.py'))).toBe(false)
+})
+
+test('remote keys, text, mouse and batch arguments reach the worker as separate words', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const calls = [
+    [{ action: 'rc_key', scancode: 'e', edge: 'down' }, ['key', '0E', 'd']],
+    [{ action: 'rc_key', scancode: '1E', edge: 'up' }, ['key', '1E', 'u']],
+    [{ action: 'rc_tap', scancode: '1e', mods: 'sc' }, ['tap', '1E', 'sc']],
+    [{ action: 'rc_type', text: 'Hello  ST!' }, ['type', 'Hello  ST!']],
+    [{ action: 'rc_move', x: 0, y: 3 }, ['move', '0', '3']],
+    [{ action: 'rc_dclick', x: 8, y: 9 }, ['dclick', '8', '9']],
+    [{ action: 'rc_drag', x: 1, y: 2, x2: 3, y2: 4 }, ['drag', '1', '2', '3', '4']],
+    [{ action: 'rc_batch', commands: ['hello', 'tap 1E'] }, ['send', 'hello', 'tap 1E']],
+  ] as const
+  const lastRemote = () => seen.ran.filter(a => a.includes('remote.py')).pop()
+  for (const [input, args] of calls) {
+    await $.tool.call({ tool: TOOL, ...input })
+    expect(lastRemote()).toContain(JSON.stringify(args).slice(1))
+  }
+  await $.command.run({ command: 'atari', args: 'rc batch hello "tap 1E"', ...TYPED })
+  expect(lastRemote()).toContain('"send","hello","tap 1E"]')
+})
+
+test('rc_shot returns the PNG path from remote.py', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const result = await $.tool.call({ tool: TOOL, action: 'rc_shot', out: REMOTE_PNG })
+  expect(String(result.result)).toContain(REMOTE_PNG)
+  expect(seen.ran.some(a => a.includes(`"shot","--out","${REMOTE_PNG}"`))).toBe(true)
+})
+
+test('the Remote pane shows the latest ACK and keeps the last screenshot path', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'rc_shot' })
+  const status = await $.command.run({ command: 'atari', args: 'rc status', ...TYPED })
+  expect(seen.ran.some(a => a.includes('remote.py') && a.includes('"status"]'))).toBe(true)
+  expect(status.text).toContain('REMOTE 1 rom=d331af30 inject=rom')
+
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^Remote$/ }))?.text).toBe('Remote')
+  expect((await ui.find({ type: 'Text', text: /ACK/ }))?.text).toMatch(/ACK 0000abcd 9 ok.*10, 20.*rez 0/)
+  expect((await ui.find({ type: 'Text', text: /shot\.png/ }))?.text).toContain(REMOTE_PNG)
+  await ui.unmount()
 })
