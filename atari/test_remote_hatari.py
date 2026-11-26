@@ -31,8 +31,8 @@ Cases (default: all):
 
   once       the same CMD.TXT bytes written twice (the ACK deleted between): one ACK, one run, no ACK for the copy
   badsum     a wrong sum and a body byte changed: "err", "E 0 sum", nothing run
-  count      fewer lines than count, a file cut mid-line, count 0: "E 0 count", nothing run; lines after count lines
-             are ignored
+  count      short, cut, zero-count, oversized and trailing-data batches run nothing
+  replay     seq 1, seq 2, then seq 1 again: only two runs, ACK still seq 2; a new session accepts seq 1
   onstart    a valid CMD.TXT (seq 9) on the card before boot: no ACK, nothing run; a later seq 10 runs
   long       a 250-line, 5,500-byte batch: count and sum are checked over all of it (three Freads)
   shot       a stale SCREEN.PI and SCREEN.TMP on the card, then "shot": SCREEN.PI must be 32,034 bytes with Hatari's
@@ -61,8 +61,11 @@ Cases (default: all):
   twoclick   two "click" commands on the A: icon in one batch: the icon is selected and no window opens (two single
              clicks, not a double-click); then down l and dclick on the icon in one batch: the window opens
   heldshot   down l then shot: E 2 held, no SCREEN.PI or SCREEN.TMP written, then hello: buttons=0
+  shot-lock  injected BEG_UPDATE and END_UPDATE failures produce E 1 screen; the next shot can take a fresh lock
+  rom-mouse  Alt+Home and Alt+Insert leave both buttons up after success, errors and explicit breaks with Ctrl down
   type       KEYTEST started as in dclick, then host status and type: exact TOS key words for Hello, ST!+*() and Return,
              including repeated input in real time to measure keyboard pacing
+  type-caps  physical Caps Lock on, then the host types aB1 and the accessory leaves Caps Lock on
   keyfull    KEYTEST started as in dclick: an 80-make burst gives E 64 full; 63 keys arrive and a later tap works.
              A full queue still allows modifier edges, ordinary breaks and Alt+Up, then refuses a character tap.
   tos104     TOS 1.04 reports a different CRC and inject=ring. KEYTEST records unshifted and shifted taps and a
@@ -74,7 +77,7 @@ Cases (default: all):
 case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote gdshim keytest). The RCCHECK cases use
 /usr/share/hatari/tos.img. The REMOTE.ACC cases need mtools and Marc's TOS 1.00 dump (CRC-32 $D331AF30) from
 $TOS100 or $ATARI_HOME/roms/tos100-own-1040st-20261025.img. The tos104 case uses $TOS104 or
-/data/retro/roms/tos104us.img and reports SKIP if that ROM is absent. Hatari runs the accessory cases without
+/data/retro/roms/tos104us.img and reports FAIL if that ROM is absent. Hatari runs the accessory cases without
 --fast-boot, which patches the ROM in memory and so changes the CRC the accessory checks.
 
 Gaps / not covered: EmuTOS and Hatari's GEMDOS drive stand in for TOS 1.00 and the cartridge's GEMDRIVE; GDBUGS and
@@ -92,6 +95,7 @@ selects no item; the double-click timing is Hatari's default AES double-click ra
 """
 import contextlib
 import io
+import json
 import os
 import re
 import shutil
@@ -465,7 +469,7 @@ def badsum_case(work, tools, check):
         a1 = wait_ack(d, 1)
         drop_ack(d)
         data = bytearray(remote.make_batch(SESSION, 2, ["hello", "hello"]))
-        data[-3] ^= 0x01                                  # a body byte changed after the sum was made
+        data[data.index(b"hello")] ^= 0x01                 # a command byte changed after the sum was made
         send_raw(d, bytes(data))
         a2 = wait_ack(d, 2)
         settle(1)
@@ -479,8 +483,7 @@ def badsum_case(work, tools, check):
 
 
 def count_case(work, tools, check):
-    """fewer lines than count, and a file cut in the middle of its last line: err, E 0 count, nothing run. Extra lines
-    after count lines are ignored (not part of the sum): the batch runs."""
+    """Only the declared CRLF lines and an optional pad may follow the header. Refused batches never run hello."""
     os.makedirs(work, exist_ok=True)
     h, d, why = boot_remote(work, tools)
     try:
@@ -495,18 +498,57 @@ def count_case(work, tools, check):
         drop_ack(d)
         send_raw(d, hand_batch(SESSION, 3, ["hello"], count=0))
         a3 = wait_ack(d, 3)
-        made_before = os.path.exists(os.path.join(d, "REMOTE", "KEYTBL.BIN"))
         drop_ack(d)
         body = b"hello\r\n"
-        send_raw(d, b"RC1 %s 4 1 %04x\r\n" % (SESSION.encode(), sum(body)) + body + b"junk that is not a command\r\n")
+        trailing = b"junk that is not a command\r\n "
+        send_raw(d, b"RC1 %s 4 1 %04x\r\n" % (SESSION.encode(), sum(body)) + body + trailing)
         a4 = wait_ack(d, 4)
+        send_raw(d, b"RC1 %s 5 1 %04x\r\n" % (SESSION.encode(), sum(body + trailing)) + body + trailing)
+        a5 = wait_ack(d, 5)
+        # Make an otherwise valid 6,000-byte prefix, then append two more bytes.
+        prefix = b"RC1 %s 6 2 %04x\r\n" % (SESSION.encode(), sum(body + b"wait 1\r\n")) + body + b"wait 1\r\n"
+        oversized_body = body + b"wait 1" + b" " * (6000 - len(prefix)) + b"\r\n"
+        send_raw(d, b"RC1 %s 6 2 %04x\r\n" % (SESSION.encode(), sum(oversized_body) & 0xffff) + oversized_body + b"  ")
+        a6 = wait_ack(d, 6)
+        malformed = b"hello\n"
+        send_raw(d, b"RC1 %s 7 1 %04x\r\n" % (SESSION.encode(), sum(malformed)) + malformed)
+        a7 = wait_ack(d, 7)
+        double_pad = body + b"  "
+        send_raw(d, b"RC1 %s 8 1 %04x\r\n" % (SESSION.encode(), sum(double_pad)) + double_pad)
+        a8 = wait_ack(d, 8)
+        limit = (b"RC1 %s 9 2 %04x\r\n" % (SESSION.encode(), sum(oversized_body) & 0xffff)) + oversized_body
+        runs = count_in_trace(work, b'Fcreate("D:\\REMOTE\\KEYTBL.BIN"')
+        send_raw(d, limit)
+        a9 = wait_ack(d, 9)
     finally:
         h.quit()
-    want = ("err", (0, "count"))
-    ok = bool(a1 and a2 and a3 and a4 and (a1["status"], a1["error"]) == want and (a2["status"], a2["error"]) == want
-              and (a3["status"], a3["error"]) == want and not made_before and a4["status"] == "ok")
-    return check("count", ok, f"ACKs {[a and (a['status'], a['error']) for a in (a1, a2, a3, a4)]}, "
-                              f"KEYTBL.BIN before the last batch: {made_before}")
+    errors = [a and a["error"] for a in (a1, a2, a3, a4, a5, a6, a7, a8)]
+    return check("count", errors == [(0, k) for k in ("count", "count", "count", "sum", "count", "count", "count", "count")]
+                 and runs == 0 and len(limit) == 6000 and bool(a9 and a9["ok"]),
+                 f"ACK errors {errors}, refused hello runs {runs}, {len(limit)}-byte ACK {a9 and a9['status']}")
+
+
+def replay_case(work, tools, check):
+    h, d, why = boot_remote(work, tools)
+    try:
+        if why:
+            return check("replay", False, why)
+        first = remote.make_batch(SESSION, 1, ["hello"])
+        send_raw(d, first)
+        a1 = wait_ack(d, 1)
+        send_raw(d, remote.make_batch(SESSION, 2, ["hello"]))
+        a2 = wait_ack(d, 2)
+        send_raw(d, first)
+        settle(3)
+        replay = read_ack(d)
+        runs = count_in_trace(work, b'Fcreate("D:\\REMOTE\\KEYTBL.BIN"')
+        other = "5e55a002"
+        send_raw(d, remote.make_batch(other, 1, ["hello"]))
+        new = wait_ack(d, 1, session=other)
+    finally:
+        h.quit()
+    return check("replay", bool(a1 and a1["ok"] and a2 and a2["ok"] and replay == a2 and runs == 2 and new and new["ok"]),
+                 f"after replay ACK seq {replay and replay['seq']}, hello runs {runs}, new session ACK {new and new['status']}")
 
 
 def onstart_case(work, tools, check):
@@ -1031,6 +1073,110 @@ def heldshot_case(work, tools, check):
                                  f"hello buttons={buttons}")
 
 
+def rom_mouse_case(work, tools, check):
+    name = "rom-mouse"
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+    try:
+        if why:
+            return check(name, False, why)
+        if start_keytest(r, d, check, name) is False:
+            return False
+        outcomes = []
+        for i, (sc, suffix) in enumerate((
+                ("47", []), ("52", []),
+                ("47", ["key 47 u"]), ("52", ["key 38 u", "key 52 u"]),
+                ("47", ["bogus"]))):
+            # Clear any buttons left by the previous iteration when run against an unfixed accessory.
+            r.send(["key 38 d", "key 47 u", "key 52 u"], 10)
+            a = r.send(["key 38 d", f"key {sc} d", "key 1D d", *suffix], 10)
+            hello = r.send(["hello"], 10)
+            target = (170 + 10 * i, 140)
+            moved = r.send([f"move {target[0]} {target[1]}"], 10)
+            after = r.send(["hello"], 10)
+            outcomes.append((a["error"],
+                             (hello.get("version") or {}).get("buttons"),
+                             (after.get("version") or {}).get("buttons"),
+                             (moved.get("x"), moved.get("y"))))
+        expected = [(None, "0", "0", (170 + 10 * i, 140)) for i in range(4)] + [((4, "unknown"), "0", "0", (210, 140))]
+        return check(name, outcomes == expected, f"batch error, buttons before and after plain move, destination: {outcomes}")
+    finally:
+        h.quit()
+
+
+def shot_lock_case(work, tools, check):
+    """Link a test-only wrapper around wind_update. The real AES performs all successful lock operations."""
+    name = "shot-lock"
+    os.makedirs(work, exist_ok=True)
+    obj = os.path.join(tools, "obj")
+    inputs = [os.path.join(obj, f) for f in ("acc_crt0.o", "remote.o", "aes.o")]
+    missing = [f for f in inputs if not os.path.isfile(f)]
+    if missing:
+        return check(name, False, f"missing accessory link inputs: {missing}")
+    shim, shim_obj, elf, binary, acc = (os.path.join(work, f) for f in
+                                        ("wind.S", "wind.o", "remote.elf", "remote.bin", "REMOTE.ACC"))
+    with open(shim, "w") as f:
+        f.write("""
+        .text
+        .globl __wrap_wind_update
+__wrap_wind_update:
+        lea     lock_stage(%pc),%a0
+        tst.l   4(%sp)
+        beq.s   end_update
+        cmp.b   #3,(%a0)
+        beq.s   refuse                  | previous END failure still owns the real AES lock
+        cmp.b   #1,(%a0)
+        beq.s   advance_real
+        tst.b   (%a0)
+        bne.s   real_update
+        addq.b  #1,(%a0)
+        bra.s   refuse                  | first BEG fails without taking the real lock
+end_update:
+        cmp.b   #1,(%a0)
+        beq.s   refuse                  | no real lock held after a failed BEG
+        cmp.b   #2,(%a0)
+        bne.s   check_retry
+        addq.b  #1,(%a0)
+        bra.s   refuse                  | first END fails before releasing the real lock
+check_retry:
+        cmp.b   #3,(%a0)
+        bne.s   real_update
+advance_real:
+        addq.b  #1,(%a0)
+real_update:
+        bra.w   __real_wind_update
+refuse:
+        moveq   #0,%d0
+        rts
+        .bss
+lock_stage:
+        .space  1
+""")
+    for cmd in (
+            ["m68k-linux-gnu-gcc", "-m68000", "-mpcrel", "-c", shim, "-o", shim_obj],
+            ["m68k-linux-gnu-ld", "-T", os.path.join(HERE, "stimage.ld"), "--wrap=wind_update", "-o", elf, *inputs, shim_obj],
+            ["m68k-linux-gnu-objcopy", "-O", "binary", elf, binary],
+            [sys.executable, "-I", os.path.join(HERE, "mkprg.py"), elf, binary, acc, "m68k-linux-gnu-nm"]):
+        if not shutil.which(cmd[0]):
+            return check(name, False, f"missing {cmd[0]}")
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode:
+            return check(name, False, f"{cmd[0]} exited {result.returncode}: {result.stderr.strip()}")
+    shutil.copyfile(os.path.join(tools, "GDSHIM.PRG"), os.path.join(work, "GDSHIM.PRG"))
+    h, d, why, r = mouse_boot(work, work)
+    try:
+        if why:
+            return check(name, False, why)
+        status = []
+        for _ in range(3):
+            a = r.send(["shot"], 10)
+            files = [f for f in ("SCREEN.PI", "SCREEN.TMP") if os.path.exists(os.path.join(d, "REMOTE", f))]
+            status.append((a["error"], files))
+        want = [((1, "screen"), []), ((1, "screen"), []), (None, ["SCREEN.PI"])]
+        return check(name, status == want, f"BEG fault, END fault, then recovery: {status}")
+    finally:
+        h.quit()
+
+
 def key_words(data):
     return [line.strip() for line in data.decode("latin-1").splitlines() if line.startswith("K ")]
 
@@ -1081,6 +1227,38 @@ def type_case(work, tools, check):
         return check(name, got == want, f"KEYTEST words {got[:len(words)]}; {len(got)}/{len(want)} total; "
                                         f"ACK for {len(words)} then {len(want) - len(words)} taps: {', '.join(durations)}"
                                         + (f"; full log {got}" if got != want else ""))
+    finally:
+        h.quit()
+
+
+def type_caps_case(work, tools, check):
+    name = "type-caps"
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+    try:
+        if why:
+            return check(name, False, why)
+        if start_keytest(r, d, check, name) is False:
+            return False
+        h.key("58")  # Hatari's numeric keypress uses the ST scancode, decimal 58 = $3A.
+        out = io.StringIO()
+        with patch.object(remote.card, "open_card", return_value=r.t.card), \
+                patch.dict(os.environ, {remote.STATE_ENV: r.state_file}), contextlib.redirect_stdout(out):
+            status = remote.main(["remote.py", "status"])
+            if status == 0:
+                typed = remote.main(["remote.py", "type", "aB1"])
+        if status:
+            return check(name, False, f"status exit {status}: {out.getvalue()}")
+        if typed:
+            return check(name, False, f"type exit {typed}: {out.getvalue()}")
+        # Check the worker's initial hello, then check the restored state on a fresh batch.
+        initial = json.loads(out.getvalue().splitlines()[0])
+        after = r.send(["hello"], 10)
+        keytest = os.path.join(d, "KEYTEST.TXT")
+        wait_file(keytest, lambda b: len(key_words(b)) >= 3, 5)
+        got = key_words(tail(keytest).encode("latin-1"))
+        shifts = [(a.get("version") or {}).get("shift", "00") for a in (initial, after)]
+        ok = got == ["K 1e61", "K 3042", "K 0231"] and all(int(s, 16) & 0x10 for s in shifts)
+        return check(name, ok, f"KEYTEST {got}, shift before/after {shifts}, type exit {typed}")
     finally:
         h.quit()
 
@@ -1235,6 +1413,7 @@ CASES = {
     "once": once_case,
     "badsum": badsum_case,
     "count": count_case,
+    "replay": replay_case,
     "onstart": onstart_case,
     "long": long_case,
     "ackretry": ackretry_case,
@@ -1247,7 +1426,10 @@ CASES = {
     "release": release_case,
     "twoclick": twoclick_case,
     "heldshot": heldshot_case,
+    "shot-lock": shot_lock_case,
+    "rom-mouse": rom_mouse_case,
     "type": type_case,
+    "type-caps": type_caps_case,
     "keyfull": keyfull_case,
     "tos104": tos104_case,
     "held": held_case,
@@ -1256,10 +1438,10 @@ CASES = {
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
          **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
                                                    "range", "menu", "drag", "release", "twoclick", "heldshot", "held",
-                                                   "wait")},
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type", "keyfull", "tos104")}}
-ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
-             "drag", "release", "twoclick", "heldshot", "type", "keyfull", "held", "wait"}
+                                                   "wait", "replay", "shot-lock")},
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG")
+            for n in ("dclick", "click", "type", "keyfull", "tos104", "rom-mouse", "type-caps")}}
+ON_TOS100 = set(CASES) - {"check", "check-bad", "tos104"}
 
 
 def main(argv):
@@ -1302,8 +1484,7 @@ def main(argv):
             try:
                 mode = os.stat(path).st_mode
             except FileNotFoundError:
-                print(f"SKIP {n}: TOS 1.04 ROM is absent at {path} ($TOS104)", flush=True)
-                skipped += 1
+                check(n, False, f"TOS 1.04 ROM is absent at {path} ($TOS104)")
                 continue
             except OSError as e:
                 check(n, False, f"cannot check TOS 1.04 ROM at {path}: {e}")

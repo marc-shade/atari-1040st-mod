@@ -26,7 +26,7 @@ class FakeCard:
         self.fail_mv = fail_mv
         self.mode = "devops"
 
-    def ls(self, path):
+    def ls(self, path, *, timeout=None):
         path = card.norm(path)
         return [{"name": p.rsplit("/", 1)[1], "size": len(b), "is_dir": False}
                 for p, b in self.files.items() if (p.rsplit("/", 1)[0] or "/") == path]
@@ -40,7 +40,7 @@ class FakeCard:
         self.files[p] = bytes(data)
         return 200, {}
 
-    def get(self, p):
+    def get(self, p, *, timeout=None):
         self.calls.append(("get", p))
         if p not in self.files:
             raise card.CardError(404, "not_found", f"{p} not found")
@@ -195,6 +195,30 @@ class CheckVerbTest(unittest.TestCase):
 
 
 class InstallVerbTest(unittest.TestCase):
+
+    def test_install_names_the_temporary_file_when_rename_fails_and_can_be_retried(self):
+        c = FakeCard({"/REMOTE/REMOTE.ACC": b"old"}, fail_mv=True)
+        rename = c.mv
+
+        def fail_once(a, b):
+            try:
+                rename(a, b)
+            finally:
+                c.fail_mv = False
+
+        c.mv = fail_once
+        with tempfile.TemporaryDirectory() as tools:
+            for name in ("REMOTE.ACC", "RCCHECK.TOS"):
+                with open(os.path.join(tools, name), "wb") as f:
+                    f.write(name.encode())
+            args = ["install", "--tools", tools]
+            rc, evs = run_main(args, c)
+            self.assertEqual(rc, 3, evs)
+            self.assertEqual(c.files, {"/REMOTE/REMOTE.TMP": b"REMOTE.ACC"})
+            self.assertIn("/REMOTE/REMOTE.TMP", evs[-1]["error"])
+            self.assertEqual(run_main(args, c)[0], 0)
+        self.assertEqual(c.files["/REMOTE/REMOTE.ACC"], b"REMOTE.ACC")
+        self.assertNotIn("/REMOTE/REMOTE.TMP", c.files)
 
     def test_install_uploads_three_files_and_deletes_nothing(self):
         untouched = {"/REMOTE/CMD.TXT": b"batch", "/REMOTE/CHECK.OUT": b"result", "/OTHER.TXT": b"other"}
@@ -385,7 +409,9 @@ class BatchFormatTest(unittest.TestCase):
                 head, body = data.split(b"\r\n", 1)
                 self.assertEqual(len(data) % 2, 0, (cmds, seq))
                 self.assertEqual(int(head.split()[4], 16), sum(body) & 0xFFFF)
-                self.assertEqual([x.rstrip(b" ") for x in body.split(b"\r\n")[:-1]], [c.encode() for c in cmds])
+                lines = b"".join(c.encode() + b"\r\n" for c in cmds)
+                pad = b" " if (len(head) + 2 + len(lines)) % 2 else b""
+                self.assertEqual(body, lines + pad)
 
     def test_parse_ack_gives_ok_as_a_bool(self):
         self.assertIs(remote.parse_ack(b"RC1 0000abcd 7 ok 1 2 0\r\n")["ok"], True)
@@ -403,6 +429,37 @@ class FakeClock:
 
     def sleep(self, s):
         self.now += s
+
+
+class CardTimeoutTest(unittest.TestCase):
+    def test_devops_ack_timeouts_reach_http_without_changing_other_call_defaults(self):
+        c = card.Card("unused", "devops", "")
+        with mock.patch.object(c.dev, "req", side_effect=[(200, b"ack"), (200, {}), (200, b"ack")]) as req:
+            self.assertEqual(c.get("/REMOTE/ACK.TXT", timeout=4), b"ack")
+            self.assertIsNone(c.stat("/REMOTE/ACK.TXT", timeout=2))
+            self.assertEqual(c.get("/REMOTE/ACK.TXT"), b"ack")
+        self.assertEqual([call.kwargs["timeout"] for call in req.call_args_list], [4, 2, 180])
+
+    def test_file_manager_ack_budget_reaches_start_chunk_and_cleanup(self):
+        c = card.Card("unused", "files", "")
+        clock = FakeClock()
+        calls = []
+
+        def raw(route, params=None, timeout=None, body=None):
+            calls.append((route, timeout))
+            if route == "download_start.cgi":
+                clock.sleep(2.5)
+                return 200, b'{"fileSize": 3}'
+            if route == "download_chunk.cgi":
+                clock.sleep(1)
+                return 200, b'{"data":"YWNr"}'
+            return 200, b'{}'
+
+        with mock.patch.object(c.fm, "raw", side_effect=raw), mock.patch.object(card.time, "monotonic", clock):
+            self.assertEqual(c.get("/REMOTE/ACK.TXT", timeout=3), b"ack")
+            self.assertEqual(c.get("/REMOTE/ACK.TXT"), b"ack")
+        self.assertEqual(calls, [("download_start.cgi", 3), ("download_chunk.cgi", 1), ("download_end.cgi", 1),
+                                 ("download_start.cgi", None), ("download_chunk.cgi", 40), ("download_end.cgi", None)])
 
 
 class RemoteSendTest(unittest.TestCase):
@@ -477,6 +534,88 @@ class RemoteSendTest(unittest.TestCase):
     def test_timeout_without_any_ack_has_no_last(self):
         res = remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
         self.assertEqual((res["ok"], res["error"], res["last"]), (False, "timeout", None))
+
+    def test_cli_ack_outage_returns_timeout_with_the_last_ack(self):
+        stale = b"RC1 ffffffff 5 ok 3 4 0\r\n"
+        replies = iter((stale,))
+
+        def get(path, *, timeout=None):
+            return next(replies, None) or self.fail_when_offline()
+
+        ls = self.card.ls
+
+        def list_while_online(path, *, timeout=None):
+            if self.clock.now:
+                self.fail_when_offline()
+            return ls(path)
+
+        self.card.get, self.card.ls = get, list_while_online
+        with mock.patch.dict(os.environ, {remote.STATE_ENV: self.state}), \
+                mock.patch.object(remote, "Transport", return_value=self.t):
+            rc, evs = run_main(["click", "10", "20"], self.card)
+        self.assertEqual(rc, 3, evs)
+        ev = evs[-1]
+        self.assertEqual((ev["ev"], ev["ok"], ev["error"], ev["last"]),
+                         ("click", False, "timeout", remote.parse_ack(stale)))
+
+    @staticmethod
+    def fail_when_offline():
+        raise card.CardError(0, "unreachable", "card stopped responding")
+
+    def test_get_and_missing_file_listing_use_remaining_budget_and_matching_ack_counts(self):
+        calls = []
+        get = self.card.get
+        ls = self.card.ls
+
+        def slow_get(path, *, timeout=None):
+            calls.append(("get", timeout))
+            if len(calls) == 1:
+                self.clock.sleep(2.5)
+            else:
+                self.clock.sleep(1)
+                _, session, seq, _, _ = get("/REMOTE/CMD.TXT").split(b"\r\n", 1)[0].split()
+                self.card.put(path, b"RC1 %s %s ok 3 4 0\r\n" % (session, seq))
+            return get(path)
+
+        def slow_ls(path, *, timeout=None):
+            if calls:
+                calls.append(("ls", timeout))
+                self.clock.sleep(0.1)
+            return ls(path)
+
+        self.card.get, self.card.ls = slow_get, slow_ls
+        res = remote.Remote(self.t, self.state).send(["hello"], timeout_s=3)
+        self.assertEqual(calls, [("get", 3), ("ls", 1), ("get", 1)])
+        self.assertGreater(self.clock.now, 3)
+        self.assertTrue(res["ok"])
+
+    def test_shared_state_waits_then_reports_busy_without_overwriting_the_mailbox(self):
+        other_clock = FakeClock()
+        other = remote.Remote(remote.Transport(self.card, sleep=other_clock.sleep, clock=other_clock), self.state)
+        race = []
+        get = self.card.get
+
+        def get_ack(path, *, timeout=None):
+            if not race:
+                original = get("/REMOTE/CMD.TXT")
+                race.append("second request")
+                try:
+                    other.send(["move 10 20"], timeout_s=1)
+                except card.CardError as e:
+                    race.append(e.code)
+                else:
+                    race.append("second request acquired mailbox")
+                race.append(get("/REMOTE/CMD.TXT") == original)
+            return get(path)
+
+        self.card.get = get_ack
+        remote.Remote(self.t, self.state).send(["hello"], timeout_s=1)
+        self.assertEqual(race, ["second request", "busy", True])
+        self.assertGreater(other_clock.now, 0)
+        self.assertLess(other_clock.now, 60)
+        self.card.get = get
+        other.send(["hello"], timeout_s=1)
+        self.assertEqual(remote._read_state(self.state)["seq"], 2)
 
     def test_seq_saved_before_write(self):
         seen = []
@@ -575,7 +714,7 @@ class ShotTest(unittest.TestCase):
         self.assertEqual(png, stprobe.degas_to_png(pic))
         self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
         self.assertEqual(int.from_bytes(png[16:24], "big"), (320 << 32) | 200)
-        self.assertRegex(self.card.get("/REMOTE/CMD.TXT"), rb"\r\nshot ?\r\n$")
+        self.assertRegex(self.card.get("/REMOTE/CMD.TXT"), rb"\r\nshot\r\n ?$")
 
     def test_shot_on_timeout_returns_no_png(self):
         old = make_screen_pi(color=0x0070)
@@ -593,6 +732,25 @@ class ShotTest(unittest.TestCase):
         self.st_answers(make_screen_pi())
         remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)
         self.assertEqual(self.seen_screen_when_batch_arrived, [None])
+
+    def test_screenshot_download_still_owns_the_mailbox(self):
+        pic = make_screen_pi()
+        self.st_answers(pic)
+        other_clock = FakeClock()
+        other = remote.Remote(remote.Transport(self.card, sleep=other_clock.sleep, clock=other_clock), self.state)
+        get = self.card.get
+        attempted = []
+
+        def get_screen(path, *, timeout=None):
+            if path == "/REMOTE/SCREEN.PI" and self.seen_screen_when_batch_arrived and not attempted:
+                attempted.append(True)
+                with self.assertRaisesRegex(card.CardError, "busy"):
+                    other.shot(self.out + ".other", timeout_s=1)
+            return get(path)
+
+        self.card.get = get_screen
+        self.assertTrue(remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)["ok"])
+        self.assertTrue(attempted)
 
     def test_an_err_ack_gives_no_png_even_with_a_screen_pi_there(self):
         self.st_answers(make_screen_pi(), status="err")
@@ -632,7 +790,12 @@ class ShotTest(unittest.TestCase):
         ev = json.loads(out.getvalue().splitlines()[-1])
         self.assertEqual(rc, 0)
         self.assertEqual((ev["ev"], ev["png"], ev["rez"], ev["x"], ev["y"]), ("shot", self.out, 1, 160, 100))
-        self.assertTrue(os.path.isfile(self.out))
+        with open(self.out, "rb") as f:
+            png = f.read()
+        self.assertEqual(int.from_bytes(png[16:24], "big"), (640 << 32) | 200)
+        self.assertEqual((ev["width"], ev["height"]), (640, 200))
+        preview = stprobe.degas_to_png(make_screen_pi(rez=1))
+        self.assertEqual(int.from_bytes(preview[16:24], "big"), (640 << 32) | 400)
 
 
 class MouseVerbTest(unittest.TestCase):
@@ -747,7 +910,7 @@ class KeyboardVerbTest(unittest.TestCase):
         self.card.mv = ack_after_rename
 
     def commands(self):
-        return [line.strip() for batch in self.sent for line in batch.decode("ascii").splitlines()[1:]]
+        return [line for batch in self.sent for line in batch.decode("ascii").rstrip(" ").splitlines()[1:]]
 
     def test_keymap_from_us_table(self):
         mapping = remote.keymap(us_keytbl())
@@ -796,6 +959,28 @@ class KeyboardVerbTest(unittest.TestCase):
         self.assertGreater(len(self.sent), 1)
         self.assertTrue(all(len(b) < 5000 and len(b) % 2 == 0 for b in self.sent))
         self.assertEqual(self.commands(), ["tap 1E s"] * 1_200)
+
+    def test_type_keeps_the_mailbox_between_batches(self):
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        clock = FakeClock()
+        other = remote.Remote(remote.Transport(self.card, sleep=clock.sleep, clock=clock), remote.state_path())
+        attempted = []
+        test = self
+
+        class Commands(list):
+            def __getitem__(self, key):
+                if key.start == 1:
+                    attempted.append(True)
+                    with test.assertRaisesRegex(card.CardError, "busy"):
+                        other.send(["hello"], timeout_s=1)
+                return super().__getitem__(key)
+
+        with mock.patch.object(remote, "TYPE_BATCH_TAPS", 1), \
+                mock.patch.object(remote, "type_commands", return_value=Commands(["tap 1E", "tap 30 s"])):
+            rc, evs = run_main(["type", "aB"], self.card)
+        self.assertEqual(rc, 0, evs)
+        self.assertEqual(attempted, [True])
+        self.assertEqual(self.commands(), ["hello", "tap 1E", "tap 30 s"])
 
     def test_type_stops_at_first_err_ack_and_reports_partial_delivery(self):
         self.assertEqual(run_main(["status"], self.card)[0], 0)

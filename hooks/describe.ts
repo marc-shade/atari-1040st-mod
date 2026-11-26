@@ -207,7 +207,8 @@ export function describe(ev: Ev): string[] {
     case 'probe_list': return [`${n(ev.count)} report(s) in ${s(ev.store)}`]
 
     // ---- ST computer use
-    case 'send': case 'shot': {
+    case 'send': case 'shot': case 'key': case 'tap': case 'type':
+    case 'move': case 'click': case 'dclick': case 'drag': case 'down': case 'up': {
       const lines: string[] = []
       const ack = remoteAck(ev)
       const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined
@@ -215,6 +216,10 @@ export function describe(ev: Ev): string[] {
       if (ack) lines.push(ack)
       if (ev.ok === false && (!ack || ev.status === 'ok')) {
         lines.push(`remote ${ev.ev} failed: ${s(ev.error, 'unknown error')}${ev.detail ? ` (${s(ev.detail)})` : ''}`)
+      }
+      if (ev.ok === false && ev.error === 'timeout') {
+        const last = remoteAck(o(ev.last))
+        if (last) lines.push(`last seen: ${last}`)
       }
       const { version, ...fields } = o(ev.version)
       if (version) lines.push([`REMOTE ${s(version)}`, ...Object.entries(fields).map(([key, value]) => `${key}=${s(value)}`)].join(' '))

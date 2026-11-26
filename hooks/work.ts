@@ -137,6 +137,12 @@ export function asMedia(m: Ev): DiskMedia {
 
 /** Fold one worker event into the state the pane draws. `listings: false` keeps a tree walk from replacing the shown folder. */
 export async function absorb($: Dollar, script: Script, ev: Ev, listings = true): Promise<void> {
+  if (script === 'remote.py') {
+    const ack = remoteAck(ev) ?? remoteAck(o(ev.last))
+    const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined
+    if (ack || png) await update($, remote, r => ({ ack: ack ?? r?.ack, png: png ?? r?.png }))
+    return
+  }
   switch (ev.ev) {
     case 'cartridge':
       await update($, cartridge, c => asCartridge(ev, c?.apps))
@@ -163,27 +169,14 @@ export async function absorb($: Dollar, script: Script, ev: Ev, listings = true)
     case 'library': await update($, library, () => asLibrary(ev)); break
     case 'device': await update($, device, () => asDevice(ev)); break
     case 'disk_shelf': await update($, images, () => asImages(ev)); break
-    case 'send': case 'shot': {
-      if (script !== 'remote.py') break
-      const ack = remoteAck(ev)
-      const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined
-      if (ack || png) await update($, remote, r => ({ ack: ack ?? r?.ack, png: png ?? r?.png }))
-      break
-    }
     default: break
   }
 }
 
 // ---------------------------------------------------------------- running
 
-// REMOTE.ACC has one CMD.TXT mailbox and one screenshot file for all requests.
-let remoteRunning = false
-
 /** Run a worker to its end and fold its events into the state. A worker that cannot start reads as one error event. */
 export async function run($: Dollar, script: Script, args: readonly string[], timeoutMs = 60000, listings = true): Promise<Ran> {
-  const isRemote = script === 'remote.py'
-  if (isRemote && remoteRunning) return { events: [{ ev: 'error', error: 'a remote request is running; wait for it to finish' }], code: null, stderr: '' }
-  if (isRemote) remoteRunning = true
   try {
     const r = await $.process.run(workerArgv(script, args), { timeoutMs, env: workerEnv() })
     const events = parseLines(r.stdout)
@@ -191,8 +184,6 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
     return { events, code: r.exitCode, stderr: r.stderr }
   } catch (err) {
     return { events: [{ ev: 'error', error: `${script} could not run: ${String(err)}` }], code: null, stderr: '' }
-  } finally {
-    if (isRemote) remoteRunning = false
   }
 }
 

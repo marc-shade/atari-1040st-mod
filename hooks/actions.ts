@@ -326,7 +326,7 @@ export const SPECS: Spec[] = [
   // ---- ST computer use
   { group: 'rc', verb: 'status', usage: '', help: 'ask REMOTE.ACC for its version, mouse position and screen resolution',
     plan: () => remotePlan('status') },
-  { group: 'rc', verb: 'shot', usage: '[--out PNG]', help: 'take one screenshot and return the PNG path on this host',
+  { group: 'rc', verb: 'shot', usage: '[--out PNG]', help: 'return a native-resolution PNG path. Picture pixels are click coordinates',
     plan: i => remotePlan('shot', ...(i.out ? ['--out', i.out] : [])) },
   { group: 'rc', verb: 'key', usage: 'SCANCODE down|up', help: 'press or release a key (one or two hex digits)', pos: ['scancode', 'edge'], need: ['scancode', 'edge'],
     plan: i => {
@@ -343,7 +343,7 @@ export const SPECS: Spec[] = [
       if (typeof mods !== 'string' || !/^[sca]*$/.test(mods)) return '/atari rc tap: mods can use only the letters s, c and a'
       return remotePlan('tap', sc, ...(mods ? [mods] : []))
     } },
-  { group: 'rc', verb: 'type', usage: 'TEXT', help: 'type text (quote it to keep spaces as typed)', rest: 'text', raw: true, need: ['text'],
+  { group: 'rc', verb: 'type', usage: 'TEXT', help: 'type literal text after running rc status once (quote it to keep spaces)', rest: 'text', raw: true, need: ['text'],
     plan: i => typeof i.text === 'string' ? remotePlan('type', i.text) : '/atari rc type needs text' },
   { group: 'rc', verb: 'move', usage: 'X Y', help: 'move the pointer to screen coordinates', pos: ['x', 'y'], need: ['x', 'y'],
     plan: i => remoteMouse('move', [i.x, i.y]) },

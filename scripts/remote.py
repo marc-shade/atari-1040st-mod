@@ -23,7 +23,8 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  live in $ATARI_REMOTE_STATE (default ~/.local/state/atari-remote.json)
   shot [--out PNG]               send "shot", fetch /REMOTE/SCREEN.PI and write it as a PNG (default
                                  ~/atari-st/remote/shot-<UTC stamp>.png): {"ev":"shot","ok":true,"png":path,"rez":n,
-                                 "x":..,"y":..}. An old SCREEN.PI on the card is removed first, and a timeout, an err
+                                 "x":..,"y":..,"width":..,"height":..} in native pixels. An old SCREEN.PI on the card
+                                 is removed first, and a timeout, an err
                                  ACK or an unusable SCREEN.PI gives {"ok":false,...} with no "png"
   status                         send "hello", show the ROM check and cache the machine's KEYTBL.BIN layout
   key SC d|u                     one keyboard edge; SC takes one or two hex digits. The ST releases held keys
@@ -55,6 +56,7 @@ not seen on the device): for that moment the name is absent, which the ST must t
 file left by a failed rename stays on the card until the next write replaces it. LocalCard models only the rename
 refusal and missing-file errors, not GEMDRIVE's limits or the device's timing.
 """
+from contextlib import contextmanager
 import fcntl
 import json
 import os
@@ -93,32 +95,44 @@ class Transport:
             if not replace:
                 raise CardError(409, "exists", f"{final} is already on the card")
             self.card.rm(final)
-        self.card.mv(tmp, final)
+        try:
+            self.card.mv(tmp, final)
+        except CardError as e:
+            raise CardError(e.status, e.code, f"rename to {final} failed after uploading {tmp}: {e.message}") from e
 
-    def read(self, name):
+    def read(self, name, *, deadline=None):
         """The file's bytes, or None when it is not there. Other failures raise CardError."""
         p = self.path(name)
         t0 = self.clock()
         try:
-            data = self.card.get(p)
-        except CardError:
+            data = self.card.get(p) if deadline is None else self.card.get(p, timeout=max(1, deadline - t0))
+        except CardError as e:
             # the two apps word a missing file differently: the listing says whether it is there
-            if self.card.stat(p) is None:
+            if deadline is None:
+                entry = self.card.stat(p)
+            elif (e.status == 404 or e.code == "refused") and self.clock() < deadline:
+                entry = self.card.stat(p, timeout=max(1, deadline - self.clock()))
+            else:
+                raise
+            if entry is None:
                 return None
             raise
         self.last_ms = int(round((self.clock() - t0) * 1000))
         return data
 
-    def wait_for(self, name, pred, timeout_s, interval_s=0.5):
+    def wait_for(self, name, pred, timeout_s, interval_s=0.5, *, bounded=False):
         """Read name until pred(bytes) holds; the bytes, or None when timeout_s runs out first."""
         end = self.clock() + timeout_s
         while True:
-            data = self.read(name)
+            data = self.read(name, deadline=end if bounded else None)
             if data is not None and pred(data):
                 return data
-            if self.clock() >= end:
+            left = end - self.clock()
+            if left <= 0:
                 return None
-            self.sleep(interval_s)
+            self.sleep(min(interval_s, left) if bounded else interval_s)
+            if bounded and self.clock() >= end:
+                return None
 
 
 class LocalCard:
@@ -143,7 +157,7 @@ class LocalCard:
             p = q
         return p
 
-    def ls(self, path="/"):
+    def ls(self, path="/", *, timeout=None):
         d = self._host(path)
         if not os.path.isdir(d):
             return []
@@ -156,7 +170,7 @@ class LocalCard:
 
     stat = card.Card.stat
 
-    def get(self, path):
+    def get(self, path, *, timeout=None):
         try:
             with open(self._host(path), "rb") as f:
                 return f.read()
@@ -201,8 +215,8 @@ HEX8 = re.compile(r"^[0-9a-f]{8}$")
 
 def make_batch(session, seq, commands):
     """CMD.TXT: 'RC1 <session:8 hex> <seq> <count> <sum:4 hex>\\r\\n', then one command per line; sum is the 16-bit
-    sum of every byte after the header line. A file of odd size gets one space before the last line's '\\r\\n'
-    (counted in the sum; the ST ignores trailing spaces): GEMDRIVE v1.1.0 hands back an odd-sized read with its
+    sum of every byte after the header line. A file of odd size gets one space after the last '\\r\\n'
+    (counted in the sum): GEMDRIVE v1.1.0 hands back an odd-sized read with its
     last byte unswapped, so the file is always even."""
     if not HEX8.match(session) or not isinstance(seq, int) or seq < 0:
         raise ValueError(f"a batch needs an 8-digit lower-case hex session and a seq >= 0, not {session!r} {seq!r}")
@@ -211,7 +225,7 @@ def make_batch(session, seq, commands):
     body = "".join(c.rstrip(" ") + "\r\n" for c in commands).encode("ascii")
     head_len = len(f"RC1 {session} {seq} {len(commands)} 0000\r\n")
     if (head_len + len(body)) % 2:
-        body = body[:-2] + b" \r\n"
+        body += b" "
     return f"RC1 {session} {seq} {len(commands)} {sum(body) & 0xFFFF:04x}\r\n".encode("ascii") + body
 
 
@@ -246,6 +260,7 @@ def parse_ack(data):
 # ---------------------------------------------------------------- sending a batch
 
 SEND_TIMEOUT_S = 20
+LOCK_TIMEOUT_S = 20
 STATE_ENV = "ATARI_REMOTE_STATE"
 TYPE_BATCH_TAPS = 480  # At most 4800 body bytes, plus the RC1 header and even padding, under 5000 bytes.
 # Atari ST character codes 0x80..0xFF in byte order, as used by Hatari's charset conversion.
@@ -319,26 +334,43 @@ class Remote:
     def __init__(self, transport, state_file):
         self.t, self.state_file = transport, state_file
 
-    def _update_state(self, layout=None):
-        """Reserve a sequence, or update the layout without rolling back a concurrent sequence reservation."""
+    @contextmanager
+    def transaction(self):
+        """Own the mailbox and any reply files for the entire operation."""
         os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
+        end = self.t.clock() + LOCK_TIMEOUT_S
         with open(self.state_file + ".lock", "a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            st = _read_state(self.state_file) or {"session": secrets.token_hex(4), "seq": 0}
-            if layout is None:
-                st["seq"] += 1
-            else:
-                st["keymap"] = layout
-            tmp = self.state_file + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(st, f)
-            os.replace(tmp, self.state_file)
-            return st["session"], st["seq"]
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError as e:
+                    left = end - self.t.clock()
+                    if left <= 0:
+                        raise CardError(0, "busy", f"another remote request holds {lock.name}") from e
+                    self.t.sleep(min(0.1, left))
+            yield
+
+    def _update_state(self, layout=None):
+        """Reserve a sequence or save the layout while the caller owns the transaction."""
+        st = _read_state(self.state_file) or {"session": secrets.token_hex(4), "seq": 0}
+        if layout is None:
+            st["seq"] += 1
+        else:
+            st["keymap"] = layout
+        tmp = self.state_file + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, self.state_file)
+        return st["session"], st["seq"]
 
     def send(self, cmds, timeout_s=SEND_TIMEOUT_S):
+        with self.transaction():
+            return self._send(cmds, timeout_s)
+
+    def _send(self, cmds, timeout_s):
         """Write one batch and wait for its ACK: parse_ack's dict for it ('ok' tells whether every command ran), or
-        {"ok": False, "error": "timeout", "last": <the last ACK read, whoever's, or None>}. CardError from the card
-        propagates."""
+        {"ok": False, "error": "timeout", "last": <the last ACK read, whoever's, or None>}. Upload errors propagate."""
         session, seq = self._update_state()
         data = make_batch(session, seq, cmds)
         last = []
@@ -349,20 +381,27 @@ class Remote:
                 last[:] = [a]
             return a is not None and a["session"] == session and a["seq"] == seq
         self.t.write_batch("CMD.TMP", "CMD.TXT", data)
-        got = self.t.wait_for("ACK.TXT", ours, timeout_s, 0.2)
+        failure = {}
+        try:
+            got = self.t.wait_for("ACK.TXT", ours, timeout_s, 0.2, bounded=True)
+        except CardError as e:
+            got = None
+            failure["detail"] = str(e)
         if got is None:
-            return {"ok": False, "error": "timeout", "session": session, "seq": seq, "last": last[0] if last else None}
+            return {"ok": False, "error": "timeout", "session": session, "seq": seq, "last": last[0] if last else None,
+                    **failure}
         return parse_ack(got)
 
     def status(self, timeout_s=SEND_TIMEOUT_S):
-        res = self.send(["hello"], timeout_s)
-        if not res["ok"]:
-            return res
-        table = self.t.read("KEYTBL.BIN")
-        if table is None or len(table) != 384:
-            self._update_state({})
-            return {**res, "ok": False, "error": "keytbl", "detail": "missing or invalid KEYTBL.BIN"}
-        self._update_state(keymap(table))
+        with self.transaction():
+            res = self._send(["hello"], timeout_s)
+            if not res["ok"]:
+                return res
+            table = self.t.read("KEYTBL.BIN")
+            if table is None or len(table) != 384:
+                self._update_state({})
+                return {**res, "ok": False, "error": "keytbl", "detail": "missing or invalid KEYTBL.BIN"}
+            self._update_state(keymap(table))
         return res
 
 
@@ -372,17 +411,18 @@ class Remote:
         after this batch's ACK is the one that batch wrote. -> the ACK's dict plus "png" when a picture was written;
         no "png" (and ok False) on a timeout, an err ACK, or an ok ACK whose SCREEN.PI is missing or not a Degas
         picture of 34 + 32,000 bytes (error "screen")."""
-        old = self.t.path("SCREEN.PI")
-        if self.t.card.stat(old):
-            self.t.card.rm(old)
-        res = self.send(["shot"], timeout_s)
-        if not res["ok"]:
-            return res
-        data = self.t.read("SCREEN.PI")
+        with self.transaction():
+            old = self.t.path("SCREEN.PI")
+            if self.t.card.stat(old):
+                self.t.card.rm(old)
+            res = self._send(["shot"], timeout_s)
+            if not res["ok"]:
+                return res
+            data = self.t.read("SCREEN.PI")
         try:
             if data is None or len(data) != 34 + 32000:
                 raise ValueError(f"SCREEN.PI is {'missing' if data is None else f'{len(data)} bytes'}")
-            png = stprobe.degas_to_png(data)
+            png = stprobe.degas_to_png(data, native=True)
         except ValueError as e:
             return {**res, "ok": False, "error": "screen", "detail": str(e)}
         if out is None:
@@ -391,7 +431,8 @@ class Remote:
         os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
         with open(out, "wb") as f:
             f.write(png)
-        return {**res, "png": out}
+        return {**res, "png": out, "width": int.from_bytes(png[16:20], "big"),
+                "height": int.from_bytes(png[20:24], "big")}
 
 
 # ---------------------------------------------------------------- the transport check (RCCHECK.TOS)
@@ -489,15 +530,16 @@ def type_verb(host, text):
     state = state_path()
     cmds = type_commands(text, state)
     r = Remote(Transport(card.open_card(host)), state)
-    for i in range(0, len(cmds), TYPE_BATCH_TAPS):
-        res = r.send(cmds[i:i + TYPE_BATCH_TAPS], SEND_TIMEOUT_S)
-        if res.get("status") == "err":
-            error = res["error"]
-            preceding = max(0, error[0] - 1) if error else 0
-            emit("error", typed=i + preceding, **res)
-            return 3
-        if not res["ok"]:
-            break
+    with r.transaction():
+        for i in range(0, len(cmds), TYPE_BATCH_TAPS):
+            res = r._send(cmds[i:i + TYPE_BATCH_TAPS], SEND_TIMEOUT_S)
+            if res.get("status") == "err":
+                error = res["error"]
+                preceding = max(0, error[0] - 1) if error else 0
+                emit("error", typed=i + preceding, **res)
+                return 3
+            if not res["ok"]:
+                break
     emit("type", **res)
     return 0 if res["ok"] else 3
 

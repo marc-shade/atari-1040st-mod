@@ -200,18 +200,18 @@ class Client:
     def folders_url(self, rel):
         return "/gemdrive/folders" + urllib.parse.quote(norm_path(rel))
 
-    def ls(self, path="/"):
+    def ls(self, path="/", *, timeout=None):
         p = norm_path(path)
         try:
-            return self.req("GET", "/gemdrive/files?" + urllib.parse.urlencode({"path": p}))[1]
+            return self.req("GET", "/gemdrive/files?" + urllib.parse.urlencode({"path": p}), timeout=timeout)[1]
         except ApiError as e:
             if e.code == "unreachable" and len(p) >= LIST_PATH_DROP:
                 raise ApiError(0, "listing_dropped", f"{p}: the device drops folder listings for paths of "
                                f"{LIST_PATH_DROP}+ characters (md-devops v1.1.0); its files can still be fetched")
             raise
 
-    def get(self, rel):
-        return self.req("GET", self.files_url(rel), raw=True, timeout=180)[1]
+    def get(self, rel, *, timeout=180):
+        return self.req("GET", self.files_url(rel), raw=True, timeout=timeout)[1]
 
     def put(self, rel, data, overwrite=False):
         if len(data) > MAX_PUT:

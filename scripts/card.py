@@ -35,6 +35,7 @@ changed GEMDRIVE folder on the DevOps setup screen needs $ATARI_CARD_ROOT to mat
 File Manager a missing card folder is refused, but a card folder that exists and is simply not the
 one DevOps is set to cannot be told apart (neither app reports DevOps's setting).
 """
+import copy
 import http.client
 import json
 import os
@@ -136,17 +137,41 @@ class Card:
         p = norm(path)
         return ROOT if p == "/" else ROOT + p
 
-    def ls(self, path="/"):
+    def _file_manager(self, timeout):
+        if timeout is None:
+            return self.fm
+        # A File Manager get can start, read several chunks, and close a download.
+        # Give each RPC the remaining budget, including the cleanup call.
+        end = time.monotonic() + timeout
+        fm = copy.copy(self.fm)
+
+        def raw(route, params=None, timeout=None, body=None):
+            left = end - time.monotonic()
+            if left <= 0 and route != "download_end.cgi":
+                raise filesmod.FilesError(0, "timeout", "card request deadline expired")
+            try:
+                return self.fm.raw(route, params, min(timeout or fm.timeout, max(1, left)), body)
+            except filesmod.FilesError as e:
+                if e.code == "unreachable":
+                    # The usual chunk retry delay would spend the ACK poll's budget.
+                    raise filesmod.FilesError(e.status, "timeout", e.message) from e
+                raise
+
+        fm.raw = raw
+        return fm
+
+    def ls(self, path="/", *, timeout=None):
         """[{'name','size','is_dir'}]; a missing folder is an empty list."""
         p = norm(path)
         try:
             if self.dev:
-                d = self.dev.ls(p)
+                d = self.dev.ls(p, **({"timeout": timeout} if timeout is not None else {}))
                 if d.get("truncated"):
                     raise CardError(200, "truncated", f"{p}: the device cut the listing at 1000 entries")
                 return [{"name": e["name"], "size": int(e.get("size", 0)), "is_dir": bool(e.get("is_dir"))}
                         for e in d.get("entries") or []]
-            return [{"name": e["name"], "size": e["size"], "is_dir": e["is_dir"]} for e in self.fm.ls(self._abs(p))]
+            return [{"name": e["name"], "size": e["size"], "is_dir": e["is_dir"]}
+                    for e in self._file_manager(timeout).ls(self._abs(p))]
         except sidecart.ApiError as e:
             if e.status == 404 and not sidecart.not_devops(e):
                 return []        # DevOps's own not_found: a missing folder (a bare 404 is another app answering)
@@ -154,14 +179,17 @@ class Card:
         except filesmod.FilesError as e:
             raise CardError(e.status, e.code, e.message)
 
-    def stat(self, path):
+    def stat(self, path, *, timeout=None):
         p = norm(path)
         folder, name = p.rsplit("/", 1)
-        return next((e for e in self.ls(folder or "/") if e["name"].upper() == name), None)
+        entries = self.ls(folder or "/", **({"timeout": timeout} if timeout is not None else {}))
+        return next((e for e in entries if e["name"].upper() == name), None)
 
-    def get(self, path):
+    def get(self, path, *, timeout=None):
         try:
-            return self.dev.get(norm(path)) if self.dev else self.fm.get(self._abs(path))
+            if self.dev:
+                return self.dev.get(norm(path), **({"timeout": timeout} if timeout is not None else {}))
+            return self._file_manager(timeout).get(self._abs(path))
         except sidecart.ApiError as e:
             raise CardError(e.status, e.code, e.message)
         except filesmod.FilesError as e:

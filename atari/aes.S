@@ -190,11 +190,12 @@ sv_mouse:
 #ifndef AES_ONLY
 | ---- TOS 1.00 keyboard: a make or break byte through the CRC-gated ROM routine ----
 
-        .globl  rom_key_edge            | long rom_key_edge(long scan, long check_room)
+        .globl  rom_key_edge            | long rom_key_edge(long scan, long check_room, long ignore_caps)
 rom_key_edge:
         lea     key_scan(%pc),%a0
         move.b  7(%sp),(%a0)
         move.b  11(%sp),1(%a0)          | key_check_room
+        move.b  15(%sp),2(%a0)          | key_ignore_caps
         pea     sv_rom_key(%pc)
         move.w  #38,-(%sp)              | Supexec
         trap    #14
@@ -233,7 +234,7 @@ sv_rom_key:
         move.b  0x0e1b(%a5),%d1        | live Kbshift, read with IKBD masked
         and.b   #0x0c,%d1
         cmp.b   #0x08,%d1
-        bne.s   .Lkey_full
+        bne.w   .Lkey_full
         cmp.b   #0x47,%d0              | Home
         beq.s   .Lkey_call
         cmp.b   #0x48,%d0              | Up
@@ -249,7 +250,43 @@ sv_rom_key:
         cmp.b   #0x62,%d0              | dump shortcut
         bne.s   .Lkey_full
 .Lkey_call:
+        | Bits 5 and 6 are the ROM's Alt+Home and Alt+Insert buttons. With Ctrl down or
+        | Alt up the corresponding break would skip mouse emulation and latch the button.
+        move.b  0x0e1b(%a5),%d2
+        moveq   #0,%d3                 | modifier bits to restore after the ROM call
+        cmp.b   #0xc7,%d0
+        bne.s   .Lkey_check_insert
+        btst    #5,%d2
+        bra.s   .Lkey_mouse_break
+.Lkey_check_insert:
+        cmp.b   #0xd2,%d0
+        bne.s   .Lkey_check_caps
+        btst    #6,%d2
+.Lkey_mouse_break:
+        beq.s   .Lkey_check_caps
+        moveq   #0x0c,%d3
+        move.b  %d2,%d1
+        and.b   #0xfb,%d1              | Ctrl off
+        or.b    #0x08,%d1              | Alt on
+        move.b  %d1,0x0e1b(%a5)
+.Lkey_check_caps:
+        move.b  key_ignore_caps(%pc),%d1
+        beq.s   .Lkey_inject
+        moveq   #0x10,%d3
+        bclr    #4,0x0e1b(%a5)         | taps translate through the unshifted or shifted table
+.Lkey_inject:
+        and.b   %d3,%d2
+        move.w  %d2,-(%sp)
+        move.w  %d3,-(%sp)
         jsr     0xfc29aa
+        move.w  (%sp)+,%d3
+        move.w  (%sp)+,%d2
+        tst.b   %d3
+        beq.s   .Lkey_ok
+        not.b   %d3
+        and.b   %d3,0x0e1b              | retain the ROM's other updates, including button bits
+        or.b    %d2,0x0e1b
+.Lkey_ok:
         moveq   #0,%d0
         bra.s   .Lkey_done
 .Lkey_full:
@@ -334,5 +371,6 @@ mpkt:           .space  4
 #ifndef AES_ONLY
 key_scan:       .space  1
 key_check_room: .space  1
+key_ignore_caps: .space 1
 #endif
         .balign 2

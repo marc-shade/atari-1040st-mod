@@ -162,14 +162,15 @@ Use `/atari help rc` for the arguments. The `atari` tool exposes the same verbs 
 | `shot [--out PNG]` | Take one screenshot and return the host PNG path for the agent's Read tool. |
 | `key SCANCODE down\|up` | Press or release a key. The tool calls the direction field `edge`. |
 | `tap SCANCODE [MODS]` | Press and release a key with optional `s` (Shift), `c` (Control), or `a` (Alternate), such as `sc`. Both key verbs accept one or two hex digits. |
-| `type TEXT` | Type non-empty text. Quote it to preserve spaces. |
+| `type TEXT` | Type non-empty text. Run `status` once first to cache the ST keyboard layout. Quote the text to preserve spaces. |
 | `move X Y` | Move the pointer to a screen coordinate. |
 | `click X Y [--button left\|right]` | Click at a coordinate. The default is left. |
 | `dclick X Y` | Double-click at a coordinate. |
 | `drag X Y X2 Y2` | Drag from the first point to the second. |
 | `batch CMD...` | Send one batch of raw protocol commands. Quote each command containing spaces, or pass each command as a separate string in the tool's `commands` array. |
 
-Coordinates are non-negative integers. The pane's **Remote** section keeps the latest ACK and the last
+Coordinates are non-negative integers. Each PNG pixel is a click coordinate at the ST's native resolution
+(320 × 200, 640 × 200, or 640 × 400). The pane's **Remote** section keeps the latest ACK and the last
 saved screenshot path. The accessory runs when GEM programs wait for events. Plain `.TOS` programs
 and games block it. Each screenshot needs a separate request. Keyboard input uses a ROM-specific
 path for the matching TOS 1.00 ROM and falls back to the BIOS keyboard buffer on other ROMs when available.

@@ -148,6 +148,9 @@ const REMOTE_PNG = '/home/user/atari-st/remote/shot.png'
 const REMOTE_ACK = { session: '0000abcd', seq: 7, status: 'ok', ok: true, x: 10, y: 20, rez: 0, error: null, version: null }
 const REMOTE_SEND_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'send' })
 const REMOTE_SHOT_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'shot', seq: 8, png: REMOTE_PNG })
+const REMOTE_CLICK_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'click', seq: 10, x: 83, y: 106, t: 1 })
+const REMOTE_CLICK_TIMEOUT = JSON.stringify({ ev: 'click', session: REMOTE_ACK.session, seq: 10,
+  ok: false, error: 'timeout', last: REMOTE_ACK, t: 1 })
 const REMOTE_STATUS_LINE = JSON.stringify({ ...REMOTE_ACK, ev: 'send', seq: 9,
   version: { version: '1', rom: 'd331af30', inject: 'rom', menu: '0', shift: '00', buttons: '0' },
 })
@@ -157,7 +160,7 @@ type Seen = { ran: string[]; spawned: string[] }
 // Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
 const SETTINGS_PATH = '/home/user/.config/atari-1040st/settings.env'
 
-function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
+function engine(on: On, mode: Mode = 'devops', settings?: string, clickTimeout = false): Seen {
   const seen: Seen = { ran: [], spawned: [] }
   // The home folder, and the per-machine settings file: missing unless a test hands one in.
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : undefined }))
@@ -184,8 +187,9 @@ function engine(on: On, mode: Mode = 'devops', settings?: string): Seen {
     else if (argv.includes('library.py')) out = LIBRARY_LINES
     else if (argv.includes('stdisk.py')) out = SHELF_LINE
     else if (argv.includes('stprobe.py')) out = argv.includes('"list"') ? PROBE_LIST_LINES : argv.includes('"show"') ? PROBE_SHOW_LINE : PROBE_DIFF_LINE
-    else if (argv.includes('remote.py')) out = argv.includes('"shot"') ? REMOTE_SHOT_LINE : argv.includes('"status"') ? REMOTE_STATUS_LINE : REMOTE_SEND_LINE
-    return { value: { exitCode: 0, stdout: out ? out + '\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+    else if (argv.includes('remote.py')) out = argv.includes('"shot"') ? REMOTE_SHOT_LINE : argv.includes('"status"') ? REMOTE_STATUS_LINE
+      : argv.includes('"click"') ? clickTimeout ? REMOTE_CLICK_TIMEOUT : REMOTE_CLICK_LINE : REMOTE_SEND_LINE
+    return { value: { exitCode: out === REMOTE_CLICK_TIMEOUT ? 3 : 0, stdout: out ? out + '\n' : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
   on('process.spawn', async function* (_, e) {
     const argv = JSON.stringify(e)
@@ -602,4 +606,22 @@ test('the Remote pane shows the latest ACK and keeps the last screenshot path', 
   expect((await ui.find({ type: 'Text', text: /ACK/ }))?.text).toMatch(/ACK 0000abcd 9 ok.*10, 20.*rez 0/)
   expect((await ui.find({ type: 'Text', text: /shot\.png/ }))?.text).toContain(REMOTE_PNG)
   await ui.unmount()
+})
+
+test('the Remote pane replaces the previous ACK with the click coordinates', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  await $.tool.call({ tool: TOOL, action: 'rc_shot' })
+  await $.tool.call({ tool: TOOL, action: 'rc_click', x: 83, y: 106 })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /ACK/ }))?.text).toMatch(/ACK 0000abcd 10 ok.*83, 106.*rez 0/)
+  await ui.unmount()
+})
+
+test('a remote click timeout describes the last ACK without reporting success', async ($, on) => {
+  engine(on, 'devops', undefined, true)
+  await $.session.start(START)
+  const result = await $.command.run({ command: 'atari', args: 'rc click 83 106', ...TYPED })
+  expect(result.text).toContain('remote click failed: timeout')
+  expect(result.text).toContain('last seen: ACK 0000abcd 7 ok, mouse 10, 20, rez 0')
 })

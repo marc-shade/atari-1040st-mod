@@ -9,15 +9,13 @@
  *            none  else
  * Loop: evnt_multi(MU_TIMER | MU_MESAG, 200 ms) for ever (a zero delay misbehaves on TOS 1.00). After each return,
  * in accessory context (never from an interrupt), D:\REMOTE\CMD.TXT is read (poll):
- *   - Reading: Fread in even chunks of CHUNK (2,000) bytes until one returns fewer than asked (EOF: GEMDRIVE v1.1.0's
- *     Fread returns what the card file holds and 0 after it) or BATCH_MAX bytes are in. Nothing depends on how a read
- *     past the end answers: the batch is run only when its own count and sum check out.
+ *   - Reading: Fread in even chunks of CHUNK (2,000) bytes until EOF or BATCH_MAX bytes are in. At BATCH_MAX,
+ *     one 2-byte read checks for EOF without seeking.
  *   - Header: "RC1 <session:8 hex> <seq:decimal> <count:decimal> <sum:4 hex>\r\n". The sum is the 16-bit sum of the
- *     bytes of the first <count> lines after it; bytes after those lines are ignored. A batch whose session and seq
- *     are the last one seen is skipped. The batch present at the first look (after a reset or load) is only recorded
+ *     entire body, including the optional pad space following the last command's CRLF. Sequences at or below
+ *     the active session's highest seen sequence are skipped. The batch present at the first look is only recorded
  *     as seen: it is neither run nor answered. A header that does not start "RC1 <8 hex> <decimal>" is ignored.
- *   - A batch that is seen is run at most once: it is marked seen before its commands run. A bad header, fewer than
- *     <count> complete lines, or a wrong sum is answered "err" with "E 0 header|count|sum" and nothing runs.
+ *   - An invalid header, body framing, or sum gives "E 0 header|count|sum" before any commands run.
  *   - The ACK is kept until it is written. When ACK.TXT cannot be written the same ACK is retried on later ticks
  *     (no new batch is read meanwhile) and the commands are not run again.
  * ACK.TXT:
@@ -30,7 +28,7 @@
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
  * Commands in this version: hello (rewrite KEYTBL.BIN: Keytbl's unshifted, shifted and Caps Lock tables, 128 bytes
  * each); shot (SCREEN.PI, below); mouse and keyboard commands; wait <ms> (AES timer, 1 to 5000 ms).
- * Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch).
+ * Anything else: err, "E <i> unknown". Trailing spaces within a command line are ignored.
  * key <sc> d|u sends one edge; tap <sc> [sca] presses and releases a chord, then yields to AES.
  *
  * Mouse: move <x> <y>, down l|r, up l|r, click <x> <y> l|r, dclick <x> <y> (left), drag <x1> <y1> <x2> <y2> (left).
@@ -55,7 +53,8 @@
  * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
  * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
  * Vsync, the resolution (Getrez), the 16 palette words (Setcolor(i, -1)) and the 32,000 bytes at Physbase copied into
- * bss, wind_update(END_UPDATE); then SCREEN.TMP is written in 4,000-byte chunks (34 + 32,000 = 32,034 bytes, even:
+ * bss, then wind_update(END_UPDATE). Either lock operation can refuse the shot with "E <i> screen".
+ * After both succeed, SCREEN.TMP is written in 4,000-byte chunks (34 + 32,000 = 32,034 bytes, even:
  * resolution word, 16 palette words, screen: the STPROBE/Degas format), an old SCREEN.PI is deleted and SCREEN.TMP is
  * renamed to it. The shot is taken before the batch's later commands and the ACK, so the ACK's mouse position is
  * from after the copy.
@@ -105,7 +104,7 @@ extern i32 bi_kbshift(i32 mode);
 extern i32 sv_readable(i32 addr, i32 word);
 extern i32 evnt_timer(i32 ms);
 extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
-extern i32 rom_key_edge(i32 scan, i32 check_room);
+extern i32 rom_key_edge(i32 scan, i32 check_room, i32 ignore_caps);
 
 #define VERSION "1"
 #define MU_MESAG 0x10
@@ -254,14 +253,14 @@ static int write_keytbl(void)
 
 /* ---- shot ---- */
 
-/* SCREEN.PI: 0 when written */
+/* SCREEN.PI: 0 when written, -1 for file I/O, -2 for screen locking */
 static int do_shot(void)
 {
     i32 fh, w = 0, c, off, n, rez;
     int i;
     const u8 *scr;
     u8 *shotbuf = shot_buf();
-    wind_update(1);                                  /* BEG_UPDATE: the screen is ours until END_UPDATE */
+    if (wind_update(1) <= 0) return -2;               /* BEG_UPDATE */
     xb_vsync();
     rez = xb_getrez();
     shotbuf[0] = 0;
@@ -273,7 +272,10 @@ static int do_shot(void)
     }
     scr = (const u8 *)xb_physbase();
     for (off = 0; off < 32000; off++) shotbuf[34 + off] = scr[off];
-    wind_update(0);                                  /* END_UPDATE */
+    if (wind_update(0) <= 0) {                        /* END_UPDATE */
+        wind_update(0);                              /* release a lock still owned after the failed call */
+        return -2;
+    }
     gd_fdelete(at(path, "D:\\REMOTE\\SCREEN.TMP"));    /* a leftover from a write that stopped half way */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return -1;
@@ -413,14 +415,14 @@ static i32 sv_ring_push(void)
     return result;
 }
 
-static int key_edge(int sc, int down)
+static int key_edge(int sc, int down, int ignore_caps)
 {
     if (!down && sc == KEY_ALT && keys[KEY_ALT]) {
         /* TOS maps Alt+Home/Insert to mouse buttons. Their breaks need Alt still down. */
-        if (keys[0x47]) rom_key_edge(0xC7, 0);
-        if (keys[0x52]) rom_key_edge(0xD2, 0);
+        if (keys[0x47]) rom_key_edge(0xC7, 0, 0);
+        if (keys[0x52]) rom_key_edge(0xD2, 0, 0);
     }
-    if (rom_key_edge(down ? sc : sc | 0x80, down && !modifier(sc)) < 0) return -1;
+    if (rom_key_edge(down ? sc : sc | 0x80, down && !modifier(sc), ignore_caps && !modifier(sc)) < 0) return -1;
     if (down && sc == KEY_CAPS) caps_changed ^= 1;
     keys_held += down - keys[sc];
     keys[sc] = (u8)down;
@@ -436,14 +438,14 @@ static int tap_key(int sc, unsigned mods)
         unsigned bit = 1U << i;
         int mod = mod_keys[i];
         if ((mods & bit) && mod != sc && !keys[mod]) {
-            key_edge(mod, 1);
+            key_edge(mod, 1, 0);
             added |= bit;
         }
     }
-    if (key_edge(sc, 1) < 0) return -1;          /* release_all handles the failed batch */
-    key_edge(sc, 0);
+    if (key_edge(sc, 1, 1) < 0) return -1;       /* release_all handles the failed batch */
+    key_edge(sc, 0, 0);
     for (i = 2; i >= 0; i--)
-        if (added & (1U << i)) key_edge(mod_keys[i], 0);
+        if (added & (1U << i)) key_edge(mod_keys[i], 0, 0);
     return 0;
 }
 
@@ -453,11 +455,11 @@ static void release_all(void)
     int sc;
     if (keys_held) {
         for (sc = 127; sc >= 0; sc--)
-            if (keys[sc]) key_edge(sc, 0);
+            if (keys[sc]) key_edge(sc, 0, 0);
     }
     if (caps_changed) {
-        rom_key_edge(KEY_CAPS, 0);
-        rom_key_edge(KEY_CAPS | 0x80, 0);
+        rom_key_edge(KEY_CAPS, 0, 0);
+        rom_key_edge(KEY_CAPS | 0x80, 0, 0);
         caps_changed = 0;
     }
     release_buttons();
@@ -538,7 +540,7 @@ static int keyboard_cmd(const char *line, const char **why)
         return -1;
     }
     if (inject == INJECT_ROM) {
-        if ((tap ? tap_key(sc, mods) : key_edge(sc, down)) < 0) goto full;
+        if ((tap ? tap_key(sc, mods) : key_edge(sc, down, 0)) < 0) goto full;
     } else if (down && !modifier(sc)) {
         keytab = (const u32 *)xb_keytbl(-1, -1, -1);
         ring_scan = sc;
@@ -657,10 +659,11 @@ static i32 write_ack(const char *text, i32 n)
     return gd_frename(at(path, "D:\\REMOTE\\ACK.TMP"), path2);
 }
 
-/* CMD.TXT into cmdbuf: 0 read (*len bytes), 1 no such file, -1 could not be read (nothing is known of the batch) */
+/* CMD.TXT into cmdbuf: 0 read, 1 missing, 2 oversized (prefix kept), -1 I/O error. */
 static int read_batch(i32 *len)
 {
     i32 fh, n, total = 0;
+    u8 extra[2];
     fh = gd_fopen(at(path, "D:\\REMOTE\\CMD.TXT"), 0);
     if (fh < 0) return (fh == -33 || fh == -34) ? 1 : -1;     /* EFILNF, EPTHNF */
     while (total < BATCH_MAX) {
@@ -669,10 +672,12 @@ static int read_batch(i32 *len)
         total += n;
         if (n < CHUNK) break;                                 /* a short read, or 0: the end of the file */
     }
+    n = total == BATCH_MAX ? gd_fread(fh, sizeof extra, extra) : 0;
     if (gd_fclose(fh) < 0) return -1;
+    if (n < 0 || n > (i32)sizeof extra) return -1;
     cmdbuf[total] = 0;
     *len = total;
-    return 0;
+    return n ? 2 : 0;
 }
 
 /* the ACK for a batch, left in ack[] for deliver_ack to write */
@@ -714,7 +719,7 @@ static void deliver_ack(void)
 /* one look at CMD.TXT: run it when it is a batch not seen before, once */
 static void poll(void)
 {
-    i32 n, count = 0, sum = 0, blen;
+    i32 n, count = 0, sum = 0;
     char *s, *p, *session, *body, *end, *q, *line;
     u32 seq = 0;
     int i, idx, err = -1, hello = 0, r;
@@ -736,7 +741,7 @@ static void poll(void)
         seq = seq * 10 + (u32)(*p - '0');
     }
     if (*p != ' ' && *p != '\r' && *p != '\n') { started = 1; return; }
-    if (have_last && seq == last_seq) {
+    if (have_last && seq <= last_seq) {
         for (i = 0; i < 8 && session[i] == last_session[i]; i++) ;
         if (i == 8) { started = 1; return; }               /* seen already */
     }
@@ -744,6 +749,7 @@ static void poll(void)
     last_seq = seq;
     have_last = 1;
     if (!started) { started = 1; return; }                 /* there before this accessory ran: seen, not run */
+    if (r == 2) { why = "count"; goto refuse; }
 
     /* " <count:decimal> <sum:4 hex>\r\n", then the lines the sum covers */
     end = cmdbuf + n;
@@ -767,17 +773,18 @@ static void poll(void)
     if (count < 1) goto refuse;
     q = body;
     for (i = 0; i < count; i++) {
-        while (q < end && *q != '\n') q++;
-        if (q >= end) goto refuse;                         /* fewer complete lines than the header says */
-        q++;
+        while (q < end && *q && *q != '\r' && *q != '\n') q++;
+        if (end - q < 2 || q[0] != '\r' || q[1] != '\n') goto refuse;
+        q += 2;
     }
-    blen = (i32)(q - body);
     {
         u32 t = 0;
-        for (i = 0; i < blen; i++) t += (u8)body[i];
+        for (p = body; p < end; p++) t += (u8)*p;
         why = "sum";
         if ((t & 0xffff) != (u32)sum) goto refuse;
     }
+    why = "count";
+    if (q != end && (end - q != 1 || *q != ' ')) goto refuse;
 
     why = 0;
     line = body;
@@ -796,7 +803,7 @@ static void poll(void)
             if (held || keys_held) {
                 err = idx;
                 why = "held";
-            } else if (do_shot() < 0) { err = idx; why = "shot"; }
+            } else if ((r = do_shot()) < 0) { err = idx; why = r == -2 ? "screen" : "shot"; }
         } else if ((a = after(line, "wait")) != 0) {
             i32 ms;
             int bit;

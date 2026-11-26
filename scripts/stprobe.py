@@ -274,9 +274,9 @@ def _png(width, height, rows):
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def degas_to_png(data):
+def degas_to_png(data, *, native=False):
     """An uncompressed Degas picture (resolution word, 16 palette words, 32,000 screen bytes) as an RGB PNG.
-    Medium resolution rows are doubled so the picture keeps the screen's shape."""
+    Medium resolution rows are doubled for the screen's shape unless native pixel coordinates are requested."""
     if len(data) < 34 + 32000:
         raise ValueError(f"not a Degas picture: {len(data)} bytes, need {34 + 32000}")
     rez = struct.unpack(">H", data[:2])[0]
@@ -313,9 +313,9 @@ def degas_to_png(data):
                     idx |= (words[p] >> bit & 1) << p
                 line += rgb[idx]
         rows.append(line)
-        if rez == 1:
+        if rez == 1 and not native:
             rows.append(line)
-    return _png(width, 400 if rez == 1 else 200, rows)
+    return _png(width, len(rows), rows)
 
 
 # ---------------------------------------------------------------- the store
