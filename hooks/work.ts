@@ -3,8 +3,9 @@ import { atom, read, update } from 'claude-code'
 
 import type {
   AtariJob, CardListing, CartridgeApp, CartridgeMode, CartridgeState, DevopsState, DeviceInfo, DiskMedia, DiskRunner,
-  ImageShelf, LibraryCheck, StudioMenu, UsbDrive,
+  ImageShelf, LibraryCheck, RemoteState, StudioMenu, UsbDrive,
 } from '../types'
+import { remoteAck } from './describe'
 import type { Ran } from './describe'
 import { IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, release, s, shellQuote, slot, workerEnv } from './state'
 import type { Device, Dollar, Ev, Running } from './state'
@@ -17,12 +18,13 @@ const listing = atom({ plugin: 'atari-1040st', key: 'listing' } as const, null a
 const menu = atom({ plugin: 'atari-1040st', key: 'menu' } as const, null as StudioMenu, { shape: 'menu-1' })
 const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null as LibraryCheck, { shape: 'library-1' })
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
+const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as RemoteState, { shape: 'remote-1' })
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 
-export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py'
+export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py' | 'remote.py'
 
 /** The workers that talk to the cartridge: each takes --host first. */
-const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py', 'stprobe.py'])
+const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py', 'stprobe.py', 'remote.py'])
 
 export function isNetworked(script: Script): boolean {
   return NETWORKED.has(script)
@@ -161,14 +163,27 @@ export async function absorb($: Dollar, script: Script, ev: Ev, listings = true)
     case 'library': await update($, library, () => asLibrary(ev)); break
     case 'device': await update($, device, () => asDevice(ev)); break
     case 'disk_shelf': await update($, images, () => asImages(ev)); break
+    case 'send': case 'shot': {
+      if (script !== 'remote.py') break
+      const ack = remoteAck(ev)
+      const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined
+      if (ack || png) await update($, remote, r => ({ ack: ack ?? r?.ack, png: png ?? r?.png }))
+      break
+    }
     default: break
   }
 }
 
 // ---------------------------------------------------------------- running
 
+// REMOTE.ACC has one CMD.TXT mailbox and one screenshot file for all requests.
+let remoteRunning = false
+
 /** Run a worker to its end and fold its events into the state. A worker that cannot start reads as one error event. */
 export async function run($: Dollar, script: Script, args: readonly string[], timeoutMs = 60000, listings = true): Promise<Ran> {
+  const isRemote = script === 'remote.py'
+  if (isRemote && remoteRunning) return { events: [{ ev: 'error', error: 'a remote request is running; wait for it to finish' }], code: null, stderr: '' }
+  if (isRemote) remoteRunning = true
   try {
     const r = await $.process.run(workerArgv(script, args), { timeoutMs, env: workerEnv() })
     const events = parseLines(r.stdout)
@@ -176,6 +191,8 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
     return { events, code: r.exitCode, stderr: r.stderr }
   } catch (err) {
     return { events: [{ ev: 'error', error: `${script} could not run: ${String(err)}` }], code: null, stderr: '' }
+  } finally {
+    if (isRemote) remoteRunning = false
   }
 }
 
@@ -253,7 +270,7 @@ export async function holdUntilRunnerIdle($: Dollar, r: Running): Promise<void> 
 function serves(script: Script, args: readonly string[]): readonly CartridgeMode[] {
   switch (script) {
     case 'files.py': return ['files']
-    case 'sidecart.py': return ['devops']
+    case 'sidecart.py': case 'remote.py': return ['devops']
     case 'booster.py': return ['booster']
     case 'stprobe.py': return args[0] === 'pull' ? ['devops', 'files'] : ['devops']
     default: return ['devops', 'files']
@@ -268,6 +285,7 @@ export const NEEDS: Partial<Record<Script, string>> = {
   'studio.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
   'library.py': 'A manage app must be running (DevOps or the File Manager): at Booster, /atari cart launch devops | files.',
   'stprobe.py': 'probe run needs DevOps with its runner active: at Booster, /atari cart launch devops; probe pull needs DevOps or the File Manager.',
+  'remote.py': 'ST computer use needs REMOTE.ACC with DevOps in [G] GEMDRIVE-only mode.',
   'booster.py': 'Booster must be up: from the File Manager /atari cart back; from DevOps or studio mode press X on the ST\'s setup screen.',
 }
 

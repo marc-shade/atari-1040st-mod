@@ -86,6 +86,7 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 | `fm` | the whole card through the File Manager | status, ls, tree, get, put, mkdir, rm, ren, attr, copy, move, imgls, imgget, imgput, imgrm, imgren, mkst, convert, stx, unzip, fetch, db, dbget |
 | `st` | the Atari through the DevOps runner | status, run, log, cd, res, meminfo, adv, adv-meminfo, reset, jump, ramload, image, write |
 | `probe` | STPROBE: what the ST reports about itself, kept on this host | run, list, show, diff, import, pull |
+| `rc` | screenshots, keyboard and mouse through REMOTE.ACC | status, shot, key, tap, type, move, click, dclick, drag, batch |
 | `usb` | the USB floppy drive on this host | probe, image, watch, verify, write |
 | `img` | image files on this host | shelf, info, ls, new, add, extract, rm, mkdir, msa2st, st2msa, compare |
 | `menu` | the STUDIO menu list | show, add, set, rm, wait, push, pull |
@@ -132,12 +133,46 @@ when it loses the ST it asks once through that hook, so the error says whether t
 answers nothing at all. A report holds what TOS left of an earlier crash (`crash.*`), and after its end
 line STPROBE marks each step of its way out, so a run that dies names the last step it reached.
 
+## ST computer use
+
+`REMOTE.ACC` is a desk accessory for taking screenshots and sending keyboard and mouse input to the ST.
+The mod's `remote.py` worker exchanges files with the accessory through the cartridge in `D:\REMOTE\`.
+
+Build `REMOTE.ACC` with `bash atari/build.sh ~/atari-st/tools remote`. Use `atari/remote_desk.inf` as
+`DESKTOP.INF` and place both files in `/REMOTE/` in the card's GEMDRIVE folder.
+
+1. Format a double-sided 720 KB floppy on the ST.
+2. Boot the cartridge's DevOps app in `[G]` GEMDRIVE-only mode with GEMDRIVE as D:.
+3. Copy `REMOTE.ACC` and `DESKTOP.INF` from `D:\REMOTE\` to the root of `A:\`.
+4. Reboot with the floppy in drive A: so TOS loads the accessory.
+
+Use `/atari help rc` for the arguments. The `atari` tool exposes the same verbs as `rc_*` actions.
+
+| `/atari rc` verb | What it does |
+| --- | --- |
+| `status` | Ask the accessory for its version, mouse position and resolution. |
+| `shot [--out PNG]` | Take one screenshot and return the host PNG path for the agent's Read tool. |
+| `key SCANCODE down\|up` | Press or release a key. The tool calls the direction field `edge`. |
+| `tap SCANCODE [MODS]` | Press and release a key with optional `s` (Shift), `c` (Control), or `a` (Alternate), such as `sc`. Both key verbs accept one or two hex digits. |
+| `type TEXT` | Type non-empty text. Quote it to preserve spaces. |
+| `move X Y` | Move the pointer to a screen coordinate. |
+| `click X Y [--button left\|right]` | Click at a coordinate. The default is left. |
+| `dclick X Y` | Double-click at a coordinate. |
+| `drag X Y X2 Y2` | Drag from the first point to the second. |
+| `batch CMD...` | Send one batch of raw protocol commands. Quote each command containing spaces, or pass each command as a separate string in the tool's `commands` array. |
+
+Coordinates are non-negative integers. The pane's **Remote** section keeps the latest ACK and the last
+saved screenshot path. The accessory runs when GEM programs wait for events. Plain `.TOS` programs
+and games block it. Each screenshot needs a separate request. Keyboard input uses a ROM-specific
+path for the matching TOS 1.00 ROM and falls back to the BIOS keyboard buffer on other ROMs when available.
+ST computer use has yet to be proven on the real ST.
+
 ## What is in this repository
 
 - `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
 - `scripts/`: the workers, one JSON line per event, each usable by hand (`/usr/bin/python3 -I scripts/NAME.py`
   prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
-  `floppylab.py`, `stprobe.py`.
+  `floppylab.py`, `stprobe.py`, `remote.py`.
 - `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
   `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`) and the tests of STIMAGE, STWRITE and
   STPROBE under the Hatari emulator. `probe.S` has no build target.
@@ -148,7 +183,7 @@ public documentation and sources. The code here is an independent implementation
 
 ## Tests
 
-`claude plugin test .` runs 14 tests of the mod against recorded worker output. `atari/test_hatari.sh`,
+`claude plugin test .` runs the mod tests against recorded worker output. `atari/test_hatari.sh`,
 `atari/test_write_hatari.py` and `atari/test_stprobe_hatari.sh` run the ST programs under Hatari (STPROBE six
 ways: EmuTOS at levels 1 and 2, TOS 1.04 autostarted, TOS 1.04 ending with its own reset, TOS 1.00 from an AUTO
 folder, and TOS 1.00 started from a test cartridge the way the DevOps runner starts a program, where the caller's

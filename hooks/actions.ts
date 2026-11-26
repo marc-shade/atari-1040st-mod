@@ -25,6 +25,8 @@ export type Input = {
   entry?: string; index?: number; card?: boolean
   fix?: boolean; category?: string; title?: string; filter?: string
   level?: number; screenshot?: boolean; rom?: boolean; report?: string; all?: boolean; source?: string
+  x?: number; y?: number; x2?: number; y2?: number
+  text?: string; scancode?: string; edge?: string; mods?: string; button?: string; commands?: string[]
   view?: string; group?: string
 }
 type Field = Exclude<keyof Input, 'action'>
@@ -136,6 +138,19 @@ const flag = (on: boolean | undefined, name: string): string[] => (on ? [name] :
 const isImage = (path: string) => /\.(st|msa|img|rw)$/i.test(path)
 const localFor = (remote: string) => `${isImage(remote) ? imagesDir() : downloadsDir()}/${base(remote) || 'FILE'}`
 
+const remotePlan = (...args: string[]): Plan => ({ script: 'remote.py', args })
+
+function remoteScancode(scancode?: string): string | undefined {
+  if (typeof scancode === 'string' && /^[0-9a-f]{1,2}$/i.test(scancode)) return scancode.toUpperCase().padStart(2, '0')
+}
+
+function remoteMouse(verb: string, coords: (number | undefined)[], ...args: string[]): Plan | string {
+  if (!coords.every((x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0)) {
+    return '/atari rc: each coordinate must be a non-negative integer'
+  }
+  return remotePlan(verb, ...coords.map(x => BigInt(x).toString()), ...args)
+}
+
 async function setView($: Dollar, i: Input): Promise<string> {
   const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig']
   const want = names.find(x => x === v(i.view).toLowerCase())
@@ -152,6 +167,7 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'fm', title: 'File Manager: the whole card, floppy images on the card, downloads (File Manager running)', first: 'ls' },
   { key: 'st', title: 'The Atari through the DevOps runner, and its drive A: (DevOps running)', first: 'status' },
   { key: 'probe', title: 'STPROBE: what the ST reports about itself (run needs DevOps; list, show, diff and import read this host)', first: 'list' },
+  { key: 'rc', title: 'ST computer use through REMOTE.ACC (DevOps in GEMDRIVE-only mode)', first: 'status' },
   { key: 'usb', title: 'USB floppy drive on this host', first: 'probe' },
   { key: 'img', title: 'Floppy image files on this host', first: 'shelf' },
   { key: 'menu', title: 'STUDIO boot menu (the master list is on this host; push and pull need a manage app)', first: 'show' },
@@ -307,6 +323,49 @@ export const SPECS: Spec[] = [
   { group: 'probe', verb: 'pull', usage: '[REMOTE] [--source NAME]', help: 'fetch a report from the card (default /STPROBE.TXT, where a run from the STUDIO menu writes it) and store it', pos: ['remote'],
     plan: (i => ({ script: 'stprobe.py', args: ['pull', ...(i.remote ? [i.remote] : []), '--source', v(i.source, 'studio')] })) },
 
+  // ---- ST computer use
+  { group: 'rc', verb: 'status', usage: '', help: 'ask REMOTE.ACC for its version, mouse position and screen resolution',
+    plan: () => remotePlan('status') },
+  { group: 'rc', verb: 'shot', usage: '[--out PNG]', help: 'take one screenshot and return the PNG path on this host',
+    plan: i => remotePlan('shot', ...(i.out ? ['--out', i.out] : [])) },
+  { group: 'rc', verb: 'key', usage: 'SCANCODE down|up', help: 'press or release a key (one or two hex digits)', pos: ['scancode', 'edge'], need: ['scancode', 'edge'],
+    plan: i => {
+      const sc = remoteScancode(i.scancode)
+      if (!sc) return '/atari rc key: scancode must be one or two hex digits'
+      if (i.edge !== 'down' && i.edge !== 'up') return '/atari rc key: edge must be down or up'
+      return remotePlan('key', sc, i.edge === 'down' ? 'd' : 'u')
+    } },
+  { group: 'rc', verb: 'tap', usage: 'SCANCODE [MODS]', help: 'press and release a key, with optional s (Shift), c (Control), a (Alternate)', pos: ['scancode', 'mods'], need: ['scancode'],
+    plan: i => {
+      const sc = remoteScancode(i.scancode)
+      if (!sc) return '/atari rc tap: scancode must be one or two hex digits'
+      const mods = i.mods === undefined ? '' : i.mods
+      if (typeof mods !== 'string' || !/^[sca]*$/.test(mods)) return '/atari rc tap: mods can use only the letters s, c and a'
+      return remotePlan('tap', sc, ...(mods ? [mods] : []))
+    } },
+  { group: 'rc', verb: 'type', usage: 'TEXT', help: 'type text (quote it to keep spaces as typed)', rest: 'text', raw: true, need: ['text'],
+    plan: i => typeof i.text === 'string' ? remotePlan('type', i.text) : '/atari rc type needs text' },
+  { group: 'rc', verb: 'move', usage: 'X Y', help: 'move the pointer to screen coordinates', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => remoteMouse('move', [i.x, i.y]) },
+  { group: 'rc', verb: 'click', usage: 'X Y [--button left|right]', help: 'click at screen coordinates (left by default)', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => {
+      const button = i.button === undefined ? 'left' : i.button
+      if (button !== 'left' && button !== 'right') return '/atari rc click: button must be left or right'
+      return remoteMouse('click', [i.x, i.y], '--button', button)
+    } },
+  { group: 'rc', verb: 'dclick', usage: 'X Y', help: 'double-click at screen coordinates', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => remoteMouse('dclick', [i.x, i.y]) },
+  { group: 'rc', verb: 'drag', usage: 'X Y X2 Y2', help: 'drag from X Y to X2 Y2', pos: ['x', 'y', 'x2', 'y2'], need: ['x', 'y', 'x2', 'y2'],
+    plan: i => remoteMouse('drag', [i.x, i.y, i.x2, i.y2]) },
+  { group: 'rc', verb: 'batch', usage: 'CMD...', help: 'send raw protocol commands in a single batch (quote each command that contains spaces)', rest: 'commands', raw: true, need: ['commands'],
+    plan: i => {
+      const commands = i.commands
+      if (!Array.isArray(commands) || commands.some(cmd => typeof cmd !== 'string' || !cmd.trim() || /[\r\n\u2028\u2029]/.test(cmd))) {
+        return '/atari rc batch: each command must be one non-empty line'
+      }
+      return remotePlan('send', ...commands)
+    } },
+
   // ---- USB floppy drive
   { group: 'usb', verb: 'probe', usage: '', help: 'the drive\'s identity and what it says about the disk in it' },
   { group: 'usb', verb: 'image', usage: '[OUT.img]', help: 'read the disk track by track with retries into a raw image', pos: ['out'] },
@@ -373,7 +432,7 @@ export function helpText(group?: string): string {
 const GROUP_ALIASES: Record<string, string> = {
   cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
   runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
-  probe: 'probe', stprobe: 'probe',
+  probe: 'probe', stprobe: 'probe', rc: 'rc',
 }
 function aliasOf(word: string): string {
   return GROUP_ALIASES[word] ?? ''
@@ -385,9 +444,10 @@ const BOOL_FLAGS: Record<string, Field> = {
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
-  level: 'level', midi: 'seconds', source: 'source',
+  level: 'level', midi: 'seconds', source: 'source', button: 'button',
 }
 const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level'])
+const COORDINATES: ReadonlySet<Field> = new Set<Field>(['x', 'y', 'x2', 'y2'])
 const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
 
 function tokenize(line: string): string[] {
@@ -402,7 +462,8 @@ function tokenize(line: string): string[] {
 }
 
 function put(input: Record<string, unknown>, field: Field, text: string) {
-  if (NUMBERS.has(field)) input[field] = Number(text)
+  if (COORDINATES.has(field)) input[field] = text.trim() ? Number(text) : NaN
+  else if (NUMBERS.has(field)) input[field] = Number(text)
   else if (BOOLEANS.has(field)) input[field] = text === '1' || text.toLowerCase() === 'true' || text.toLowerCase() === 'yes'
   else input[field] = text
 }
@@ -426,7 +487,7 @@ function parseArgs(sp: Spec, words: string[]): Input {
     const field = pos[at]
     if (field !== undefined) { put(input, field, w); at++ } else if (sp.rest !== undefined) rest.push(w)
   }
-  if (sp.rest !== undefined && rest.length) input[sp.rest] = sp.rest === 'files' ? rest : rest.join(' ')
+  if (sp.rest !== undefined && rest.length) input[sp.rest] = sp.rest === 'files' || sp.rest === 'commands' ? rest : rest.join(' ')
   return input as Input
 }
 

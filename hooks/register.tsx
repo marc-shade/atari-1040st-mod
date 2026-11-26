@@ -24,6 +24,7 @@ const TOOL_DESCRIPTION =
   'jump, ramload, image, write), usb_* (probe, image, watch, verify, write), img_* (shelf, info, ls, new, add, extract, rm, mkdir, msa2st, ' +
   'st2msa, compare), menu_* (show, add, set, rm, wait, push, pull), studio_build, studio_start, lib_* (status, titles, programs, verify), ' +
   'probe_* (run, list, show, diff, import, pull: STPROBE, what the ST reports about itself, stored on this host), ' +
+  'rc_* (status, shot, key, tap, type, move, click, dclick, drag, batch: ST computer use through REMOTE.ACC; shot returns a PNG path for Read), ' +
   'midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
@@ -60,7 +61,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   rez: { type: 'string', description: 'st_res: low or med' },
   address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
   size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
-  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill' },
+  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot: optional host PNG path' },
   format: { type: 'boolean', description: 'st_write: format each track before writing it (9 or 10 sectors per track)' },
   noverify: { type: 'boolean', description: 'st_write / usb_write: skip the read-back of each track' },
   files: { type: 'array', items: { type: 'string' }, description: 'img_add: host files to copy onto the image' },
@@ -78,6 +79,16 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   report: { type: 'string', description: 'probe_show / probe_diff: a stored report: latest, -2, a source name such as hatari-tos100, a stored name, or a file' },
   all: { type: 'boolean', description: 'probe_diff: also compare timers, clocks and measured rates' },
   source: { type: 'string', description: 'probe_import / probe_pull: the name the report is stored under, such as studio or hatari-tos100' },
+  x: { type: 'integer', description: 'rc_move / click / dclick / drag: horizontal pixel coordinate, at least 0' },
+  y: { type: 'integer', description: 'rc_move / click / dclick / drag: vertical pixel coordinate, at least 0' },
+  x2: { type: 'integer', description: 'rc_drag: destination horizontal pixel coordinate, at least 0' },
+  y2: { type: 'integer', description: 'rc_drag: destination vertical pixel coordinate, at least 0' },
+  text: { type: 'string', description: 'rc_type: non-empty text to type' },
+  scancode: { type: 'string', description: 'rc_key / rc_tap: Atari key scancode, one or two hex digits' },
+  edge: { type: 'string', description: 'rc_key: down (press) or up (release)' },
+  mods: { type: 'string', description: 'rc_tap: optional modifier letters s (Shift), c (Control), a (Alternate), e.g. sc' },
+  button: { type: 'string', description: 'rc_click: left (default) or right' },
+  commands: { type: 'array', items: { type: 'string' }, description: 'rc_batch: one or more raw protocol commands, one non-empty line per string' },
   group: { type: 'string', description: `help: one of ${GROUPS.map(g => g.key).join(', ')}` },
 }
 
@@ -88,8 +99,8 @@ export const register: Register = (on, options) => {
     await settle($, options)
     await $.command.register({
       name: COMMAND,
-      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, floppies (drive A:, USB, images), the STUDIO menu and the music library',
-      argumentHint: 'status | cart | card | fm | st | probe | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
+      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, floppies (drive A:, USB, images), the STUDIO menu and the music library',
+      argumentHint: 'status | cart | card | fm | st | probe | rc | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,

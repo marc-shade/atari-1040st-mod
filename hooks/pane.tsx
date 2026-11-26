@@ -4,7 +4,7 @@ import type { RenderInput } from 'claude-code'
 
 import type {
   AtariView, CardListing, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
-  ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, StudioMenu, TrackState, UsbDrive,
+  ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
 } from '../types'
 import { RIG } from './actions'
 import {
@@ -25,6 +25,7 @@ const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null a
 const shelf = atom({ plugin: 'atari-1040st', key: 'shelf' } as const, null as LibraryShelf, { shape: 'shelf-1' })
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
 const midi = atom({ plugin: 'atari-1040st', key: 'midi' } as const, null as MidiPorts, { shape: 'midi-1' })
+const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as RemoteState, { shape: 'remote-1' })
 const drive = atom({ plugin: 'atari-1040st', key: 'drive' } as const, null as UsbDrive, { shape: 'drive-1' })
 const media = atom({ plugin: 'atari-1040st', key: 'media' } as const, null as DiskMedia, { shape: 'media-1' })
 const tracks = atom({ plugin: 'atari-1040st', key: 'tracks' } as const, [] as DiskTrack[], { shape: 'tracks-1' })
@@ -342,6 +343,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
 
     const page = v === 'studio' ? await studioPage() : v === 'floppies' ? await floppiesPage() : v === 'card' ? await cardPage()
       : v === 'library' ? await libraryPage() : await rigPage()
+    const rc = await read($, remote)
 
     return (
       <Box flexDirection="column" width={width}>
@@ -401,6 +403,13 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
         </Box>
 
         {page}
+
+        <Box flexDirection="column" marginTop={1}>
+          <Text weight="bold">Remote</Text>
+          {!rc && <Text color="inactive">  no ACK or screenshot yet</Text>}
+          {rc?.ack && <Text wrap="truncate-end">  {rc.ack}</Text>}
+          {rc?.png && <Text wrap="wrap">  screenshot {rc.png}</Text>}
+        </Box>
 
         <Box flexDirection="column" marginTop={1}>
           <Text dimColor>log</Text>

@@ -222,6 +222,9 @@ export type ImageShelf = {
 /** The MIDI ports ALSA shows on this host. */
 export type MidiPorts = { ports: string[]; error?: string; at: number } | null
 
+/** The last ACK from REMOTE.ACC and the last screenshot saved on this host. */
+export type RemoteState = { ack?: string; png?: string } | null
+
 declare module 'claude-code' {
   interface PluginState {
     'atari-1040st': {
@@ -235,6 +238,7 @@ declare module 'claude-code' {
       shelf: Shaped<LibraryShelf>
       images: Shaped<ImageShelf>
       midi: Shaped<MidiPorts>
+      remote: Shaped<RemoteState>
       drive: Shaped<UsbDrive>
       media: Shaped<DiskMedia>
       tracks: Shaped<DiskTrack[]>
