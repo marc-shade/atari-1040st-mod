@@ -3,7 +3,7 @@
  *
  * It answers the spec's first risk: does the ST see a file the host just wrote through the cartridge, and is a
  * 32,000-byte write (one screenshot) through GEMDRIVE fast enough?
- *   1. reads D:\REMOTE\CHECK.IN; seen=1 only when it holds exactly the 64 bytes of the known pattern
+ *   1. reads the first 64 bytes of D:\REMOTE\CHECK.IN; seen=1 only when they are the known pattern
  *      (byte i = (i * 7 + 3) & 0xFF, the same definition as CHECK_PATTERN in scripts/remote.py)
  *   2. writes D:\REMOTE\CHECK.BIG, 32,000 bytes in 4,000-byte chunks, timed with the 200 Hz counter at $4BA (read in
  *      supervisor mode through Supexec), then reads it back in 4,000-byte chunks, timed the same way, compares it with
@@ -43,7 +43,7 @@ extern i32 xb_supexec(i32 (*fn)(void));
 #define IN_SIZE 64
 
 static char path[256], path2[256];
-static u8 inbuf[128];
+static u8 inbuf[IN_SIZE];
 static u8 *big, *back;                 /* Malloc'ed: 64,000 bytes of bss would put the small variables out of
                                           the 16-bit PC-relative reach of the code */
 static char line[80];
@@ -80,13 +80,14 @@ static char *put_num(char *p, u32 v)
     return p;
 }
 
-/* step 1: the host's 64 bytes, exactly */
+/* step 1: the host's 64 bytes. Exactly 64 are asked for: GEMDRIVE v1.1.0's answer to a read past the end of a file
+   is not established, so a longer request could misreport a good file. Anything after them is not looked at. */
 static int seen_in(void)
 {
     i32 fh = gd_fopen(at(path, "D:\\REMOTE\\CHECK.IN"), 0), n, c;
     int i;
     if (fh < 0) return 0;
-    n = gd_fread(fh, sizeof inbuf, inbuf);
+    n = gd_fread(fh, IN_SIZE, inbuf);
     c = gd_fclose(fh);
     if (n != IN_SIZE || c < 0) return 0;
     for (i = 0; i < IN_SIZE; i++)
