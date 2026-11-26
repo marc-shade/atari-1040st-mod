@@ -22,7 +22,12 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  ~/atari-st/remote/shot-<UTC stamp>.png): {"ev":"shot","ok":true,"png":path,"rez":n,
                                  "x":..,"y":..}. An old SCREEN.PI on the card is removed first, and a timeout, an err
                                  ACK or an unusable SCREEN.PI gives {"ok":false,...} with no "png"
-  status                         send "hello" (KEYTBL.BIN rewritten, version, ROM check in the V line)
+  status                         send "hello", show the ROM check and cache the machine's KEYTBL.BIN layout
+  key SC d|u                     one keyboard edge; SC takes one or two hex digits. The ST releases held keys
+                                 at the end of the batch. Use send for chords with explicit edges.
+  tap SC [MODS]                  press and release one key with optional s (Shift), c (Control), a (Alternate)
+  type TEXT                      send one literal argument as taps using the layout cached by status. Characters
+                                 without a mapping are refused before sending any batch. Newline uses Return.
   move X Y                       the mouse: each verb is one batch of one command (mouse_command), its ACK
   click X Y [--button B]         emitted as send's is but with ev the verb's name. move: the pointer to screen pixel
   dclick X Y                     X, Y; click: move, press, release (B left or right, default left); dclick: two
@@ -30,13 +35,14 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   down [--button B]              of button B where the pointer is. Coordinates are whole numbers >= 0; whether they
   up [--button B]                are on the screen is the ST's call (current resolution: "E 1 range" in the ACK,
                                  nothing pressed). The ST releases every button still held when a batch ends.
-                                 click, dclick and drag start from no button held; chords: down/up in one batch
+                                 click, dclick and drag release any held button first; chords: down/up in one batch
+  wait <ms> is a batch command: remote.py send "wait 1000" hello. send and type treat their arguments literally.
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 
 For the Hatari harness and later verbs: LocalCard(root) is a host folder with the card calls Transport makes;
 make_batch builds CMD.TXT and parse_ack reads ACK.TXT (formats: the plan's Protocol section).
 Exit: 0 ok; 1 the ST did not see CHECK.IN or its 32 KB check failed; 2 no manage app answering; 3 the device refused,
-or no CHECK.OUT in time (send, status, shot and the mouse verbs: also an ACK that says err, or no ACK in time);
+or no CHECK.OUT in time (command verbs: also an ACK that says err, or no ACK in time);
 4 bad arguments.
 
 Gaps / not covered: run only against a fake card and Hatari (atari/test_remote_hatari.py), never yet against the
@@ -46,6 +52,7 @@ not seen on the device): for that moment the name is absent, which the ST must t
 file left by a failed rename stays on the card until the next write replaces it. LocalCard models only the rename
 refusal and missing-file errors, not GEMDRIVE's limits or the device's timing.
 """
+import fcntl
 import json
 import os
 import re
@@ -234,41 +241,95 @@ def parse_ack(data):
 
 SEND_TIMEOUT_S = 20
 STATE_ENV = "ATARI_REMOTE_STATE"
+TYPE_BATCH_TAPS = 480  # At most 4800 body bytes, plus the RC1 header and even padding, under 5000 bytes.
+# Atari ST character codes 0x80..0xFF in byte order, as used by Hatari's charset conversion.
+ST_EXTENDED_CHARS = (
+    "ÇüéâäàåçêëèïîìÄÅ"
+    "ÉæÆôöòûùÿÖÜ¢£¥ßƒ"
+    "áíóúñÑªº¿⌐¬½¼¡«»"
+    "ãõØøœŒÀÃÕ¨´†¶©®™"
+    "ĳĲאבגדהוזחטיכלמנ"
+    "סעפצקרשתןךםףץ§∧∞"
+    "αβΓπΣσµτΦΘΩδ∮φ∈∩"
+    "≡±≥≤⌠⌡÷≈°∙·√ⁿ²³¯"
+)
 
 
 def state_path():
     return os.environ.get(STATE_ENV) or os.path.expanduser("~/.local/state/atari-remote.json")
 
 
+def _read_state(path):
+    try:
+        with open(path) as f:
+            st = json.load(f)
+        if HEX8.fullmatch(st["session"]) and type(st["seq"]) is int and st["seq"] >= 0:
+            return st
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+    return {}
+
+
+def keymap(keytbl: bytes) -> dict[str, tuple[int, str]]:
+    """Build a character-to-tap map, preferring unshifted and then the first scan code."""
+    if len(keytbl) != 384:
+        raise ValueError("KEYTBL.BIN must hold three 128-byte tables")
+    mapping = {"\n": (0x1C, "")}
+    for offset, mods in ((0, ""), (128, "s")):
+        for sc, code in enumerate(keytbl[offset:offset + 128]):
+            if code:
+                char = chr(code) if code < 128 else ST_EXTENDED_CHARS[code - 128]
+                mapping.setdefault(char, (sc, mods))
+    return mapping
+
+
+def type_commands(text, state_file):
+    if not text:
+        raise ValueError("type needs one non-empty text argument")
+    mapping = _read_state(state_file).get("keymap")
+    if not isinstance(mapping, dict) or not mapping:
+        raise ValueError("type needs a keyboard layout; run status first")
+    commands = []
+    for ch in text:
+        entry = mapping.get(ch)
+        if not isinstance(entry, list) or len(entry) != 2:
+            raise ValueError(f"no key for {ch!r}")
+        sc, mods = entry
+        if type(sc) is not int or not 0 <= sc <= 0x7f or mods not in ("", "s"):
+            raise ValueError("invalid cached keyboard layout; run status again")
+        commands.append(f"tap {sc:02X}" + (f" {mods}" if mods else ""))
+    return commands
+
+
 class Remote:
     """Batches to the accessory over a Transport. The state file holds {"session": 8 hex digits, "seq": n}: the
     session is made when the file is created, seq counts every batch sent and is saved before the batch is written, so
-    a failed or timed-out send never gives its seq to a later batch."""
+    a failed or timed-out send never gives its seq to a later batch. Status adds the cached keymap."""
 
     def __init__(self, transport, state_file):
         self.t, self.state_file = transport, state_file
 
-    def _next_seq(self):
-        try:
-            with open(self.state_file) as f:
-                st = json.load(f)
-            if not HEX8.match(st["session"]) or not isinstance(st["seq"], int):
-                raise ValueError("bad state")
-        except (OSError, ValueError, KeyError, TypeError):
-            st = {"session": secrets.token_hex(4), "seq": 0}
-        st["seq"] += 1
+    def _update_state(self, layout=None):
+        """Reserve a sequence, or update the layout without rolling back a concurrent sequence reservation."""
         os.makedirs(os.path.dirname(os.path.abspath(self.state_file)), exist_ok=True)
-        tmp = self.state_file + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.replace(tmp, self.state_file)
-        return st["session"], st["seq"]
+        with open(self.state_file + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            st = _read_state(self.state_file) or {"session": secrets.token_hex(4), "seq": 0}
+            if layout is None:
+                st["seq"] += 1
+            else:
+                st["keymap"] = layout
+            tmp = self.state_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, self.state_file)
+            return st["session"], st["seq"]
 
     def send(self, cmds, timeout_s=SEND_TIMEOUT_S):
         """Write one batch and wait for its ACK: parse_ack's dict for it ('ok' tells whether every command ran), or
         {"ok": False, "error": "timeout", "last": <the last ACK read, whoever's, or None>}. CardError from the card
         propagates."""
-        session, seq = self._next_seq()
+        session, seq = self._update_state()
         data = make_batch(session, seq, cmds)
         last = []
 
@@ -282,6 +343,17 @@ class Remote:
         if got is None:
             return {"ok": False, "error": "timeout", "session": session, "seq": seq, "last": last[0] if last else None}
         return parse_ack(got)
+
+    def status(self, timeout_s=SEND_TIMEOUT_S):
+        res = self.send(["hello"], timeout_s)
+        if not res["ok"]:
+            return res
+        table = self.t.read("KEYTBL.BIN")
+        if table is None or len(table) != 384:
+            self._update_state({})
+            return {**res, "ok": False, "error": "keytbl", "detail": "missing or invalid KEYTBL.BIN"}
+        self._update_state(keymap(table))
+        return res
 
 
     def shot(self, out=None, timeout_s=SEND_TIMEOUT_S):
@@ -372,6 +444,33 @@ def send_verb(host, cmds, ev="send"):
     return 0 if res["ok"] else 3
 
 
+def type_verb(host, text):
+    state = state_path()
+    cmds = type_commands(text, state)
+    r = Remote(Transport(card.open_card(host)), state)
+    for i in range(0, len(cmds), TYPE_BATCH_TAPS):
+        res = r.send(cmds[i:i + TYPE_BATCH_TAPS], SEND_TIMEOUT_S)
+        if not res["ok"]:
+            break
+    emit("type", **res)
+    return 0 if res["ok"] else 3
+
+
+def keyboard_command(verb, args):
+    if not args or not re.fullmatch(r"[0-9a-fA-F]{1,2}", args[0]):
+        raise ValueError(f"{verb}: scancode takes one or two hex digits")
+    sc = args[0].upper().zfill(2)
+    if verb == "key":
+        if len(args) != 2 or args[1] not in ("d", "u"):
+            raise ValueError("usage: remote.py key SC d|u")
+        return f"key {sc} {args[1]}"
+    if len(args) > 2 or (len(args) == 2 and not re.fullmatch(r"[sca]*", args[1])):
+        raise ValueError("tap modifiers can use only s, c and a")
+    mods = args[1] if len(args) == 2 else ""
+    flags = "".join(m for m in "sca" if m in mods)
+    return f"tap {sc}" + (f" {flags}" if flags else "")
+
+
 # verb -> how many coordinates, whether --button is taken
 MOUSE_VERBS = {"move": (2, False), "click": (2, True), "dclick": (2, False), "drag": (4, False), "down": (0, True),
                "up": (0, True)}
@@ -410,13 +509,16 @@ def main(argv):
     if len(args) >= 2 and args[0] == "--host":
         host = args[1]
         args = args[2:]
-    if not args or args[0] not in ("check", "send", "status", "shot", *MOUSE_VERBS):
+    if not args or args[0] not in ("check", "send", "status", "shot", "key", "tap", "type", *MOUSE_VERBS):
         print(__doc__)
         return 4
     rest = args[1:]
     try:
         if args[0] == "status":
-            return send_verb(host, ["hello"])
+            r = Remote(Transport(card.open_card(host)), state_path())
+            res = r.status(SEND_TIMEOUT_S)
+            emit("send", **res)
+            return 0 if res["ok"] else 3
         if args[0] == "shot":
             if rest and (rest[0] != "--out" or len(rest) != 2):
                 emit("error", error="usage: remote.py shot [--out PNG]")
@@ -424,6 +526,12 @@ def main(argv):
             return shot_verb(host, rest[1] if rest else None)
         if args[0] in MOUSE_VERBS:
             return send_verb(host, [mouse_command(args[0], rest)], args[0])
+        if args[0] in ("key", "tap"):
+            return send_verb(host, [keyboard_command(args[0], rest)], args[0])
+        if args[0] == "type":
+            if len(rest) != 1:
+                raise ValueError("usage: remote.py type TEXT")
+            return type_verb(host, rest[0])
         if args[0] == "send":
             if not rest:
                 emit("error", error="send needs at least one command, e.g. remote.py send hello")

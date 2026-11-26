@@ -626,3 +626,93 @@ class MouseVerbTest(unittest.TestCase):
         rc, ev = self.run_cli(["remote.py", "click", "10"])
         self.assertEqual((rc, ev[-1]["ev"]), (4, "error"))
         self.assertIsNone(self.card.stat("/REMOTE/CMD.TXT"))
+
+
+def us_keytbl(lower=ord("a")):
+    table = bytearray(384)
+    table[0x1E], table[128 + 0x1E] = lower, ord("A")
+    table[0x02], table[128 + 0x02] = b"1!"
+    table[0x0C], table[128 + 0x0C] = b"-_"
+    table[0x1C] = 13
+    table[0x6E] = ord("-")  # The main keyboard wins over the duplicate on the keypad.
+    return bytes(table)
+
+
+class KeyboardVerbTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.env = mock.patch.dict(os.environ, {remote.STATE_ENV: os.path.join(tmp.name, "state.json")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.card = FakeCard({"/REMOTE/KEYTBL.BIN": us_keytbl()})
+        self.sent = []
+        rename = self.card.mv
+
+        def ack_after_rename(src, dst):
+            rename(src, dst)
+            if dst == "/REMOTE/CMD.TXT":
+                batch = self.card.files[dst]
+                self.sent.append(batch)
+                _, session, seq, _, _ = batch.split(b"\r\n", 1)[0].split()
+                self.card.files["/REMOTE/ACK.TXT"] = b"RC1 %s %s ok 10 20 0\r\n" % (session, seq)
+        self.card.mv = ack_after_rename
+
+    def commands(self):
+        return [line.strip() for batch in self.sent for line in batch.decode("ascii").splitlines()[1:]]
+
+    def test_keymap_from_us_table(self):
+        mapping = remote.keymap(us_keytbl())
+        self.assertEqual(mapping["A"], (0x1E, "s"))
+        self.assertEqual(mapping["a"], (0x1E, ""))
+        self.assertEqual(mapping["!"], (0x02, "s"))
+        self.assertEqual(mapping["-"], (0x0C, ""))
+        self.assertEqual(mapping["\n"], (0x1C, ""))
+        self.assertNotIn("\0", mapping)
+
+    def test_keymap_uses_the_st_character_set(self):
+        table = bytearray(us_keytbl())
+        table[0x03] = 0x82  # Atari ST é
+        self.assertEqual(remote.keymap(bytes(table))["é"], (0x03, ""))
+
+    def test_type_refuses_unmapped_before_sending(self):
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        self.sent.clear()
+        rc, evs = run_main(["type", "a" * 1_000 + "☃"], self.card)
+        self.assertEqual((rc, self.sent), (4, []))
+        self.assertTrue(evs, "type must explain which character it refused")
+        self.assertIn("☃", evs[-1]["error"])
+
+    def test_status_refreshes_the_cached_layout_and_type_uses_it(self):
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        self.card.files["/REMOTE/KEYTBL.BIN"] = us_keytbl(ord("q"))
+        rc, evs = run_main(["type", "--a!\n"], self.card)
+        self.assertEqual(rc, 0, evs)
+        self.assertEqual(evs[-1]["ev"], "type")
+        self.assertEqual(self.commands(), ["hello", "tap 0C", "tap 0C", "tap 1E", "tap 02 s", "tap 1C"])
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        self.assertEqual(run_main(["type", "q"], self.card)[0], 0)
+        self.assertEqual(run_main(["type", "a"], self.card)[0], 4)
+        self.assertEqual(self.commands()[-2:], ["hello", "tap 1E"])
+
+    def test_type_splits_long_text_into_even_batches_under_5000_bytes(self):
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        self.sent.clear()
+        self.assertEqual(run_main(["type", "A" * 1_200], self.card)[0], 0)
+        self.assertGreater(len(self.sent), 1)
+        self.assertTrue(all(len(b) < 5000 and len(b) % 2 == 0 for b in self.sent))
+        self.assertEqual(self.commands(), ["tap 1E s"] * 1_200)
+
+    def test_keyboard_cli_and_literal_send(self):
+        for argv in (["key", "a", "d"], ["key", "2A", "u"], ["tap", "1e"], ["tap", "1E", "sca"],
+                     ["send", "--upload", "--tool", "--wait"]):
+            rc, evs = run_main(argv, self.card)
+            self.assertEqual(rc, 0, argv)
+            self.assertEqual(evs[-1]["ev"], argv[0])
+        self.assertEqual(self.commands(), ["key 0A d", "key 2A u", "tap 1E", "tap 1E sca",
+                                          "--upload", "--tool", "--wait"])
+        self.sent.clear()
+        for argv in (["key", "2A"], ["key", "02", "up"], ["tap", "100"], ["tap", "zz"], ["tap", "09", "x"],
+                     ["type"], ["type", "two", "args"]):
+            self.assertEqual(run_main(argv, self.card)[0], 4, argv)
+        self.assertEqual(self.sent, [])

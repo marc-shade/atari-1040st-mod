@@ -187,6 +187,37 @@ sv_mouse:
         moveq   #0,%d0
         rts
 
+#ifndef AES_ONLY
+| ---- TOS 1.00 keyboard: a make or break byte through the CRC-gated ROM routine ----
+
+        .globl  rom_key_edge            | void rom_key_edge(long scan)
+rom_key_edge:
+        lea     key_scan(%pc),%a0
+        move.b  7(%sp),(%a0)
+        pea     sv_rom_key(%pc)
+        move.w  #38,-(%sp)              | Supexec
+        trap    #14
+        addq.l  #6,%sp
+        rts
+
+sv_rom_key:
+        | The ROM uses d0-d3/a0/a2 and can call the live mouse vector for Alt shortcuts.
+        movem.l %d0-%d7/%a0-%a6,-(%sp)
+        move.w  %sr,-(%sp)
+        move.w  %sr,%d0
+        and.w   #0xf8ff,%d0
+        or.w    #0x0600,%d0
+        move.w  %d0,%sr
+        moveq   #0,%d0
+        move.b  key_scan(%pc),%d0
+        lea     0x0db0,%a0             | Iorec(1) on the checked ROM
+        suba.l  %a5,%a5
+        jsr     0xfc29aa
+        move.w  (%sp)+,%sr
+        movem.l (%sp)+,%d0-%d7/%a0-%a6
+        rts
+#endif
+
 | ---- XBIOS (trap #14) and BIOS (trap #13) beyond crt0.S's ----
 
         .globl  xb_physbase             | long xb_physbase(void): the displayed screen
@@ -258,4 +289,7 @@ aes_intout:     .space  14
 aes_msg:        .space  16
 mkbdv:          .space  4
 mpkt:           .space  4
+#ifndef AES_ONLY
+key_scan:       .space  1
+#endif
         .balign 2

@@ -4,7 +4,7 @@
  * root; the host drives it through files in D:\REMOTE\ (the cartridge's GEMDRIVE folder in DevOps [G] mode).
  *
  * Start: appl_init, menu_register("  Remote"), then the ROM check, once: CRC-32 of the 192 KB at $FC0000.
- *   inject = rom   when the CRC is $D331AF30 (Marc's TOS 1.00, whose private keyboard routine later tasks call)
+ *   inject = rom   when the CRC is $D331AF30 (Marc's TOS 1.00, using its private scancode routine)
  *            ring  else, when Iorec(1) returns a sane keyboard record
  *            none  else
  * Loop: evnt_multi(MU_TIMER | MU_MESAG, 200 ms) for ever (a zero delay misbehaves on TOS 1.00). After each return,
@@ -29,8 +29,9 @@
  * ACK.TXT is written as ACK.TMP, then an old ACK.TXT is deleted (GEMDOS rename refuses an existing name), then
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
  * Commands in this version: hello (rewrite KEYTBL.BIN: Keytbl's unshifted, shifted and Caps Lock tables, 128 bytes
- * each); shot (SCREEN.PI, below); the mouse commands (below). Anything else: err, "E <i> unknown". Trailing spaces on
- * a command line are ignored (the host pads a batch to an even size that way).
+ * each); shot (SCREEN.PI, below); mouse and keyboard commands; wait <ms> (AES timer, 1 to 5000 ms).
+ * Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch).
+ * key <sc> d|u sends one edge; tap <sc> [sca] presses and releases a chord, then yields to AES.
  *
  * Mouse: move <x> <y>, down l|r, up l|r, click <x> <y> l|r, dclick <x> <y> (left), drag <x1> <y1> <x2> <y2> (left).
  * click, dclick and drag start from no button held (they release any held one first); build chords with down/up.
@@ -48,10 +49,8 @@
  * timer apart within one accessory turn (no AES wait, so another program's time slice cannot split a double-click),
  * then the last press is held over one 20 ms AES wait (so a program sees the button down) and released. click,
  * dclick and drag first release any button still held (a dclick after "down l" would otherwise lose its first
- * press). shot while
- * a button is held releases it and answers "E <i> held" with nothing captured (its screen lock could wait for ever
- * behind a program tracking that button). When the batch ends, ran or failed, every button still held is released
- * (one packet).
+ * press). shot while any button or key is held releases everything and answers "E <i> held" with nothing
+ * captured. Every batch releases the buttons and keys it still holds before its ACK, including after errors.
  *
  * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
  * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
@@ -106,6 +105,7 @@ extern i32 bi_kbshift(i32 mode);
 extern i32 sv_readable(i32 addr, i32 word);
 extern i32 evnt_timer(i32 ms);
 extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
+extern void rom_key_edge(i32 scan);
 
 #define VERSION "1"
 #define MU_MESAG 0x10
@@ -125,6 +125,16 @@ extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
 #define MOVE_ROUNDS 4                  /* a move, then up to 3 corrections */
 #define IK_LEFT 2                      /* IKBD packet button bits */
 #define IK_RIGHT 1
+#define KEY_PACE_MS 20                 /* AES timer wait between taps */
+#define KEY_SHIFT 0x2A
+#define KEY_CONTROL 0x1D
+#define KEY_ALT 0x38
+#define KEY_CAPS 0x3A
+#define MOD_SHIFT 1
+#define MOD_CONTROL 2
+#define MOD_ALT 4
+
+enum { INJECT_NONE, INJECT_RING, INJECT_ROM };
 
 static char path[256], path2[256];
 static char cmdbuf[BATCH_MAX + 2];
@@ -132,8 +142,7 @@ static char ack[256];
 static u8 keytbl[384];
 static u32 crc_table[256];
 static u32 rom_crc;
-static int inject;                     /* 0 none, 1 ring, 2 rom (an index: a pointer in .data would need a
-                                          relocation, which this position-independent program does not get) */
+static int inject;
 static i32 menu_id = -1;
 static char last_session[9];
 static u32 last_seq;
@@ -143,6 +152,9 @@ static int ack_pending;                /* ack[0..ack_len) still has to reach ACK
 static i32 ack_len;
 static int held;                       /* the IKBD button bits this accessory pressed and has not released */
 static int edged;                      /* a button edge was sent since the pointer last moved */
+static u8 keys[128];                    /* ROM make codes pressed by this accessory */
+static int keys_held;
+static int caps_changed;               /* restore the Caps Lock toggle at batch end */
 
 /* a GEMDRIVE path: the whole 256-byte buffer is readable and zero past the name */
 static const char *at(char *buf, const char *s)
@@ -191,18 +203,25 @@ static i32 sv_rom_crc(void)
     return 0;
 }
 
-/* Iorec(1): buffer pointer, then words size, head, tail, low and high water marks */
-static int iorec_sane(void)
+/* Iorec(1) prefix: buffer pointer, byte capacity, head, tail. */
+struct keyboard_ring {
+    volatile u32 *data;
+    u16 size, head, tail;
+};
+
+static volatile struct keyboard_ring *ring;
+
+static i32 sv_iorec_sane(void)
 {
-    const u8 *r = (const u8 *)xb_iorec(1);
     u32 buf;
     u16 size, head, tail;
-    if (!r || ((u32)r & 1) || (u32)r >= 0x400000UL) return 0;
-    buf = *(const u32 *)r;
-    size = *(const u16 *)(r + 4);
-    head = *(const u16 *)(r + 6);
-    tail = *(const u16 *)(r + 8);
-    return buf && !(buf & 1) && buf < 0x400000UL && size >= 4 && !(size & 3) && head < size && tail < size;
+    if (!ring || ((u32)ring & 1) || (u32)ring > 0x400000UL - sizeof *ring) return 0;
+    buf = (u32)ring->data;
+    size = ring->size;
+    head = ring->head;
+    tail = ring->tail;
+    return buf && !(buf & 1) && buf <= 0x400000UL - size && size >= 4 && !(size & 3)
+           && head < size && tail < size && !((head | tail) & 3);
 }
 
 /* ---- hello ---- */
@@ -355,14 +374,91 @@ static void clicks(int bit, int presses)
     edged = 1;
 }
 
-/* every button this accessory holds up again (batch end, any error) */
-static void release_all(void)
+static void release_buttons(void)
 {
     if (held) {
         held = 0;
         packet(0, 0);
         edged = 1;
     }
+}
+
+/* ---- keyboard ---- */
+
+static int modifier(int sc)
+{
+    return sc == KEY_SHIFT || sc == 0x36 || sc == KEY_CONTROL || sc == KEY_ALT || sc == KEY_CAPS;
+}
+
+static unsigned ring_scan, ring_mods;
+
+/* One keyboard long, using the producer ordering the BIOS consumer expects. */
+static i32 sv_ring_push(void)
+{
+    u16 sr;
+    unsigned next, ch;
+    i32 result = -1;
+    ch = ((const u8 *)keytab[!!(ring_mods & MOD_SHIFT)])[ring_scan];
+    if (ring_mods & MOD_ALT) ch = 0;
+    else if (ring_mods & MOD_CONTROL) ch &= 0x1f;
+    __asm__ volatile ("move.w %%sr,%0\n\tori.w #0x0700,%%sr" : "=d"(sr) : : "cc", "memory");
+    next = ring->tail + 4;
+    if (next >= ring->size) next = 0;
+    if (next != ring->head) {
+        ring->data[next / 4] = (u32)ring_scan << 16 | ch;
+        ring->tail = (u16)next;
+        result = 0;
+    }
+    __asm__ volatile ("move.w %0,%%sr" : : "d"(sr) : "cc", "memory");
+    return result;
+}
+
+static void key_edge(int sc, int down)
+{
+    if (!down && sc == KEY_ALT && keys[KEY_ALT]) {
+        /* TOS maps Alt+Home/Insert to mouse buttons. Their breaks need Alt still down. */
+        if (keys[0x47]) rom_key_edge(0xC7);
+        if (keys[0x52]) rom_key_edge(0xD2);
+    }
+    rom_key_edge(down ? sc : sc | 0x80);
+    if (down && sc == KEY_CAPS) caps_changed ^= 1;
+    keys_held += down - keys[sc];
+    keys[sc] = (u8)down;
+}
+
+static void tap_key(int sc, unsigned mods)
+{
+    static const u8 mod_keys[] = {KEY_SHIFT, KEY_CONTROL, KEY_ALT};
+    unsigned added = 0;
+    int i;
+    for (i = 0; i < 3; i++) {
+        unsigned bit = 1U << i;
+        int mod = mod_keys[i];
+        if ((mods & bit) && mod != sc && !keys[mod]) {
+            key_edge(mod, 1);
+            added |= bit;
+        }
+    }
+    key_edge(sc, 1);
+    key_edge(sc, 0);
+    for (i = 2; i >= 0; i--)
+        if (added & (1U << i)) key_edge(mod_keys[i], 0);
+}
+
+/* This runs before the ACK even on a command error. Release ordinary keys before Alt. */
+static void release_all(void)
+{
+    int sc;
+    if (keys_held) {
+        for (sc = 127; sc >= 0; sc--)
+            if (keys[sc]) key_edge(sc, 0);
+    }
+    if (caps_changed) {
+        rom_key_edge(KEY_CAPS);
+        rom_key_edge(KEY_CAPS | 0x80);
+        caps_changed = 0;
+    }
+    release_buttons();
 }
 
 /* the arguments of a mouse command: decimal numbers (a leading '-' allowed, so a negative one reads as out of range)
@@ -401,6 +497,63 @@ static const char *after(const char *line, const char *name)
     return (*line == ' ' || *line == 0) ? line : 0;
 }
 
+static int hex_digit(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+/* 0 done, 1 not a keyboard command, -1 with an error reason. */
+static int keyboard_cmd(const char *line, const char **why)
+{
+    const char *a = after(line, "key");
+    int tap = !a, hi, lo, sc, down = 1;
+    unsigned mods = 0;
+    if (tap && !(a = after(line, "tap"))) return 1;
+    while (*a == ' ') a++;
+    hi = hex_digit(*a);
+    if (hi < 0 || hi > 7) goto bad;                 /* bit 7 belongs to the make/break encoding */
+    lo = hex_digit(a[1]);
+    if (lo < 0 || (a[2] && a[2] != ' ')) goto bad;
+    sc = 16 * hi + lo;
+    a += 2;
+    while (*a == ' ') a++;
+    if (tap) {
+        for (; *a; a++) {
+            if (*a == 's') mods |= MOD_SHIFT;
+            else if (*a == 'c') mods |= MOD_CONTROL;
+            else if (*a == 'a') mods |= MOD_ALT;
+            else goto bad;
+        }
+    } else {
+        if ((*a != 'd' && *a != 'u') || a[1]) goto bad;
+        down = *a == 'd';
+    }
+    if (inject == INJECT_NONE) {
+        *why = "nokbd";
+        return -1;
+    }
+    if (inject == INJECT_ROM) {
+        if (tap) tap_key(sc, mods);
+        else key_edge(sc, down);
+    } else if (down && !modifier(sc)) {
+        keytab = (const u32 *)xb_keytbl(-1, -1, -1);
+        ring_scan = sc;
+        ring_mods = mods;
+        if (xb_supexec(sv_ring_push) < 0) {
+            *why = "full";
+            return -1;
+        }
+    }
+    if (tap) evnt_timer(KEY_PACE_MS);
+    return 0;
+bad:
+    *why = "args";
+    return -1;
+}
+
 /* a point on the screen in the current resolution: low 320 x 200, medium 640 x 200, high 640 x 400 */
 static int on_screen(i32 x, i32 y)
 {
@@ -425,21 +578,21 @@ static int mouse_cmd(const char *line, const char **why)
     } else if ((a = after(line, "click")) != 0) {
         if (args(a, v, 2, &bit) != 2 || !bit) goto bad;
         if (!on_screen(v[0], v[1])) goto range;
-        release_all();
+        release_buttons();
         if (move_to(v[0], v[1]) < 0) goto missed;
         settle();
         clicks(bit, 1);
     } else if ((a = after(line, "dclick")) != 0) {
         if (args(a, v, 2, &bit) != 2 || bit) goto bad;
         if (!on_screen(v[0], v[1])) goto range;
-        release_all();
+        release_buttons();
         if (move_to(v[0], v[1]) < 0) goto missed;
         settle();
         clicks(IK_LEFT, 2);
     } else if ((a = after(line, "drag")) != 0) {
         if (args(a, v, 4, &bit) != 4 || bit) goto bad;
         if (!on_screen(v[0], v[1]) || !on_screen(v[2], v[3])) goto range;
-        release_all();
+        release_buttons();
         if (move_to(v[0], v[1]) < 0) goto missed;
         settle();
         button(IK_LEFT, 1);
@@ -468,7 +621,7 @@ static char *put_version(char *p)
     p = put_str(p, "V REMOTE " VERSION " rom=");
     p = put_hex(p, rom_crc, 8);
     p = put_str(p, " inject=");
-    p = put_str(p, inject == 2 ? "rom" : inject == 1 ? "ring" : "none");
+    p = put_str(p, inject == INJECT_ROM ? "rom" : inject == INJECT_RING ? "ring" : "none");
     p = put_str(p, " menu=");
     p = put_num(p, menu_id);
     p = put_str(p, " shift=");
@@ -629,6 +782,7 @@ static void poll(void)
     line = body;
     for (idx = 1; idx <= count && err < 0; idx++) {
         char *e = line, *t;
+        const char *a;
         while (*e != '\n') e++;
         *e = 0;
         t = e;
@@ -638,16 +792,26 @@ static void poll(void)
             if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
             else hello = 1;
         } else if (line_is(line, "shot")) {
-            if (held) {                                    /* the screen lock could wait for ever with it held */
-                release_all();
+            if (held || keys_held) {
                 err = idx;
                 why = "held";
             } else if (do_shot() < 0) { err = idx; why = "shot"; }
-        } else if ((r = mouse_cmd(line, &why)) < 0) {
-            err = idx;
-        } else if (r == 1) {
-            err = idx;
-            why = "unknown";
+        } else if ((a = after(line, "wait")) != 0) {
+            i32 ms;
+            int bit;
+            if (args(a, &ms, 1, &bit) != 1 || bit || ms < 1 || ms > 5000) {
+                err = idx;
+                why = "args";
+            } else {
+                evnt_timer(ms);
+            }
+        } else {
+            r = keyboard_cmd(line, &why);
+            if (r == 1) r = mouse_cmd(line, &why);
+            if (r != 0) {
+                err = idx;
+                if (r == 1) why = "unknown";
+            }
         }
         line = e + 1;
     }
@@ -668,8 +832,12 @@ i32 main(const u8 *basepage)
     apid = appl_init();
     menu_id = menu_register(apid, "  Remote");
     xb_supexec(sv_rom_crc);
-    if (rom_crc == ROM_CRC) inject = 2;
-    else if (iorec_sane()) inject = 1;
+    if (rom_crc == ROM_CRC) {
+        inject = INJECT_ROM;
+    } else {
+        ring = (volatile struct keyboard_ring *)xb_iorec(1);
+        if (xb_supexec(sv_iorec_sane)) inject = INJECT_RING;
+    }
     for (;;) {
         evnt_multi(MU_TIMER | MU_MESAG, POLL_MS, msg);
         poll();

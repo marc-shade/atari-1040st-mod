@@ -61,6 +61,10 @@ Cases (default: all):
   twoclick   two "click" commands on the A: icon in one batch: the icon is selected and no window opens (two single
              clicks, not a double-click); then down l and dclick on the icon in one batch: the window opens
   heldshot   down l then shot: E 2 held, no SCREEN.PI or SCREEN.TMP written, then hello: buttons=0
+  type       KEYTEST started as in dclick, then host status and type: exact TOS key words for Hello, ST! and Return,
+             including repeated input in real time to measure keyboard pacing
+  held       Shift down alone, on a failed batch, and before shot: no Shift stays held and shot refuses the key
+  wait       at normal Hatari speed, wait 1000 adds about one second to the ACK; invalid delays give E <i> args
 
 --work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
 /usr/share/hatari/tos.img, the tools each case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote
@@ -81,6 +85,8 @@ cases run in low resolution only and use the left button only; the drag case che
 drag's ACK and the window's place only to the desktop's 16-pixel rounding in x; the menu case opens one title only and
 selects no item; the double-click timing is Hatari's default AES double-click rate.
 """
+import contextlib
+import io
 import os
 import re
 import shutil
@@ -88,6 +94,7 @@ import subprocess
 import sys
 import time
 import zlib
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "scripts"))
@@ -734,7 +741,11 @@ def open_a_window(r, d, check, name):
         return None
     time.sleep(2)                                 # the window is drawn
     a, shot = take_shot(r, d)
-    wx, wy, ww, wh = inf_window()
+    try:
+        wx, wy, ww, wh = inf_window()
+    except (OSError, ValueError) as e:
+        check(name, False, f"could not read the A: window position: {e}")
+        return None
     if shot is None or not frame_at(*shot, wx, wy, ww, wh):
         check(name, False, f"no A: window frame at {(wx, wy, ww, wh)} after the dclick at ({ax}, {ay}): {a}")
         return None
@@ -762,7 +773,7 @@ def start_keytest(r, d, check, name):
     started = a["ok"] and wait_file(kt, lambda b: b.startswith(b"START"), 60)
     if not started:
         return check(name, False, f"dclick on KEYTEST.PRG's icon at ({kx}, {ky}): ACK {a}, KEYTEST.TXT "
-                                  f"{open(kt, 'rb').read() if os.path.exists(kt) else None!r}")
+                                  f"{tail(kt)!r}")
     return None
 
 
@@ -1008,6 +1019,111 @@ def heldshot_case(work, tools, check):
                                  f"hello buttons={buttons}")
 
 
+def key_words(data):
+    return [line.strip() for line in data.decode("latin-1").splitlines() if line.startswith("K ")]
+
+
+def real_time(h):
+    """Disable fast-forward once the desktop is ready. Return a failure detail if the control FIFO is gone."""
+    try:
+        h.send("hatari-option --fast-forward off")
+    except OSError as e:
+        return f"could not set Hatari to real time: {e}"
+    return None
+
+
+def type_case(work, tools, check):
+    name = "type"
+    h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+    try:
+        if why:
+            return check(name, False, why)
+        if start_keytest(r, d, check, name) is False:
+            return False
+        if why := real_time(h):
+            return check(name, False, why)
+        keytest = os.path.join(d, "KEYTEST.TXT")
+        sample = "Hello, ST!\n"
+        words = "2348 1265 266c 266c 186f 332c 3920 1f53 1454 0221 1c0d".split()
+        want = [f"K {w}" for w in words] * 9
+        durations = []
+        with patch.object(remote.card, "open_card", return_value=r.t.card), \
+                patch.dict(os.environ, {remote.STATE_ENV: r.state_file}):
+            for argv, expected_count in ((["status"], 0), (["type", sample], len(words)),
+                                         (["type", sample * 8], len(want))):
+                out = io.StringIO()
+                t0 = time.monotonic()
+                with contextlib.redirect_stdout(out):
+                    rc = remote.main(["remote.py", *argv])
+                elapsed = time.monotonic() - t0
+                if rc:
+                    return check(name, False, f"{argv[0]} exit {rc}; {out.getvalue().splitlines()[0:1]}")
+                if not expected_count:
+                    continue
+                if not wait_file(keytest, lambda b: len(key_words(b)) >= expected_count, 4):
+                    count = len(key_words(tail(keytest, 3000).encode("latin-1")))
+                    return check(name, False, f"expected {expected_count} key words, saw {count}; "
+                                              f"ACK took {elapsed:.2f} s; KEYTEST.TXT ends {tail(keytest)!r}")
+                durations.append(f"{elapsed:.2f} s")
+        got = key_words(tail(keytest, 3000).encode("latin-1"))
+        return check(name, got == want, f"KEYTEST words {got[:len(words)]}; {len(got)}/{len(want)} total; "
+                                        f"ACK for 11 then 88 taps: {', '.join(durations)}"
+                                        + (f"; full log {got}" if got != want else ""))
+    finally:
+        h.quit()
+
+
+def held_case(work, tools, check):
+    name = "held"
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check(name, False, why)
+        checks = []
+        for cmds, error in ((["key 2A d"], None), (["key 3A d"], None), (["key 2A d", "wait 0"], (2, "args")),
+                            (["down l", "key 2A d", "shot"], (3, "held")),
+                            (["key 2A d", "shot"], (2, "held"))):
+            a = r.send(cmds, 10)
+            b = r.send(["hello"], 10)
+            version = b.get("version") or {}
+            observed = (a.get("status"), a.get("error"), version.get("shift"), version.get("buttons"))
+            expected = ("err" if error else "ok", error, "00", "0")
+            checks.append(observed)
+            if observed != expected:
+                return check(name, False, f"{cmds}: {observed}, expected {expected}")
+        files = remote.LocalCard(d)
+        shot = any(files.stat(f"/REMOTE/{p}") for p in ("SCREEN.PI", "SCREEN.TMP"))
+        return check(name, not shot, f"ACKs and following hello shift/buttons: {checks}; screenshot written {shot}")
+    finally:
+        h.quit()
+
+
+def wait_case(work, tools, check):
+    name = "wait"
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check(name, False, why)
+        if why := real_time(h):
+            return check(name, False, why)
+        times = []
+        for cmds in (["hello"], ["hello", "wait 1000"]):
+            t0 = time.monotonic()
+            a = r.send(cmds, 10)
+            times.append(time.monotonic() - t0)
+            if not a["ok"]:
+                return check(name, False, f"{cmds}: {a}")
+        for arg in ("0", "5001", "-1", "abc", "1 2", ""):
+            a = r.send(["hello", f"wait {arg}"], 10)
+            if (a.get("status"), a.get("error")) != ("err", (2, "args")):
+                return check(name, False, f"wait {arg!r} should give E 2 args: {a}")
+        delta = times[1] - times[0]
+        return check(name, 0.70 <= delta <= 1.35,
+                     f"baseline {times[0]:.2f} s, wait 1000 {times[1]:.2f} s, difference {delta:.2f} s")
+    finally:
+        h.quit()
+
+
 CASES = {
     "check": lambda work, tools, check: check_case(work, tools, check, bad=False),
     "check-bad": lambda work, tools, check: check_case(work, tools, check, bad=True),
@@ -1027,13 +1143,17 @@ CASES = {
     "release": release_case,
     "twoclick": twoclick_case,
     "heldshot": heldshot_case,
+    "type": type_case,
+    "held": held_case,
+    "wait": wait_case,
 }
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
          **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
-                                                   "range", "menu", "drag", "release", "twoclick", "heldshot")},
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click")}}
+                                                   "range", "menu", "drag", "release", "twoclick", "heldshot", "held",
+                                                   "wait")},
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type")}}
 ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
-             "drag", "release", "twoclick", "heldshot"}
+             "drag", "release", "twoclick", "heldshot", "type", "held", "wait"}
 
 
 def main(argv):
@@ -1055,13 +1175,13 @@ def main(argv):
     if unknown:
         print(f"FAIL unknown case {', '.join(unknown)} ({', '.join(CASES)})", flush=True)
         return 2
-    missing = sorted({t for n in names for t in NEEDS[n] if not os.path.isfile(os.path.join(tools, t))})
-    if missing or not shutil.which("hatari") or not os.path.isfile(EMUTOS):
-        print(f"FAIL missing {', '.join(missing) + ' in ' + tools if missing else 'hatari and its EmuTOS'}", flush=True)
-        return 2
-    if ON_TOS100 & set(names) and (rom_crc(tos100_rom()) != TOS100_CRC or not shutil.which("mcopy")):
-        print(f"FAIL needs Marc's TOS 1.00 dump (CRC-32 $D331AF30) at {tos100_rom()} ($TOS100) and mtools", flush=True)
-        return 2
+    have_hatari = shutil.which("hatari")
+    rom = tos100_rom()
+    rom_ok = ON_TOS100 & set(names) and rom_crc(rom) == TOS100_CRC
+    missing_mtools = [tool for tool in ("mcopy", "mdir", "mlabel", "mmd") if not shutil.which(tool)]
+    missing_floppy_inputs = [path for path in (os.path.join(HERE, "remote_desk.inf"),
+                                               os.path.join(HERE, "..", "scripts", "stdisk.py"))
+                             if not os.path.isfile(path)]
     results = []
 
     def check(name, ok, detail):
@@ -1070,6 +1190,23 @@ def main(argv):
         return ok
 
     for n in names:
+        missing = [t for t in NEEDS[n] if not os.path.isfile(os.path.join(tools, t))]
+        if missing:
+            check(n, False, f"missing {', '.join(missing)} in {tools}")
+            continue
+        if not have_hatari:
+            check(n, False, "hatari is missing")
+            continue
+        if n in ON_TOS100:
+            if not rom_ok:
+                check(n, False, f"needs Marc's TOS 1.00 dump (CRC-32 $D331AF30) at {rom} ($TOS100)")
+                continue
+            if missing_mtools or missing_floppy_inputs:
+                check(n, False, f"missing {', '.join(missing_mtools + missing_floppy_inputs)}")
+                continue
+        elif not os.path.isfile(EMUTOS):
+            check(n, False, f"missing {EMUTOS}")
+            continue
         try:
             CASES[n](os.path.join(work, n), tools, check)
         except Exception as e:                    # a case that raises fails; the suite goes on to the next one
