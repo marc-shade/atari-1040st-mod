@@ -147,7 +147,7 @@ python3 scripts/remote.py install
 
 The worker creates `/REMOTE/` on the card and uploads `REMOTE.ACC`, `RCCHECK.TOS` and `DESKTOP.INF`
 (from `atari/remote_desk.inf`). If you build into a different directory, pass `install --tools DIR`.
-The upload stops if any kit file or its temporary name already exists on the card.
+A later install replaces the three kit files, reuses their temporary names, and leaves everything else in `/REMOTE/` alone.
 
 1. Format a double-sided 720 KB floppy on the ST.
 2. Boot the cartridge's DevOps app in `[G]` GEMDRIVE-only mode with GEMDRIVE as D:.

@@ -8,8 +8,8 @@ temporary name and then renamed, so the ST never reads a half-written one. The c
 
 Verbs (JSON Lines out, one {"ev": ...} per line):
   install [--tools DIR]          upload REMOTE.ACC and RCCHECK.TOS (default $ATARI_HOME/tools) and the repository's
-                                 DESKTOP.INF to /REMOTE/. Preserves existing files. Emits one uploaded event per
-                                 file, then {"ev":"install","ok":true,"files":[...]}
+                                 DESKTOP.INF to /REMOTE/. Replaces kit files and their temporary files. Emits one
+                                 uploaded event per file, then {"ev":"install","ok":true,"files":[...]}
   check --upload [--tool PATH]   put RCCHECK.TOS (default $ATARI_HOME/tools/RCCHECK.TOS) and CHECK.IN (64 bytes of
                                  the known pattern) in /REMOTE/, and remove a CHECK.OUT left from an earlier run
   check [--wait S]               read the CHECK.OUT that RCCHECK.TOS wrote on the ST (waiting up to S seconds,
@@ -439,15 +439,10 @@ def install(host, tools):
 
     c = card.open_card(host)
     t = Transport(c)
-    occupied = {entry["name"].upper() for entry in c.ls(FOLDER)}
-    for name, tmp, _ in payloads:
-        for path in (name, tmp):
-            if path in occupied:
-                raise CardError(409, "exists", f"{t.path(path)} is already on the card")
     c.mkdirs(FOLDER)
     files = []
     for name, tmp, data in payloads:
-        t.write_batch(tmp, name, data, replace=False)
+        t.write_batch(tmp, name, data)
         path = t.path(name)
         files.append(path)
         emit("uploaded", file=path)

@@ -35,6 +35,8 @@ class FakeCard:
 
     def put(self, p, data, overwrite=True):
         self.calls.append(("put", p))
+        if p in self.files and not overwrite:
+            raise card.CardError(409, "exists", f"{p} is already there")
         self.files[p] = bytes(data)
         return 200, {}
 
@@ -232,22 +234,43 @@ class InstallVerbTest(unittest.TestCase):
             self.assertIn(os.path.join(tools, "RCCHECK.TOS"), error)
             self.assertIn(f"bash atari/build.sh {tools} remote rccheck", error)
 
-    def test_install_preserves_existing_kit_and_temp_names(self):
-        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"ATARI_HOME": home}):
-            tools = os.path.join(home, "tools")
-            os.mkdir(tools)
-            for name in ("REMOTE.ACC", "RCCHECK.TOS"):
+    def test_second_install_replaces_kit_and_preserves_other_files(self):
+        untouched = {"/REMOTE/CMD.TXT": b"batch", "/REMOTE/OTHER.TMP": b"other temporary file",
+                     "/REMOTE/SUB/REMOTE.ACC": b"nested accessory", "/REMOTE.ACC": b"root accessory"}
+        c = FakeCard(untouched)
+        with tempfile.TemporaryDirectory() as tools:
+            for name, data in (("REMOTE.ACC", b"accessory"), ("RCCHECK.TOS", b"check program")):
                 with open(os.path.join(tools, name), "wb") as f:
-                    f.write(b"new binary")
-            for name in ("DESKTOP.INF", "DESKTOP.TMP"):
-                with self.subTest(name=name):
-                    existing = {f"/REMOTE/{name}": b"keep"}
-                    c = FakeCard(existing)
-                    rc, evs = run_main(["install"], c)
-                    self.assertEqual(rc, 3, evs)
-                    self.assertIn(name, evs[0]["error"])
-                    self.assertEqual(c.calls, [])
-                    self.assertEqual(c.files, existing)
+                    f.write(data)
+            args = ["install", "--tools", tools]
+            rc, evs = run_main(args, c)
+            self.assertEqual(rc, 0, evs)
+            desk = c.files["/REMOTE/DESKTOP.INF"]
+            c.files["/REMOTE/DESKTOP.INF"] = b"older desktop"
+            c.calls.clear()
+            for name, data in (("REMOTE.ACC", b"rebuilt accessory"), ("RCCHECK.TOS", b"rebuilt check program")):
+                with open(os.path.join(tools, name), "wb") as f:
+                    f.write(data)
+            rc, evs = run_main(args, c)
+        self.assertEqual(rc, 0, evs)
+        installed = {"/REMOTE/REMOTE.ACC": b"rebuilt accessory", "/REMOTE/RCCHECK.TOS": b"rebuilt check program",
+                     "/REMOTE/DESKTOP.INF": desk}
+        self.assertEqual(c.files, untouched | installed)
+        kit_paths = set(installed) | {"/REMOTE/REMOTE.TMP", "/REMOTE/RCCHECK.TMP", "/REMOTE/DESKTOP.TMP"}
+        changed_paths = {path for op, *paths in c.calls if op in ("rm", "mv", "put") for path in paths}
+        self.assertEqual(changed_paths - kit_paths, set())
+
+    def test_install_replaces_stale_kit_temporary_files(self):
+        stale = {"/REMOTE/REMOTE.TMP", "/REMOTE/RCCHECK.TMP", "/REMOTE/DESKTOP.TMP"}
+        c = FakeCard(dict.fromkeys(stale, b"stale upload"))
+        with tempfile.TemporaryDirectory() as tools:
+            for name, data in (("REMOTE.ACC", b"accessory"), ("RCCHECK.TOS", b"check program")):
+                with open(os.path.join(tools, name), "wb") as f:
+                    f.write(data)
+            rc, evs = run_main(["install", "--tools", tools], c)
+        self.assertEqual(rc, 0, evs)
+        self.assertEqual(c.files["/REMOTE/REMOTE.ACC"], b"accessory")
+        self.assertEqual(stale.intersection(c.files), set())
 
 
 class LocalCardTest(unittest.TestCase):
