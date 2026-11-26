@@ -105,7 +105,7 @@ extern i32 bi_kbshift(i32 mode);
 extern i32 sv_readable(i32 addr, i32 word);
 extern i32 evnt_timer(i32 ms);
 extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
-extern void rom_key_edge(i32 scan);
+extern i32 rom_key_edge(i32 scan, i32 check_room);
 
 #define VERSION "1"
 #define MU_MESAG 0x10
@@ -413,20 +413,21 @@ static i32 sv_ring_push(void)
     return result;
 }
 
-static void key_edge(int sc, int down)
+static int key_edge(int sc, int down)
 {
     if (!down && sc == KEY_ALT && keys[KEY_ALT]) {
         /* TOS maps Alt+Home/Insert to mouse buttons. Their breaks need Alt still down. */
-        if (keys[0x47]) rom_key_edge(0xC7);
-        if (keys[0x52]) rom_key_edge(0xD2);
+        if (keys[0x47]) rom_key_edge(0xC7, 0);
+        if (keys[0x52]) rom_key_edge(0xD2, 0);
     }
-    rom_key_edge(down ? sc : sc | 0x80);
+    if (rom_key_edge(down ? sc : sc | 0x80, down && !modifier(sc)) < 0) return -1;
     if (down && sc == KEY_CAPS) caps_changed ^= 1;
     keys_held += down - keys[sc];
     keys[sc] = (u8)down;
+    return 0;
 }
 
-static void tap_key(int sc, unsigned mods)
+static int tap_key(int sc, unsigned mods)
 {
     static const u8 mod_keys[] = {KEY_SHIFT, KEY_CONTROL, KEY_ALT};
     unsigned added = 0;
@@ -439,10 +440,11 @@ static void tap_key(int sc, unsigned mods)
             added |= bit;
         }
     }
-    key_edge(sc, 1);
+    if (key_edge(sc, 1) < 0) return -1;          /* release_all handles the failed batch */
     key_edge(sc, 0);
     for (i = 2; i >= 0; i--)
         if (added & (1U << i)) key_edge(mod_keys[i], 0);
+    return 0;
 }
 
 /* This runs before the ACK even on a command error. Release ordinary keys before Alt. */
@@ -454,8 +456,8 @@ static void release_all(void)
             if (keys[sc]) key_edge(sc, 0);
     }
     if (caps_changed) {
-        rom_key_edge(KEY_CAPS);
-        rom_key_edge(KEY_CAPS | 0x80);
+        rom_key_edge(KEY_CAPS, 0);
+        rom_key_edge(KEY_CAPS | 0x80, 0);
         caps_changed = 0;
     }
     release_buttons();
@@ -536,19 +538,18 @@ static int keyboard_cmd(const char *line, const char **why)
         return -1;
     }
     if (inject == INJECT_ROM) {
-        if (tap) tap_key(sc, mods);
-        else key_edge(sc, down);
+        if ((tap ? tap_key(sc, mods) : key_edge(sc, down)) < 0) goto full;
     } else if (down && !modifier(sc)) {
         keytab = (const u32 *)xb_keytbl(-1, -1, -1);
         ring_scan = sc;
         ring_mods = mods;
-        if (xb_supexec(sv_ring_push) < 0) {
-            *why = "full";
-            return -1;
-        }
+        if (xb_supexec(sv_ring_push) < 0) goto full;
     }
     if (tap) evnt_timer(KEY_PACE_MS);
     return 0;
+full:
+    *why = "full";
+    return -1;
 bad:
     *why = "args";
     return -1;

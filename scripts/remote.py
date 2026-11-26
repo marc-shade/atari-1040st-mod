@@ -271,15 +271,19 @@ def _read_state(path):
 
 
 def keymap(keytbl: bytes) -> dict[str, tuple[int, str]]:
-    """Build a character-to-tap map, preferring unshifted and then the first scan code."""
+    """Prefer main-block keys, then unshifted keys, then the first scan code."""
     if len(keytbl) != 384:
         raise ValueError("KEYTBL.BIN must hold three 128-byte tables")
     mapping = {"\n": (0x1C, "")}
+    keypad = {}
     for offset, mods in ((0, ""), (128, "s")):
         for sc, code in enumerate(keytbl[offset:offset + 128]):
             if code:
                 char = chr(code) if code < 128 else ST_EXTENDED_CHARS[code - 128]
-                mapping.setdefault(char, (sc, mods))
+                choices = keypad if sc in (0x4A, 0x4E) or 0x63 <= sc <= 0x72 else mapping
+                choices.setdefault(char, (sc, mods))
+    for char, binding in keypad.items():
+        mapping.setdefault(char, binding)
     return mapping
 
 
@@ -450,6 +454,11 @@ def type_verb(host, text):
     r = Remote(Transport(card.open_card(host)), state)
     for i in range(0, len(cmds), TYPE_BATCH_TAPS):
         res = r.send(cmds[i:i + TYPE_BATCH_TAPS], SEND_TIMEOUT_S)
+        if res.get("status") == "err":
+            error = res["error"]
+            preceding = max(0, error[0] - 1) if error else 0
+            emit("error", typed=i + preceding, **res)
+            return 3
         if not res["ok"]:
             break
     emit("type", **res)

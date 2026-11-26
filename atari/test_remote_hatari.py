@@ -61,8 +61,10 @@ Cases (default: all):
   twoclick   two "click" commands on the A: icon in one batch: the icon is selected and no window opens (two single
              clicks, not a double-click); then down l and dclick on the icon in one batch: the window opens
   heldshot   down l then shot: E 2 held, no SCREEN.PI or SCREEN.TMP written, then hello: buttons=0
-  type       KEYTEST started as in dclick, then host status and type: exact TOS key words for Hello, ST! and Return,
+  type       KEYTEST started as in dclick, then host status and type: exact TOS key words for Hello, ST!+*() and Return,
              including repeated input in real time to measure keyboard pacing
+  keyfull    KEYTEST started as in dclick: an 80-make burst gives E 64 full; 63 keys arrive and a later tap works.
+             A full queue still allows modifier edges, ordinary breaks and Alt+Up, then refuses a character tap.
   held       Shift down alone, on a failed batch, and before shot: no Shift stays held and shot refuses the key
   wait       at normal Hatari speed, wait 1000 adds about one second to the ACK; invalid delays give E <i> args
 
@@ -1043,8 +1045,8 @@ def type_case(work, tools, check):
         if why := real_time(h):
             return check(name, False, why)
         keytest = os.path.join(d, "KEYTEST.TXT")
-        sample = "Hello, ST!\n"
-        words = "2348 1265 266c 266c 186f 332c 3920 1f53 1454 0221 1c0d".split()
+        sample = "Hello, ST!+*()\n"
+        words = "2348 1265 266c 266c 186f 332c 3920 1f53 1454 0221 0d2b 092a 0a28 0b29 1c0d".split()
         want = [f"K {w}" for w in words] * 9
         durations = []
         with patch.object(remote.card, "open_card", return_value=r.t.card), \
@@ -1067,10 +1069,53 @@ def type_case(work, tools, check):
                 durations.append(f"{elapsed:.2f} s")
         got = key_words(tail(keytest, 3000).encode("latin-1"))
         return check(name, got == want, f"KEYTEST words {got[:len(words)]}; {len(got)}/{len(want)} total; "
-                                        f"ACK for 11 then 88 taps: {', '.join(durations)}"
+                                        f"ACK for {len(words)} then {len(want) - len(words)} taps: {', '.join(durations)}"
                                         + (f"; full log {got}" if got != want else ""))
     finally:
         h.quit()
+
+
+def keyfull_case(work, tools, check):
+    name = "keyfull"
+    try:
+        h, d, why, r = mouse_boot(work, tools, KEYTEST_FLOPPY)
+        try:
+            if why:
+                return check(name, False, why)
+            if start_keytest(r, d, check, name) is False:
+                return False
+            if why := real_time(h):
+                return check(name, False, why)
+            version = r.send(["hello"], 10).get("version") or {}
+            if version.get("inject") != "rom":
+                return check(name, False, f"expected ROM injection, got {version}")
+
+            keytest = os.path.join(d, "KEYTEST.TXT")
+            want = []
+            full = ["key 1E d"] * 63
+            edges = ["key 2A d", "key 1E u", "key 38 d", "key 48 d", "key 48 u", "key 38 u", "tap 30 c"]
+            for cmds, refused in ((["key 1E d"] * 80, 64), (full + edges, len(full) + len(edges))):
+                ack = r.send(cmds, 10)
+                want.extend(["K 1e61"] * 63)
+                wait_file(keytest, lambda b: len(key_words(b)) >= len(want), 8)
+                got = key_words(tail(keytest, 3000).encode("latin-1"))
+                if (ack.get("status"), ack.get("error")) != ("err", (refused, "full")) or got != want:
+                    return check(name, False, f"expected E {refused} full and 63 new K 1e61 words; "
+                                              f"ACK {ack}, {got[len(want) - 63:]} after the burst ({len(got)} total)")
+
+                ack = r.send(["tap 30", "hello"], 10)
+                want.append("K 3062")
+                shift = (ack.get("version") or {}).get("shift")
+                wait_file(keytest, lambda b: len(key_words(b)) >= len(want), 8)
+                got = key_words(tail(keytest, 3000).encode("latin-1"))
+                if not ack["ok"] or shift != "00" or got != want:
+                    return check(name, False, f"recovery tap ACK {ack}, KEYTEST.TXT ends {tail(keytest)!r}")
+            return check(name, True, "E 64 full and E 70 full; 63 exact key words per burst, edges accepted, "
+                                     "both recovery taps arrived with shift=00")
+        finally:
+            h.quit()
+    except OSError as e:
+        return check(name, False, str(e))
 
 
 def held_case(work, tools, check):
@@ -1144,6 +1189,7 @@ CASES = {
     "twoclick": twoclick_case,
     "heldshot": heldshot_case,
     "type": type_case,
+    "keyfull": keyfull_case,
     "held": held_case,
     "wait": wait_case,
 }
@@ -1151,9 +1197,9 @@ NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("R
          **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
                                                    "range", "menu", "drag", "release", "twoclick", "heldshot", "held",
                                                    "wait")},
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type")}}
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click", "type", "keyfull")}}
 ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
-             "drag", "release", "twoclick", "heldshot", "type", "held", "wait"}
+             "drag", "release", "twoclick", "heldshot", "type", "keyfull", "held", "wait"}
 
 
 def main(argv):

@@ -190,10 +190,11 @@ sv_mouse:
 #ifndef AES_ONLY
 | ---- TOS 1.00 keyboard: a make or break byte through the CRC-gated ROM routine ----
 
-        .globl  rom_key_edge            | void rom_key_edge(long scan)
+        .globl  rom_key_edge            | long rom_key_edge(long scan, long check_room)
 rom_key_edge:
         lea     key_scan(%pc),%a0
         move.b  7(%sp),(%a0)
+        move.b  11(%sp),1(%a0)          | key_check_room
         pea     sv_rom_key(%pc)
         move.w  #38,-(%sp)              | Supexec
         trap    #14
@@ -202,19 +203,60 @@ rom_key_edge:
 
 sv_rom_key:
         | The ROM uses d0-d3/a0/a2 and can call the live mouse vector for Alt shortcuts.
-        movem.l %d0-%d7/%a0-%a6,-(%sp)
+        movem.l %d1-%d7/%a0-%a6,-(%sp)
         move.w  %sr,-(%sp)
         move.w  %sr,%d0
+        move.w  %d0,%d1
+        and.w   #0x0700,%d1
+        cmp.w   #0x0600,%d1
+        bcc.s   .Lkey_masked
         and.w   #0xf8ff,%d0
         or.w    #0x0600,%d0
         move.w  %d0,%sr
+.Lkey_masked:
         moveq   #0,%d0
         move.b  key_scan(%pc),%d0
         lea     0x0db0,%a0             | Iorec(1) on the checked ROM
         suba.l  %a5,%a5
+        move.b  key_check_room(%pc),%d1 | modifier makes and breaks bypass the check
+        beq.s   .Lkey_call
+        | Keep the check and the ROM insert under the same IPL to exclude IKBD input and repeat.
+        move.w  8(%a0),%d1             | next tail = (tail + 4), wrapped at size
+        addq.w  #4,%d1
+        cmp.w   4(%a0),%d1
+        bcs.s   .Lkey_compare
+        moveq   #0,%d1
+.Lkey_compare:
+        cmp.w   6(%a0),%d1
+        bne.s   .Lkey_call
+        | Without Ctrl, these Alt shortcuts go to the mouse vector or increment the dump flag.
+        move.b  0x0e1b(%a5),%d1        | live Kbshift, read with IKBD masked
+        and.b   #0x0c,%d1
+        cmp.b   #0x08,%d1
+        bne.s   .Lkey_full
+        cmp.b   #0x47,%d0              | Home
+        beq.s   .Lkey_call
+        cmp.b   #0x48,%d0              | Up
+        beq.s   .Lkey_call
+        cmp.b   #0x4b,%d0              | Left
+        beq.s   .Lkey_call
+        cmp.b   #0x4d,%d0              | Right
+        beq.s   .Lkey_call
+        cmp.b   #0x50,%d0              | Down
+        beq.s   .Lkey_call
+        cmp.b   #0x52,%d0              | Insert
+        beq.s   .Lkey_call
+        cmp.b   #0x62,%d0              | dump shortcut
+        bne.s   .Lkey_full
+.Lkey_call:
         jsr     0xfc29aa
+        moveq   #0,%d0
+        bra.s   .Lkey_done
+.Lkey_full:
+        moveq   #-1,%d0
+.Lkey_done:
         move.w  (%sp)+,%sr
-        movem.l (%sp)+,%d0-%d7/%a0-%a6
+        movem.l (%sp)+,%d1-%d7/%a0-%a6
         rts
 #endif
 
@@ -291,5 +333,6 @@ mkbdv:          .space  4
 mpkt:           .space  4
 #ifndef AES_ONLY
 key_scan:       .space  1
+key_check_room: .space  1
 #endif
         .balign 2

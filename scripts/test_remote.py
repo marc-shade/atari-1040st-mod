@@ -632,9 +632,16 @@ def us_keytbl(lower=ord("a")):
     table = bytearray(384)
     table[0x1E], table[128 + 0x1E] = lower, ord("A")
     table[0x02], table[128 + 0x02] = b"1!"
+    table[0x09], table[128 + 0x09] = b"8*"
+    table[0x0A], table[128 + 0x0A] = b"9("
+    table[0x0B], table[128 + 0x0B] = b"0)"
     table[0x0C], table[128 + 0x0C] = b"-_"
+    table[0x0D], table[128 + 0x0D] = b"=+"
     table[0x1C] = 13
-    table[0x6E] = ord("-")  # The main keyboard wins over the duplicate on the keypad.
+    for offset in (0, 128):
+        table[offset + 0x4A] = ord("-")
+        table[offset + 0x4E] = ord("+")
+        table[offset + 0x63:offset + 0x73] = b"()/*7894561230.\r"
     return bytes(table)
 
 
@@ -666,7 +673,13 @@ class KeyboardVerbTest(unittest.TestCase):
         self.assertEqual(mapping["A"], (0x1E, "s"))
         self.assertEqual(mapping["a"], (0x1E, ""))
         self.assertEqual(mapping["!"], (0x02, "s"))
+        self.assertEqual(mapping["+"], (0x0D, "s"))
+        self.assertEqual(mapping["*"], (0x09, "s"))
+        self.assertEqual(mapping["("], (0x0A, "s"))
+        self.assertEqual(mapping[")"], (0x0B, "s"))
         self.assertEqual(mapping["-"], (0x0C, ""))
+        self.assertEqual(mapping["1"], (0x02, ""))
+        self.assertEqual(mapping["."], (0x71, ""))
         self.assertEqual(mapping["\n"], (0x1C, ""))
         self.assertNotIn("\0", mapping)
 
@@ -702,6 +715,26 @@ class KeyboardVerbTest(unittest.TestCase):
         self.assertGreater(len(self.sent), 1)
         self.assertTrue(all(len(b) < 5000 and len(b) % 2 == 0 for b in self.sent))
         self.assertEqual(self.commands(), ["tap 1E s"] * 1_200)
+
+    def test_type_stops_at_first_err_ack_and_reports_partial_delivery(self):
+        self.assertEqual(run_main(["status"], self.card)[0], 0)
+        self.sent.clear()
+        rename = self.card.mv
+
+        def refuse_second_batch(src, dst):
+            rename(src, dst)
+            if dst == "/REMOTE/CMD.TXT" and len(self.sent) == 2:
+                ack = self.card.files["/REMOTE/ACK.TXT"]
+                self.card.files["/REMOTE/ACK.TXT"] = ack.replace(b" ok ", b" err ") + b"E 64 full\r\n"
+
+        self.card.mv = refuse_second_batch
+        batch = remote.TYPE_BATCH_TAPS
+        rc, evs = run_main(["type", "a" * batch + "A" * batch + "!"], self.card)
+        self.assertEqual(self.commands(), ["tap 1E"] * batch + ["tap 1E s"] * batch)
+        self.assertEqual(rc, 3)
+        self.assertEqual(evs[-1].get("error"), [64, "full"])
+        self.assertEqual(evs[-1].get("typed"), batch + 63)
+        self.assertEqual(evs[-1]["ev"], "error")
 
     def test_keyboard_cli_and_literal_send(self):
         for argv in (["key", "a", "d"], ["key", "2A", "u"], ["tap", "1e"], ["tap", "1E", "sca"],
