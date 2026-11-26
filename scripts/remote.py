@@ -29,7 +29,8 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
   drag X1 Y1 X2 Y2               left clicks; drag: to X1 Y1, left down, to X2 Y2, left up; down / up: one edge
   down [--button B]              of button B where the pointer is. Coordinates are whole numbers >= 0; whether they
   up [--button B]                are on the screen is the ST's call (current resolution: "E 1 range" in the ACK,
-                                 nothing pressed). The ST releases every button still held when a batch ends
+                                 nothing pressed). The ST releases every button still held when a batch ends.
+                                 click, dclick and drag start from no button held; chords: down/up in one batch
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 
 For the Hatari harness and later verbs: LocalCard(root) is a host folder with the card calls Transport makes;

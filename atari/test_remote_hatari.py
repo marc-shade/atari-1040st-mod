@@ -16,6 +16,8 @@ D: stands for the card's GEMDRIVE folder, so D:\\REMOTE\\ is the card's /REMOTE/
   ACK.TXT back. Every GEMDOS call is traced to trace.txt; a batch is sent only once the trace shows the accessory
   looking for D:\\REMOTE\\CMD.TXT.
 
+A case that raises an exception is reported as FAIL with the exception, and the suite goes on.
+
 Cases (default: all):
   check      RCCHECK.TOS with the host's CHECK.IN (scripts/remote.py CHECK_PATTERN) and a stale CHECK.OUT in
              D:\\REMOTE\\: CHECK.OUT must be replaced with seen=1 big=ok (parsed by remote.parse_check_out),
@@ -837,7 +839,7 @@ def click_case(work, tools, check):
         a = r.send(["click 100 120 l"], 60)
         kt = os.path.join(d, "KEYTEST.TXT")
         seen = wait_file(kt, lambda b: b"B 100 120 1 1" in b, 20)
-        log = open(kt, "rb").read()
+        log = open(kt, "rb").read() if os.path.exists(kt) else b""
     finally:
         h.quit()
     lines = [x.strip() for x in log.decode("latin-1").splitlines()]
@@ -885,7 +887,10 @@ def menu_case(work, tools, check):
         h.quit()
     if not (a1["ok"] and a2["ok"] and after and neo):
         return check("menu", False, f"ACKs {a1}, {a2}, shot {a3}, Hatari screenshot {neo}")
-    _, _, opened = neo_pixels(neo)
+    try:
+        _, _, opened = neo_pixels(neo)
+    except (OSError, ValueError) as e:
+        return check("menu", False, f"Hatari's screenshot {neo} cannot be read: {e}")
     box = (words[1][0] - 8, 11, min(320, words[1][0] + 140), 100)
     skip = [(a0["x"], a0["y"]), (a1["x"], a1["y"]), (a3["x"], a3["y"])]
     changed = region_diff(before[1], opened, *box, skip=skip)
@@ -957,12 +962,17 @@ def twoclick_case(work, tools, check):
         a0, before = take_shot(r, d)
         if before is None:
             return check("twoclick", False, f"first shot failed: {a0}")
-        top = min(blobs(*before, 0, 11, 320, 200), key=lambda b: (b[1], b[0]))
+        icons = blobs(*before, 0, 11, 320, 200)
+        if not icons:
+            return check("twoclick", False, f"no icon image on the first screenshot (ACK {a0.get('status')} "
+                                            f"{a0['error']}, pointer at ({a0.get('x')}, {a0.get('y')}))")
+        top = min(icons, key=lambda b: (b[1], b[0]))
         ax, ay = centre(top)
         a1 = r.send([f"click {ax} {ay} l", f"click {ax} {ay} l", f"move {PARK[0]} {PARK[1]}"], 60)
         time.sleep(2)
         a2, shot1 = take_shot(r, d)
-        a3 = r.send([f"move {PARK[0] - 40} {PARK[1] - 40}", "down l", f"dclick {ax} {ay}", f"move {PARK[0]} {PARK[1]}"], 60)
+        a3 = r.send([f"move {PARK[0] - 40} {PARK[1] - 40}", "down l", f"dclick {ax} {ay}", f"move {PARK[0]} {PARK[1]}"],
+                    60)
         time.sleep(2)
         a4, shot2 = take_shot(r, d)
     finally:
@@ -1060,7 +1070,10 @@ def main(argv):
         return ok
 
     for n in names:
-        CASES[n](os.path.join(work, n), tools, check)
+        try:
+            CASES[n](os.path.join(work, n), tools, check)
+        except Exception as e:                    # a case that raises fails; the suite goes on to the next one
+            check(n, False, f"the case raised {type(e).__name__}: {e}")
     print(f"remote hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail", flush=True)
     return 0 if results and all(results) else 1
 

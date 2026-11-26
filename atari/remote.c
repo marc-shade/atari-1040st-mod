@@ -33,6 +33,7 @@
  * a command line are ignored (the host pads a batch to an even size that way).
  *
  * Mouse: move <x> <y>, down l|r, up l|r, click <x> <y> l|r, dclick <x> <y> (left), drag <x1> <y1> <x2> <y2> (left).
+ * click, dclick and drag start from no button held (they release any held one first); build chords with down/up.
  * Coordinates are screen pixels; a point outside the current resolution (low 320 x 200, medium 640 x 200, high
  * 640 x 400) is refused with "E <i> range" before anything is sent; a malformed line is "E <i> args". Every packet is
  * one IKBD relative packet [$F8 | held buttons, dx, dy] handed to the live mousevec (aes.S mouse_packet: Supexec,
