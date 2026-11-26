@@ -13,6 +13,7 @@ from unittest import mock
 
 import card
 import remote
+import stprobe
 
 
 class FakeCard:
@@ -445,3 +446,109 @@ class RemoteSendTest(unittest.TestCase):
         self.assertEqual(self.card.get("/REMOTE/CMD.TXT").split(b"\r\n")[0].split()[3], b"1")
         rc, ev = run(["remote.py", "send"])
         self.assertEqual(rc, 4)
+
+
+def make_screen_pi(rez=0, color=0x0700, fill=0xFF):
+    """a Degas picture the way the accessory writes SCREEN.PI: resolution word, 16 palette words, 32,000 screen bytes"""
+    pal = [0x0000, color] + [0x0000] * 14
+    return rez.to_bytes(2, "big") + b"".join(c.to_bytes(2, "big") for c in pal) + bytes([fill]) * 32000
+
+
+class ShotTest(unittest.TestCase):
+    """Remote.shot over a host folder standing in for D:\\REMOTE: a fake ST answers from the sleep hook."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = os.path.join(self.tmp.name, "state.json")
+        self.card = remote.LocalCard(os.path.join(self.tmp.name, "d"))
+        self.card.mkdirs("/REMOTE")
+        self.clock = FakeClock()
+        self.t = remote.Transport(self.card, sleep=self.clock.sleep, clock=self.clock)
+        self.out = os.path.join(self.tmp.name, "out", "shot.png")
+
+    def st_answers(self, screen=None, status="ok", x=160, y=100, rez=0):
+        """the first wait finds CMD.TXT: write SCREEN.PI (when given), then the ACK for that batch"""
+        real = self.t.sleep
+        self.seen_screen_when_batch_arrived = []
+
+        def sleep(s):
+            batch = self.t.read("CMD.TXT")
+            if batch is not None and not self.seen_screen_when_batch_arrived:
+                self.seen_screen_when_batch_arrived.append(self.t.read("SCREEN.PI"))
+                f = batch.split(b"\r\n")[0].split()
+                if screen is not None:
+                    self.card.put("/REMOTE/SCREEN.PI", screen)
+                self.card.put("/REMOTE/ACK.TXT", b"RC1 %s %s %s %d %d %d\r\n" % (f[1], f[2], status.encode(), x, y, rez))
+            real(s)
+        self.t.sleep = sleep
+
+    def test_shot_writes_png_from_screen_pi(self):
+        pic = make_screen_pi()
+        self.st_answers(pic)
+        res = remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)
+        self.assertTrue(res["ok"])
+        self.assertEqual((res["png"], res["rez"], res["x"], res["y"]), (self.out, 0, 160, 100))
+        with open(self.out, "rb") as f:
+            png = f.read()
+        self.assertEqual(png, stprobe.degas_to_png(pic))
+        self.assertEqual(png[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(int.from_bytes(png[16:24], "big"), (320 << 32) | 200)
+        self.assertRegex(self.card.get("/REMOTE/CMD.TXT"), rb"\r\nshot ?\r\n$")
+
+    def test_shot_on_timeout_returns_no_png(self):
+        old = make_screen_pi(color=0x0070)
+        self.card.put("/REMOTE/SCREEN.PI", old)              # an earlier shot, still on the card
+        res = remote.Remote(self.t, self.state).shot(self.out, timeout_s=2)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error"], "timeout")
+        self.assertNotIn("png", res)
+        self.assertFalse(os.path.exists(self.out))
+        self.assertFalse(os.path.exists(os.path.dirname(self.out)))
+        self.assertIsNone(self.t.read("SCREEN.PI"), "the old picture was left where a later read could take it")
+
+    def test_old_screen_pi_is_gone_before_the_batch_is_written(self):
+        self.card.put("/REMOTE/SCREEN.PI", make_screen_pi(color=0x0070))
+        self.st_answers(make_screen_pi())
+        remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)
+        self.assertEqual(self.seen_screen_when_batch_arrived, [None])
+
+    def test_an_err_ack_gives_no_png_even_with_a_screen_pi_there(self):
+        self.st_answers(make_screen_pi(), status="err")
+        res = remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)
+        self.assertFalse(res["ok"])
+        self.assertNotIn("png", res)
+        self.assertFalse(os.path.exists(self.out))
+
+    def test_an_ok_ack_without_a_usable_screen_pi_gives_no_png(self):
+        for name, screen in (("missing", None), ("short", make_screen_pi()[:-2]), ("bad rez", make_screen_pi(rez=7))):
+            with self.subTest(name):
+                self.st_answers(screen)
+                res = remote.Remote(self.t, self.state).shot(self.out, timeout_s=5)
+                self.assertFalse(res["ok"])
+                self.assertEqual(res["error"], "screen")
+                self.assertNotIn("png", res)
+                self.assertFalse(os.path.exists(self.out))
+                self.card.rm("/REMOTE/ACK.TXT")
+                if screen is not None:
+                    self.card.rm("/REMOTE/SCREEN.PI")
+
+    def test_default_folder_and_stamp(self):
+        self.st_answers(make_screen_pi())
+        with mock.patch.dict(os.environ, {"HOME": self.tmp.name}):
+            res = remote.Remote(self.t, self.state).shot(None, timeout_s=5)
+        self.assertRegex(res["png"], r"/atari-st/remote/shot-\d{8}T\d{6}Z\.png$")
+        self.assertTrue(os.path.isfile(res["png"]))
+        self.assertTrue(res["png"].startswith(self.tmp.name))
+
+    def test_cli_shot_emits_the_event(self):
+        self.st_answers(make_screen_pi(rez=1), rez=1)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"ATARI_REMOTE_STATE": self.state}), \
+                mock.patch.object(card, "open_card", return_value=self.card), \
+                mock.patch.object(remote, "Transport", return_value=self.t), contextlib.redirect_stdout(out):
+            rc = remote.main(["remote.py", "shot", "--out", self.out])
+        ev = json.loads(out.getvalue().splitlines()[-1])
+        self.assertEqual(rc, 0)
+        self.assertEqual((ev["ev"], ev["png"], ev["rez"], ev["x"], ev["y"]), ("shot", self.out, 1, 160, 100))
+        self.assertTrue(os.path.isfile(self.out))

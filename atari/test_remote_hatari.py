@@ -33,6 +33,11 @@ Cases (default: all):
              are ignored
   onstart    a valid CMD.TXT (seq 9) on the card before boot: no ACK, nothing run; a later seq 10 runs
   long       a 250-line, 5,500-byte batch: count and sum are checked over all of it (three Freads)
+  shot       a stale SCREEN.PI and SCREEN.TMP on the card, then "shot": SCREEN.PI must be 32,034 bytes with Hatari's
+             own screenshot (hatari-shortcut screenshot, .neo: Hatari's palette and screen memory) as reference: same
+             palette, same pixels outside a 16 x 16 box around the pointer position the ACK reports, a picture that is
+             not one flat colour, no SCREEN.TMP left, its Fwrites even and at most 4,000 bytes; then remote.py's
+             Remote.shot writes a PNG equal to stprobe.degas_to_png of the SCREEN.PI it fetched
   ackretry   ACK.TMP is a folder, so ACK.TXT cannot be written: the batch runs once, the same ACK arrives later
 
 --work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
@@ -48,6 +53,8 @@ Fcreate, Fwrite, Fclose, Fdelete, Frename) worked. The hello case does not prove
 GDSHIM stayed resident), and does not look at the Desk menu on screen (menu_register's answer stands for it). The
 write_ms and read_ms RCCHECK reports here are emulated time (fast-forward), not the card's speed. The host's side of
 the transport over the cartridge (remote.py check, check --upload) is not run here: no cartridge is contacted.
+The shot case runs in low resolution only, on the desktop (mostly one colour), and never has a program hold wind_update, so
+the blocking wait is not exercised; Hatari's .neo reference is the screen memory and palette Hatari holds.
 """
 import os
 import re
@@ -80,7 +87,7 @@ class Hatari:
                *(tos_args if tos_args is not None else emutos_args(self.drives, auto)),
                "--fast-forward", "on",
                "--sound", "off", "--statusbar", "off", "--confirm-quit", "off", "--cmd-fifo", self.fifo,
-               "--conout", "2", "--screenshot-dir", os.path.join(work, "shots"), "--screenshot-format", "png",
+               "--conout", "2", "--screenshot-dir", os.path.join(work, "shots"), "--screenshot-format", "neo",
                "--log-file", os.path.join(work, "hatari.log"), "--log-level", "info"]
         with open(self.out_path, "w") as out:
             self.p = subprocess.Popen(cmd, stdout=out, stderr=subprocess.STDOUT, env=env)
@@ -518,6 +525,89 @@ def ackretry_case(work, tools, check):
                                  f"KEYTBL.BIN created {runs} time(s)")
 
 
+def neo_pixels(path):
+    """Hatari's .neo screenshot (128-byte header: flag word, resolution word, 16 palette words, ...; then the 32,000
+    screen bytes) -> (resolution, [16 palette words], bytes of the screen)"""
+    with open(path, "rb") as f:
+        n = f.read()
+    if len(n) != 128 + 32000:
+        raise ValueError(f"{path} is {len(n)} bytes, not a .neo screenshot")
+    return int.from_bytes(n[2:4], "big"), [int.from_bytes(n[4 + 2 * i:6 + 2 * i], "big") for i in range(16)], n[128:]
+
+
+def low_pixel(scr, x, y):
+    """the colour index at (x, y) of a low resolution screen (four interleaved bitplanes, 160 bytes a line)"""
+    off, bit = y * 160 + (x // 16) * 8, 15 - x % 16
+    return sum((((scr[off + 2 * p] << 8 | scr[off + 2 * p + 1]) >> bit) & 1) << p for p in range(4))
+
+
+def hatari_screenshot(h, work):
+    """Hatari's own screenshot of the screen, through the fifo -> the .neo path (None if none appears)"""
+    shots = os.path.join(work, "shots")
+    before = set(os.listdir(shots))
+    h.send("hatari-shortcut screenshot")
+    got = []
+    h.wait_for(lambda: got.extend(sorted(set(os.listdir(shots)) - before)) or got, 10)
+    time.sleep(0.5)                                   # the file is complete
+    return os.path.join(shots, got[0]) if got else None
+
+
+def shot_case(work, tools, check):
+    """the screen as the accessory saves it equals the screen as Hatari saves it, away from the pointer"""
+    import stprobe
+    os.makedirs(work, exist_ok=True)
+    if os.path.exists(os.path.join(work, "state.json")):
+        os.unlink(os.path.join(work, "state.json"))
+    h, d, why = boot_remote(work, tools, {"SCREEN.PI": b"\xaa" * 32034, "SCREEN.TMP": b"stale"})
+    try:
+        if why:
+            return check("shot", False, why)
+        time.sleep(3)                                 # the desktop is drawn
+        ref_path = hatari_screenshot(h, work)
+        if ref_path is None:
+            return check("shot", False, "Hatari made no screenshot through the fifo")
+        r = remote.Remote(remote.Transport(remote.LocalCard(d)), os.path.join(work, "state.json"))
+        res = r.send(["shot"], 60)
+        screen_pi = os.path.join(d, "REMOTE", "SCREEN.PI")
+        pi = open(screen_pi, "rb").read() if os.path.exists(screen_pi) else b""
+        png_res = r.shot(os.path.join(work, "out", "shot.png"), 60)
+        pi2 = open(screen_pi, "rb").read() if os.path.exists(screen_pi) else b""
+        png = open(png_res["png"], "rb").read() if "png" in png_res else b""
+    finally:
+        h.quit()
+    problems = []
+    if not res["ok"]:
+        return check("shot", False, f"ACK {res}")
+    rez, pal, ref = neo_pixels(ref_path)
+    if len(pi) != 34 + 32000:
+        return check("shot", False, f"SCREEN.PI is {len(pi)} bytes")
+    pi_rez, pi_pal, scr = int.from_bytes(pi[:2], "big"), [int.from_bytes(pi[2 + 2 * i:4 + 2 * i], "big") for i in range(16)], pi[34:]
+    if (res["rez"], pi_rez, rez) != (0, 0, 0):
+        problems.append(f"resolution ACK {res['rez']}, SCREEN.PI {pi_rez}, Hatari {rez}")
+    if pi_pal != pal:
+        problems.append(f"palette {pi_pal} != Hatari's {pal}")
+    mx, my = res["x"], res["y"]
+    bad = [(x, y) for y in range(200) for x in range(320)
+           if not (abs(x - mx) <= 8 and abs(y - my) <= 8) and low_pixel(scr, x, y) != low_pixel(ref, x, y)]
+    if bad:
+        problems.append(f"{len(bad)} pixels differ outside the pointer box at ({mx}, {my}), first {bad[:5]}")
+    if len({low_pixel(ref, x, y) for y in range(0, 200, 3) for x in range(0, 320, 3)}) < 2:
+        problems.append("the reference screen is one flat colour: the comparison proves little")
+    left = sorted(set(os.listdir(os.path.join(d, "REMOTE"))) - {"CMD.TXT", "ACK.TXT", "SCREEN.PI"})
+    if left:
+        problems.append(f"files left in D:\\REMOTE: {left}")
+    writes = re.findall(rb"Fwrite\((\d+), (\d+),", open(os.path.join(work, "trace.txt"), "rb").read())
+    sizes = [int(n) for _, n in writes]
+    if sizes.count(4000) != 16 or any(n > 4000 or n % 2 for n in sizes):          # two shots of 8 chunks each
+        problems.append(f"Fwrite sizes {sizes}")
+    want_png = stprobe.degas_to_png(pi2)
+    if not png_res["ok"] or png != want_png:
+        problems.append(f"Remote.shot PNG {png_res.get('error')} {len(png)} bytes, not the reference picture's")
+    return check("shot", not problems, "; ".join(problems) or
+                 f"SCREEN.PI 32,034 bytes, palette and all pixels but the pointer box at ({mx}, {my}) equal to Hatari's "
+                 f"screenshot, PNG equal to degas_to_png of the second SCREEN.PI, Fwrite sizes {sizes}")
+
+
 CASES = {
     "check": lambda work, tools, check: check_case(work, tools, check, bad=False),
     "check-bad": lambda work, tools, check: check_case(work, tools, check, bad=True),
@@ -528,10 +618,11 @@ CASES = {
     "onstart": onstart_case,
     "long": long_case,
     "ackretry": ackretry_case,
+    "shot": shot_case,
 }
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
-         **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry")}}
-ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry"}
+         **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot")}}
+ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot"}
 
 
 def main(argv):

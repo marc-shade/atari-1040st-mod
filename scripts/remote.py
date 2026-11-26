@@ -18,6 +18,10 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  then wait up to 20 s for its ACK: {"ev":"send","ok":bool,"session","seq","x","y",
                                  "rez","error":[index,word]|null|"timeout","version":...,"last":...}. Session and seq
                                  live in $ATARI_REMOTE_STATE (default ~/.local/state/atari-remote.json)
+  shot [--out PNG]               send "shot", fetch /REMOTE/SCREEN.PI and write it as a PNG (default
+                                 ~/atari-st/remote/shot-<UTC stamp>.png): {"ev":"shot","ok":true,"png":path,"rez":n,
+                                 "x":..,"y":..}. An old SCREEN.PI on the card is removed first, and a timeout, an err
+                                 ACK or an unusable SCREEN.PI gives {"ok":false,...} with no "png"
   status                         send "hello" (KEYTBL.BIN rewritten, version, ROM check in the V line)
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
 
@@ -43,6 +47,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card  # noqa: E402
+import stprobe  # noqa: E402
 from card import CardError, emit  # noqa: E402
 
 FOLDER = "/REMOTE"
@@ -270,6 +275,34 @@ class Remote:
         return parse_ack(got)
 
 
+    def shot(self, out=None, timeout_s=SEND_TIMEOUT_S):
+        """Send "shot" and write the ST's screen as a PNG at out (default ~/atari-st/remote/shot-<UTC stamp>.png;
+        folders are made). An older SCREEN.PI is removed from the card before the batch is written, so the file read
+        after this batch's ACK is the one that batch wrote. -> the ACK's dict plus "png" when a picture was written;
+        no "png" (and ok False) on a timeout, an err ACK, or an ok ACK whose SCREEN.PI is missing or not a Degas
+        picture of 34 + 32,000 bytes (error "screen")."""
+        old = self.t.path("SCREEN.PI")
+        if self.t.card.stat(old):
+            self.t.card.rm(old)
+        res = self.send(["shot"], timeout_s)
+        if not res["ok"]:
+            return res
+        data = self.t.read("SCREEN.PI")
+        try:
+            if data is None or len(data) != 34 + 32000:
+                raise ValueError(f"SCREEN.PI is {'missing' if data is None else f'{len(data)} bytes'}")
+            png = stprobe.degas_to_png(data)
+        except ValueError as e:
+            return {**res, "ok": False, "error": "screen", "detail": str(e)}
+        if out is None:
+            stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            out = os.path.join(os.path.expanduser("~/atari-st/remote"), f"shot-{stamp}.png")
+        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
+        with open(out, "wb") as f:
+            f.write(png)
+        return {**res, "png": out}
+
+
 # ---------------------------------------------------------------- the transport check (RCCHECK.TOS)
 
 # CHECK.IN: 64 bytes, byte i = (i * 7 + 3) & 0xFF. atari/rccheck.c holds the same definition.
@@ -330,19 +363,30 @@ def send_verb(host, cmds):
     return 0 if res["ok"] else 3
 
 
+def shot_verb(host, out):
+    res = Remote(Transport(card.open_card(host)), state_path()).shot(out, SEND_TIMEOUT_S)
+    emit("shot", **res)
+    return 0 if res["ok"] else 3
+
+
 def main(argv):
     args = list(argv[1:])
     host = card.DEFAULT_HOST
     if len(args) >= 2 and args[0] == "--host":
         host = args[1]
         args = args[2:]
-    if not args or args[0] not in ("check", "send", "status"):
+    if not args or args[0] not in ("check", "send", "status", "shot"):
         print(__doc__)
         return 4
     rest = args[1:]
     try:
         if args[0] == "status":
             return send_verb(host, ["hello"])
+        if args[0] == "shot":
+            if rest and (rest[0] != "--out" or len(rest) != 2):
+                emit("error", error="usage: remote.py shot [--out PNG]")
+                return 4
+            return shot_verb(host, rest[1] if rest else None)
         if args[0] == "send":
             if not rest:
                 emit("error", error="send needs at least one command, e.g. remote.py send hello")

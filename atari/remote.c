@@ -29,12 +29,20 @@
  * ACK.TXT is written as ACK.TMP, then an old ACK.TXT is deleted (GEMDOS rename refuses an existing name), then
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
  * Commands in this version: hello (rewrite KEYTBL.BIN: Keytbl's unshifted, shifted and Caps Lock tables, 128 bytes
- * each). Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch to
+ * each); shot (SCREEN.PI, below). Anything else: err, "E <i> unknown". Trailing spaces on a command line are ignored (the host pads a batch to
  * an even size that way).
+ *
+ * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
+ * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
+ * Vsync, the resolution (Getrez), the 16 palette words (Setcolor(i, -1)) and the 32,000 bytes at Physbase copied into
+ * bss, wind_update(END_UPDATE); then SCREEN.TMP is written in 4,000-byte chunks (34 + 32,000 = 32,034 bytes, even:
+ * resolution word, 16 palette words, screen: the STPROBE/Degas format), an old SCREEN.PI is deleted and SCREEN.TMP is
+ * renamed to it. The shot is taken before the batch's later commands and the ACK, so the ACK's mouse position is
+ * from after the copy.
  *
  * GEMDRIVE v1.1.0 rules kept: every path handed to Fopen/Fcreate/Fdelete/Frename sits in a 256-byte zero-padded
  * buffer, reads and writes are even-sized and at most 4,000 bytes, no Fseek, the Fclose result counts.
- * Files written: only D:\REMOTE\ACK.TXT, ACK.TMP and KEYTBL.BIN.
+ * Files written: only D:\REMOTE\ACK.TXT, ACK.TMP, KEYTBL.BIN, SCREEN.TMP and SCREEN.PI.
  *
  * Gaps / not covered: GEMDRIVE v1.1.0's Fread is known only from reading its source (md-devops gemdrive.s .Fread_core,
  * rp/src/gemdrive.c handleReadBuffCall), not from a real ST: end of file shows as a short read there, and an odd-sized
@@ -64,6 +72,11 @@ extern i32 xb_supexec(i32 (*fn)(void));
 extern i32 xb_keytbl(i32 unshift, i32 shift, i32 caps);
 extern i32 xb_iorec(i32 dev);
 extern i32 xb_getrez(void);
+extern u8 *shot_buf(void);
+extern i32 xb_physbase(void);
+extern i32 xb_vsync(void);
+extern i32 xb_setcolor(i32 index, i32 color);
+extern i32 wind_update(i32 mode);
 extern i32 bi_kbshift(i32 mode);
 extern i32 sv_readable(i32 addr, i32 word);
 
@@ -75,6 +88,8 @@ extern i32 sv_readable(i32 addr, i32 word);
 #define ROM_SIZE 0x30000UL             /* 192 KB */
 #define ROM_CRC 0xD331AF30UL           /* Marc's TOS 1.00 (1040ST, dumped 2026-10-25) */
 #define CHUNK 2000                     /* one Fread: even, under GEMDRIVE's 4,000-byte limit */
+#define SHOT_CHUNK 4000                /* one Fwrite of a shot: even, GEMDRIVE's limit */
+#define SHOT_SIZE (34 + 32000)
 #define BATCH_MAX 6000                 /* CMD.TXT bytes kept: a multiple of CHUNK */
 
 static char path[256], path2[256];
@@ -180,6 +195,42 @@ static int write_keytbl(void)
     w = gd_fwrite(fh, sizeof keytbl, keytbl);
     c = gd_fclose(fh);
     return (w == (i32)sizeof keytbl && c >= 0) ? 0 : -1;
+}
+
+/* ---- shot ---- */
+
+/* SCREEN.PI: 0 when written */
+static int do_shot(void)
+{
+    i32 fh, w = 0, c, off, n, rez;
+    int i;
+    const u8 *scr;
+    u8 *shotbuf = shot_buf();
+    wind_update(1);                                  /* BEG_UPDATE: the screen is ours until END_UPDATE */
+    xb_vsync();
+    rez = xb_getrez();
+    shotbuf[0] = 0;
+    shotbuf[1] = (u8)rez;
+    for (i = 0; i < 16; i++) {
+        u16 col = (u16)xb_setcolor(i, -1) & 0x0fff;
+        shotbuf[2 + 2 * i] = (u8)(col >> 8);
+        shotbuf[3 + 2 * i] = (u8)col;
+    }
+    scr = (const u8 *)xb_physbase();
+    for (off = 0; off < 32000; off++) shotbuf[34 + off] = scr[off];
+    wind_update(0);                                  /* END_UPDATE */
+    gd_fdelete(at(path, "D:\\REMOTE\\SCREEN.TMP"));    /* a leftover from a write that stopped half way */
+    fh = gd_fcreate(path, 0);
+    if (fh < 0) return -1;
+    for (off = 0; off < SHOT_SIZE && w >= 0; off += SHOT_CHUNK) {
+        n = SHOT_SIZE - off > SHOT_CHUNK ? SHOT_CHUNK : SHOT_SIZE - off;
+        w = gd_fwrite(fh, n, shotbuf + off);
+        if (w != n) w = -1;
+    }
+    c = gd_fclose(fh);
+    if (w < 0 || c < 0) return -1;
+    gd_fdelete(at(path2, "D:\\REMOTE\\SCREEN.PI"));     /* Frename will not replace an existing name */
+    return gd_frename(at(path, "D:\\REMOTE\\SCREEN.TMP"), path2) >= 0 ? 0 : -1;
 }
 
 static char *put_version(char *p)
@@ -359,6 +410,8 @@ static void poll(void)
         else if (line_is(line, "hello")) {
             if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
             else hello = 1;
+        } else if (line_is(line, "shot")) {
+            if (do_shot() < 0) { err = idx; why = "shot"; }
         } else {
             err = idx;
             why = "unknown";
