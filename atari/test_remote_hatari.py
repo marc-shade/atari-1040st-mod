@@ -52,9 +52,13 @@ Cases (default: all):
   menu       click on the File title (the second word of the menu bar on the accessory's screenshot): more than 200
              pixels under it change on Hatari's screenshot (the accessory's own shot waits while the open menu holds
              the screen); click 200 150 l closes the menu: the accessory's next shot shows those pixels as before
-  drag       drag the A: window's title bar by +40, +20: the frame moves 20 lines down and to x + 40 rounded to the
-             nearest multiple of 16 (the desktop keeps window x positions there), and is gone from where it was
+  drag       drag the A: window's title bar by +40, +20, alone in its batch: its ACK puts the pointer exactly at the
+             drag's end; the frame moves 20 lines down and to x + 40 rounded to the nearest multiple of 16 (the
+             desktop keeps window x positions there), and is gone from where it was
   release    down l alone in a batch, then hello: buttons=0; down l then move 999 0 (E 2 range), then hello: buttons=0
+  twoclick   two "click" commands on the A: icon in one batch: the icon is selected and no window opens (two single
+             clicks, not a double-click); then down l and dclick on the icon in one batch: the window opens
+  heldshot   down l then shot: E 2 held, no SCREEN.PI or SCREEN.TMP written, then hello: buttons=0
 
 --work defaults to $ATARI_HOME/build/remote-test, --tools to $ATARI_HOME/tools. Needs hatari and
 /usr/share/hatari/tos.img, the tools each case names in NEEDS (atari/build.sh TOOLDIR runargs gdbugs rccheck remote
@@ -71,8 +75,8 @@ write_ms and read_ms RCCHECK reports here are emulated time (fast-forward), not 
 the transport over the cartridge (remote.py check, check --upload) is not run here: no cartridge is contacted.
 The shot case runs in low resolution only, on the desktop (mostly one colour), and never has a program hold wind_update, so
 the blocking wait is not exercised; Hatari's .neo reference is the screen memory and palette Hatari holds. The mouse
-cases run in low resolution only and use the left button only; the drag case cannot see an x error of less than the
-desktop's 16-pixel rounding (a drag that delivered 40 to 55 pixels passes); the menu case opens one title only and
+cases run in low resolution only and use the left button only; the drag case checks the pointer's end point in the
+drag's ACK and the window's place only to the desktop's 16-pixel rounding in x; the menu case opens one title only and
 selects no item; the double-click timing is Hatari's default AES double-click rate.
 """
 import os
@@ -252,7 +256,7 @@ def check_case(work, tools, check, bad):
     h = Hatari(work, "C:\\RUNARGS.TOS")
     try:
         if not h.wait_for(lambda: answer() is not None):
-            check(name, False, f"no new CHECK.OUT; screen: {h.screen()[-300:]!r}")
+            return check(name, False, f"no new CHECK.OUT; screen: {h.screen()[-300:]!r}")
         d = answer()
         h.wait_for(lambda: "press a key" in h.screen(), 20)
         h.key("x")
@@ -892,9 +896,11 @@ def menu_case(work, tools, check):
 
 
 def drag_case(work, tools, check):
-    """drag the A: window's title bar by +40, +20: the frame is found 20 lines lower, and at x + 40 rounded to the
-    nearest multiple of 16, since the desktop keeps a window's x on one ((x + 40 + 8) & ~15: 16 -> 64; a drag that
-    delivered 39 or less, or 56 or more, lands elsewhere), and no longer where it was"""
+    """drag the A: window's title bar by +40, +20: the drag's own ACK (the pointer is read after the drag, before
+    anything else moves it) must put the pointer exactly at the drag's end; then the frame is found 20 lines lower,
+    and at x + 40 rounded to the nearest multiple of 16, since the desktop keeps a window's x on one ((x + 40 + 8) &
+    ~15: 16 -> 64; the rounding alone would let a drag of 40 to 55 pixels pass, the ACK does not), and no longer
+    where it was"""
     h, d, why, r = mouse_boot(work, tools)
     try:
         if why:
@@ -904,14 +910,18 @@ def drag_case(work, tools, check):
             return False
         wx, wy, ww, wh, _, _ = got
         gx, gy = wx + ww // 2, wy + 5                 # the middle of the title bar
-        a = r.send([f"drag {gx} {gy} {gx + 40} {gy + 20}", f"move {PARK[0]} {PARK[1]}"], 60)
+        a = r.send([f"drag {gx} {gy} {gx + 40} {gy + 20}"], 60)
+        r.send([f"move {PARK[0]} {PARK[1]}"], 60)
         time.sleep(2)
         a2, shot = take_shot(r, d)
     finally:
         h.quit()
     nx, ny = (wx + 40 + 8) & ~15, wy + 20
-    ok = bool(a["ok"] and shot and frame_at(*shot, nx, ny, ww, wh) and not frame_at(*shot, wx, wy, ww, wh))
-    return check("drag", ok, f"drag ({gx}, {gy}) -> ({gx + 40}, {gy + 20}): ACK {a.get('status')} {a['error']}; frame "
+    end = (a.get("x"), a.get("y"))
+    ok = bool(a["ok"] and end == (gx + 40, gy + 20) and shot and frame_at(*shot, nx, ny, ww, wh)
+              and not frame_at(*shot, wx, wy, ww, wh))
+    return check("drag", ok, f"drag ({gx}, {gy}) -> ({gx + 40}, {gy + 20}): ACK {a.get('status')} {a['error']} "
+                             f"pointer at {end}; frame "
                              f"{(wx, wy)} -> {(nx, ny)} found: {bool(shot and frame_at(*shot, nx, ny, ww, wh))}, "
                              f"old frame gone: {bool(shot and not frame_at(*shot, wx, wy, ww, wh))}")
 
@@ -935,6 +945,59 @@ def release_case(work, tools, check):
                                 f"0: {a2.get('status')} {a2['error']}, then buttons={held[1]}")
 
 
+
+def twoclick_case(work, tools, check):
+    """two click commands at one pixel in one batch stay two single clicks: two clicks on the A: icon select it but
+    do not open its window (the desktop opens it only on a double-click); then down l, then dclick on the icon in one
+    batch: the held button is released first and the double-click opens the window where DESKTOP.INF puts it"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("twoclick", False, why)
+        a0, before = take_shot(r, d)
+        if before is None:
+            return check("twoclick", False, f"first shot failed: {a0}")
+        top = min(blobs(*before, 0, 11, 320, 200), key=lambda b: (b[1], b[0]))
+        ax, ay = centre(top)
+        a1 = r.send([f"click {ax} {ay} l", f"click {ax} {ay} l", f"move {PARK[0]} {PARK[1]}"], 60)
+        time.sleep(2)
+        a2, shot1 = take_shot(r, d)
+        a3 = r.send([f"move {PARK[0] - 40} {PARK[1] - 40}", "down l", f"dclick {ax} {ay}", f"move {PARK[0]} {PARK[1]}"], 60)
+        time.sleep(2)
+        a4, shot2 = take_shot(r, d)
+    finally:
+        h.quit()
+    wx, wy, ww, wh = inf_window()
+    opened1 = bool(shot1 and frame_at(*shot1, wx, wy, ww, wh))
+    if not (a1["ok"] and a3["ok"] and shot1 and shot2):
+        return check("twoclick", False, f"two clicks at ({ax}, {ay}): window opened {opened1}; ACKs "
+                                        f"{a1.get('status')} {a1['error']}, {a3.get('status')} {a3['error']}, shots "
+                                        f"{a2.get('status')} {a2['error']}, {a4.get('status')} {a4['error']}")
+    opened2 = frame_at(*shot2, wx, wy, ww, wh)
+    selected = region_diff(before[1], shot1[1], top[0], top[1], top[2], top[3], skip=[(a0["x"], a0["y"])])
+    ok = not opened1 and selected > 0 and opened2
+    return check("twoclick", ok, f"two clicks at ({ax}, {ay}): window opened {opened1}, icon pixels changed {selected}"
+                                 f" (selected); down l then dclick: window opened {opened2}")
+
+
+def heldshot_case(work, tools, check):
+    """shot while a button is held is refused: down l, shot -> E 2 held, no SCREEN.PI written; hello then shows
+    buttons=0"""
+    h, d, why, r = mouse_boot(work, tools)
+    try:
+        if why:
+            return check("heldshot", False, why)
+        a = r.send(["down l", "shot"], 60)
+        b = r.send(["hello"], 60)
+    finally:
+        h.quit()
+    pi = os.path.exists(os.path.join(d, "REMOTE", "SCREEN.PI")) or os.path.exists(os.path.join(d, "REMOTE", "SCREEN.TMP"))
+    buttons = (b.get("version") or {}).get("buttons")
+    ok = (a.get("status"), a["error"]) == ("err", (2, "held")) and not pi and buttons == "0"
+    return check("heldshot", ok, f"down l + shot: {a.get('status')} {a['error']}, screenshot written {pi}, then "
+                                 f"hello buttons={buttons}")
+
+
 CASES = {
     "check": lambda work, tools, check: check_case(work, tools, check, bad=False),
     "check-bad": lambda work, tools, check: check_case(work, tools, check, bad=True),
@@ -952,13 +1015,15 @@ CASES = {
     "menu": menu_case,
     "drag": drag_case,
     "release": release_case,
+    "twoclick": twoclick_case,
+    "heldshot": heldshot_case,
 }
 NEEDS = {"check": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"), "check-bad": ("RUNARGS.TOS", "GDBUGS.TOS", "RCCHECK.TOS"),
          **{n: ("REMOTE.ACC", "GDSHIM.PRG") for n in ("hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot",
-                                                   "range", "menu", "drag", "release")},
+                                                   "range", "menu", "drag", "release", "twoclick", "heldshot")},
          **{n: ("REMOTE.ACC", "GDSHIM.PRG", "KEYTEST.PRG") for n in ("dclick", "click")}}
 ON_TOS100 = {"hello", "once", "badsum", "count", "onstart", "long", "ackretry", "shot", "range", "dclick", "click", "menu",
-             "drag", "release"}
+             "drag", "release", "twoclick", "heldshot"}
 
 
 def main(argv):

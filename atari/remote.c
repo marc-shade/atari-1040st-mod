@@ -39,10 +39,18 @@
  * IPL 6, accessory context only), then a 20 ms AES timer wait so GEM sees it. A move reads the position with
  * graf_mkstate, sends deltas of at most 100 per packet, reads back and corrects, four rounds in all; still more than
  * 1 pixel off: "E <i> move". The held buttons stay set in the packets of a move (a drag). After a button edge the
- * pointer stays still for 600 ms before it moves again: the AES reports a press only once its double-click wait is
- * over, with the pointer position of that moment (in Hatari a drag that moved 400 ms after the press was taken as a
- * click where the pointer had gone; 500 ms worked). A click or double-click is all its edges, 20 ms apart, inside
- * one command. When the batch ends, ran or failed, every button still held is released (one packet).
+ * pointer stays still for 600 ms before it moves again or a new press (down, click, dclick, drag) starts: the AES
+ * reports a press only once its double-click wait is over, with the pointer position of that moment (in Hatari a
+ * drag that moved 400 ms after the press was taken as a click where the pointer had gone; 500 ms worked), and a
+ * press inside that wait counts as a second click (two click commands at one pixel became a double-click). A click
+ * or double-click is all its edges inside one command; up to its last press they are at least 5 ticks of the 200 Hz
+ * timer apart within one accessory turn (no AES wait, so another program's time slice cannot split a double-click),
+ * then the last press is held over one 20 ms AES wait (so a program sees the button down) and released. click,
+ * dclick and drag first release any button still held (a dclick after "down l" would otherwise lose its first
+ * press). shot while
+ * a button is held releases it and answers "E <i> held" with nothing captured (its screen lock could wait for ever
+ * behind a program tracking that button). When the batch ends, ran or failed, every button still held is released
+ * (one packet).
  *
  * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
  * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
@@ -63,9 +71,9 @@
  * only (atari/test_remote_hatari.py), with Hatari's GEMDOS drive standing in for GEMDRIVE; the "ring" and "none"
  * answers are not reached on Marc's ROM. Mouse: tested in low resolution only; the 600 ms settle is measured against
  * Hatari's default double-click rate, not a rate set slower with the Control Panel, nor on the real ST; a program
- * that replaces mousevec or scales the motion gets "E <i> move" after four rounds; two clicks at one spot in
- * successive commands come within the double-click wait and may count as a double-click; the right button is not
- * exercised by any test.
+ * that replaces mousevec or scales the motion gets "E <i> move" after four rounds; that a busy program cannot
+ * split a double-click is reasoned from the pacing, not provoked in a test; the right button is not exercised by
+ * any test.
  */
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -111,7 +119,8 @@ extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
 #define BATCH_MAX 6000                 /* CMD.TXT bytes kept: a multiple of CHUNK */
 #define PACE_MS 20                     /* the AES timer wait after every mouse packet */
 #define STEP_MAX 100                   /* the largest delta in one packet */
-#define SETTLE_MS 600                  /* after a button edge, before the pointer moves again */
+#define SETTLE_MS 600                  /* after a button edge, before the pointer moves or a new press starts */
+#define EDGE_TICKS 5                   /* 200 Hz ticks between the edges of a click or double-click (>= 20 ms) */
 #define MOVE_ROUNDS 4                  /* a move, then up to 3 corrections */
 #define IK_LEFT 2                      /* IKBD packet button bits */
 #define IK_RIGHT 1
@@ -268,6 +277,27 @@ static void packet(i32 dx, i32 dy)
     evnt_timer(PACE_MS);
 }
 
+/* the 200 Hz system timer (_hz_200, $4BA: supervisor memory) */
+static volatile u32 hz_now;
+static i32 sv_hz200(void)
+{
+    volatile const u32 *hz = (volatile const u32 *)0x4BAUL;
+    __asm__ ("" : "+a" (hz));                          /* a plain pointer to GCC: low memory, not "address 0" */
+    hz_now = *hz;
+    return 0;
+}
+static u32 hz200(void) { xb_supexec(sv_hz200); return hz_now; }
+
+/* after a button edge, wait out the AES double-click time once, so what comes next is neither read as part of that
+   click nor placed where the pointer goes next */
+static void settle(void)
+{
+    if (edged) {
+        evnt_timer(SETTLE_MS);
+        edged = 0;
+    }
+}
+
 /* the pointer to (x, y), already checked against the screen: 0 there (within 1 pixel), -1 not */
 static int move_to(i32 x, i32 y)
 {
@@ -279,10 +309,7 @@ static int move_to(i32 x, i32 y)
         dx = x - ms[0];
         dy = y - ms[1];
         if (!dx && !dy) return 0;
-        if (edged) {
-            evnt_timer(SETTLE_MS);
-            edged = 0;
-        }
+        settle();
         while (dx || dy) {
             sx = dx > STEP_MAX ? STEP_MAX : dx < -STEP_MAX ? -STEP_MAX : dx;
             sy = dy > STEP_MAX ? STEP_MAX : dy < -STEP_MAX ? -STEP_MAX : dy;
@@ -302,6 +329,28 @@ static void button(int bit, int down)
 {
     held = down ? held | bit : held & ~bit;
     packet(0, 0);
+    edged = 1;
+}
+
+/* a click (presses 1) or double-click (presses 2) where the pointer is. Every edge up to the last press is paced by
+   the 200 Hz timer inside this one accessory turn, so no other program's time slice can stretch the gap between the
+   presses past the double-click time (the AES gets each edge through mousevec as it happens); with the last press
+   held the accessory waits PACE_MS on the AES timer, so a program can see the button down, then releases it and
+   waits PACE_MS again. */
+static void clicks(int bit, int presses)
+{
+    u32 t0, spins;
+    int i, n = 2 * presses;
+    for (i = 0; i < n; i++) {
+        held = (i & 1) ? held & ~bit : held | bit;
+        mouse_packet(0xF8 | held, 0, 0);
+        if (i >= n - 2) {
+            evnt_timer(PACE_MS);
+        } else {
+            t0 = hz200();
+            for (spins = 0; hz200() - t0 < EDGE_TICKS && spins < 100000UL; spins++) ;   /* a stopped clock ends it */
+        }
+    }
     edged = 1;
 }
 
@@ -370,25 +419,28 @@ static int mouse_cmd(const char *line, const char **why)
         if (move_to(v[0], v[1]) < 0) goto missed;
     } else if ((a = after(line, "down")) != 0 || (a = after(line, "up")) != 0) {
         if (args(a, v, 0, &bit) != 0 || !bit) goto bad;
+        if (line[0] == 'd') settle();                      /* a new press is not part of an earlier click */
         button(bit, line[0] == 'd');
     } else if ((a = after(line, "click")) != 0) {
         if (args(a, v, 2, &bit) != 2 || !bit) goto bad;
         if (!on_screen(v[0], v[1])) goto range;
+        release_all();
         if (move_to(v[0], v[1]) < 0) goto missed;
-        button(bit, 1);
-        button(bit, 0);
+        settle();
+        clicks(bit, 1);
     } else if ((a = after(line, "dclick")) != 0) {
         if (args(a, v, 2, &bit) != 2 || bit) goto bad;
         if (!on_screen(v[0], v[1])) goto range;
+        release_all();
         if (move_to(v[0], v[1]) < 0) goto missed;
-        button(IK_LEFT, 1);
-        button(IK_LEFT, 0);
-        button(IK_LEFT, 1);
-        button(IK_LEFT, 0);
+        settle();
+        clicks(IK_LEFT, 2);
     } else if ((a = after(line, "drag")) != 0) {
         if (args(a, v, 4, &bit) != 4 || bit) goto bad;
         if (!on_screen(v[0], v[1]) || !on_screen(v[2], v[3])) goto range;
+        release_all();
         if (move_to(v[0], v[1]) < 0) goto missed;
+        settle();
         button(IK_LEFT, 1);
         if (move_to(v[2], v[3]) < 0) goto missed;
         button(IK_LEFT, 0);
@@ -585,7 +637,11 @@ static void poll(void)
             if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
             else hello = 1;
         } else if (line_is(line, "shot")) {
-            if (do_shot() < 0) { err = idx; why = "shot"; }
+            if (held) {                                    /* the screen lock could wait for ever with it held */
+                release_all();
+                err = idx;
+                why = "held";
+            } else if (do_shot() < 0) { err = idx; why = "shot"; }
         } else if ((r = mouse_cmd(line, &why)) < 0) {
             err = idx;
         } else if (r == 1) {
