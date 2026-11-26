@@ -7,8 +7,8 @@
 # read from a file, since Hatari's --auto cannot pass one) and GDBUGS.TOS (test
 # helper: starts a program with the GEMDOS calls DevOps GEMDRIVE v1.1.0 gets wrong
 # refused). Named explicitly it also builds STUDIO.PRG (studio), POSTMORT.TOS
-# (postmort), BOARDPRB.TOS (boardprb), RESERVE.PRG (reserve), TOP4MB.PRG (top4mb)
-# and STPROBE.TOS (stprobe).
+# (postmort), BOARDPRB.TOS (boardprb), RESERVE.PRG (reserve), TOP4MB.PRG (top4mb),
+# STPROBE.TOS (stprobe) and RCCHECK.TOS (rccheck).
 # Needs: dnf install gcc-m68k-linux-gnu binutils-m68k-linux-gnu
 # Proves position independence by linking each program at two bases and
 # comparing the binaries, and refuses a build that needs a GOT.
@@ -86,6 +86,7 @@ for p in "${progs[@]}"; do
     reserve) build_one reserve RESERVE.PRG ;;
     top4mb) build_one top4mb TOP4MB.PRG ;;
     stprobe) build_one stprobe STPROBE.TOS ;;
-    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe)" >&2; exit 2 ;;
+    rccheck) build_one rccheck RCCHECK.TOS ;;
+    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck)" >&2; exit 2 ;;
   esac
 done

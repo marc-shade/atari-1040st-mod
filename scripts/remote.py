@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""remote.py: the host side of ST computer use, through files in the card's /REMOTE/ folder (D:\\REMOTE\\ on the ST).
+
+The ST side reads what the host writes there and writes its answers back (spec:
+docs/superpowers/specs/2026-11-26-st-computer-use-design.md). Every file the host hands the ST is uploaded under a
+temporary name and then renamed, so the ST never reads a half-written one. The card is reached through card.py
+(DevOps or the File Manager, whichever manage app runs).
+
+Verbs (JSON Lines out, one {"ev": ...} per line):
+  check --upload [--tool PATH]   put RCCHECK.TOS (default $ATARI_HOME/tools/RCCHECK.TOS) and CHECK.IN (64 bytes of
+                                 the known pattern) in /REMOTE/, and remove a CHECK.OUT left from an earlier run
+  check [--wait S]               read the CHECK.OUT that RCCHECK.TOS wrote on the ST (waiting up to S seconds,
+                                 default 10): {"ev":"check","seen":bool,"write_ms":int,"read_ms":int,"api_ms":int,
+                                 "big":"ok"|<what failed>}. seen: the ST read the host's CHECK.IN intact; write_ms /
+                                 read_ms: the ST's own 200 Hz timing of a 32,000-byte write and read-back through
+                                 GEMDRIVE; api_ms: how long the cartridge took to hand CHECK.OUT over
+Host: --host first, else $SIDECART_HOST, else sidecart.local.
+Exit: 0 ok; 1 the ST did not see CHECK.IN or its 32 KB check failed; 2 no manage app answering; 3 the device refused,
+or no CHECK.OUT in time; 4 bad arguments.
+
+Gaps / not covered: run only against a fake card and Hatari (atari/test_remote_hatari.py), never yet against the
+cartridge in [G] mode, so the API answering while the ST runs, and GEMDRIVE's real speed, are unmeasured. Replacing
+a file deletes the old one before the rename (DevOps refuses a rename onto an existing name, per its API document,
+not seen on the device): for that moment the name is absent, which the ST must treat as "nothing new". A temporary
+file left by a failed rename stays on the card until the next write replaces it.
+"""
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import card  # noqa: E402
+from card import CardError, emit  # noqa: E402
+
+FOLDER = "/REMOTE"
+
+
+class Transport:
+    """Files in the card's /REMOTE/ folder, by bare 8.3 name."""
+
+    def __init__(self, c, folder=FOLDER, sleep=time.sleep, clock=time.monotonic):
+        self.card, self.folder = c, folder
+        self.sleep, self.clock = sleep, clock
+        self.last_ms = None          # how long the last read that found its file took
+
+    def path(self, name):
+        return f"{self.folder}/{name}"
+
+    def write_batch(self, name_tmp, name_final, data):
+        """Upload data as name_tmp, then rename it to name_final; an older name_final is removed first. Raises
+        CardError when any step fails; name_final then holds no part of data."""
+        tmp, final = self.path(name_tmp), self.path(name_final)
+        self.card.put(tmp, data, overwrite=True)
+        if self.card.stat(final):
+            self.card.rm(final)
+        self.card.mv(tmp, final)
+
+    def read(self, name):
+        """The file's bytes, or None when it is not there. Other failures raise CardError."""
+        p = self.path(name)
+        t0 = self.clock()
+        try:
+            data = self.card.get(p)
+        except CardError:
+            # the two apps word a missing file differently: the listing says whether it is there
+            if self.card.stat(p) is None:
+                return None
+            raise
+        self.last_ms = int(round((self.clock() - t0) * 1000))
+        return data
+
+    def wait_for(self, name, pred, timeout_s, interval_s=0.5):
+        """Read name until pred(bytes) holds; the bytes, or None when timeout_s runs out first."""
+        end = self.clock() + timeout_s
+        while True:
+            data = self.read(name)
+            if data is not None and pred(data):
+                return data
+            if self.clock() >= end:
+                return None
+            self.sleep(interval_s)
+
+
+# ---------------------------------------------------------------- the transport check (RCCHECK.TOS)
+
+# CHECK.IN: 64 bytes, byte i = (i * 7 + 3) & 0xFF. atari/rccheck.c holds the same definition.
+CHECK_PATTERN = bytes((i * 7 + 3) & 0xFF for i in range(64))
+CHECK_FIELDS = ("seen", "write_ms", "read_ms", "big")
+
+
+def parse_check_out(data):
+    """CHECK.OUT's 'seen=<0|1> write_ms=<n> read_ms=<n> big=<word>' -> dict, or None when it is not that."""
+    try:
+        f = dict(x.split("=", 1) for x in data.decode("ascii").split() if "=" in x)
+    except UnicodeDecodeError:
+        return None
+    if any(k not in f for k in CHECK_FIELDS) or f["seen"] not in ("0", "1"):
+        return None
+    if not (f["write_ms"].isdigit() and f["read_ms"].isdigit()):
+        return None
+    return {"seen": f["seen"] == "1", "write_ms": int(f["write_ms"]), "read_ms": int(f["read_ms"]), "big": f["big"]}
+
+
+def default_tool():
+    home = os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
+    return os.path.join(home, "tools", "RCCHECK.TOS")
+
+
+def check_upload(host, tool):
+    with open(tool, "rb") as f:
+        prog = f.read()
+    c = card.open_card(host)
+    t = Transport(c)
+    c.mkdirs(FOLDER)
+    if c.stat(t.path("CHECK.OUT")):
+        c.rm(t.path("CHECK.OUT"))     # RCCHECK's answer from an earlier run would read as this run's
+    c.put(t.path("RCCHECK.TOS"), prog, overwrite=True)
+    t.write_batch("CHECKIN.TMP", "CHECK.IN", CHECK_PATTERN)
+    emit("uploaded", host=host, mode=c.mode, tool=os.path.abspath(tool), bytes=len(prog),
+         remote=[t.path("RCCHECK.TOS"), t.path("CHECK.IN")],
+         next="on the ST in [G] mode: double-click D:\\REMOTE\\RCCHECK.TOS, then run: remote.py check")
+    return 0
+
+
+def check_read(host, wait_s):
+    t = Transport(card.open_card(host))
+    data = t.wait_for("CHECK.OUT", lambda b: parse_check_out(b) is not None, wait_s)
+    if data is None:
+        there = t.read("CHECK.OUT")
+        emit("error", error=(f"{t.path('CHECK.OUT')} is not RCCHECK's answer: {there[:80]!r}" if there is not None else
+                             f"no {t.path('CHECK.OUT')} after {wait_s} s: run D:\\REMOTE\\RCCHECK.TOS on the ST first"))
+        return 3
+    d = parse_check_out(data)
+    emit("check", seen=d["seen"], write_ms=d["write_ms"], read_ms=d["read_ms"], api_ms=t.last_ms, big=d["big"])
+    return 0 if d["seen"] and d["big"] == "ok" else 1
+
+
+def main(argv):
+    args = list(argv[1:])
+    host = card.DEFAULT_HOST
+    if len(args) >= 2 and args[0] == "--host":
+        host = args[1]
+        args = args[2:]
+    if not args or args[0] != "check":
+        print(__doc__)
+        return 4
+    rest = args[1:]
+    try:
+        if "--upload" in rest:
+            tool = rest[rest.index("--tool") + 1] if "--tool" in rest[:-1] else default_tool()
+            if not os.path.isfile(tool):
+                emit("error", error=f"{tool} is not there: build it with atari/build.sh OUTDIR rccheck, or pass --tool PATH")
+                return 4
+            return check_upload(host, tool)
+        wait_s = float(rest[rest.index("--wait") + 1]) if "--wait" in rest[:-1] else 10.0
+        return check_read(host, wait_s)
+    except ValueError as e:
+        emit("error", error=str(e))
+        return 4
+    except CardError as e:
+        wrong = e.code in ("no_manage_app", "unreachable", "not_json", "http_404", "http_405")
+        emit("error", error=str(e), status=e.status, code=e.code)
+        return 2 if wrong else 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
