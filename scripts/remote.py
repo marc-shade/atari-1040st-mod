@@ -7,6 +7,9 @@ temporary name and then renamed, so the ST never reads a half-written one. The c
 (DevOps or the File Manager, whichever manage app runs).
 
 Verbs (JSON Lines out, one {"ev": ...} per line):
+  install [--tools DIR]          upload REMOTE.ACC and RCCHECK.TOS (default $ATARI_HOME/tools) and the repository's
+                                 DESKTOP.INF to /REMOTE/. Preserves existing files. Emits one uploaded event per
+                                 file, then {"ev":"install","ok":true,"files":[...]}
   check --upload [--tool PATH]   put RCCHECK.TOS (default $ATARI_HOME/tools/RCCHECK.TOS) and CHECK.IN (64 bytes of
                                  the known pattern) in /REMOTE/, and remove a CHECK.OUT left from an earlier run
   check [--wait S]               read the CHECK.OUT that RCCHECK.TOS wrote on the ST (waiting up to S seconds,
@@ -57,6 +60,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import sys
 import time
 
@@ -80,12 +84,14 @@ class Transport:
     def path(self, name):
         return f"{self.folder}/{name}"
 
-    def write_batch(self, name_tmp, name_final, data):
-        """Upload data as name_tmp, then rename it to name_final; an older name_final is removed first. Raises
-        CardError when any step fails; name_final then holds no part of data."""
+    def write_batch(self, name_tmp, name_final, data, *, replace=True):
+        """Upload as name_tmp, then rename to name_final. With replace=False, refuse either existing name.
+        Raises CardError when a step fails; name_final then holds no part of data."""
         tmp, final = self.path(name_tmp), self.path(name_final)
-        self.card.put(tmp, data, overwrite=True)
+        self.card.put(tmp, data, overwrite=replace)
         if self.card.stat(final):
+            if not replace:
+                raise CardError(409, "exists", f"{final} is already on the card")
             self.card.rm(final)
         self.card.mv(tmp, final)
 
@@ -408,9 +414,45 @@ def parse_check_out(data):
     return {"seen": f["seen"] == "1", "write_ms": int(f["write_ms"]), "read_ms": int(f["read_ms"]), "big": f["big"]}
 
 
-def default_tool():
+def default_tools():
     home = os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
-    return os.path.join(home, "tools", "RCCHECK.TOS")
+    return os.path.join(home, "tools")
+
+
+def default_tool():
+    return os.path.join(default_tools(), "RCCHECK.TOS")
+
+
+def install(host, tools):
+    sources = (("REMOTE.ACC", "REMOTE.TMP", os.path.join(tools, "REMOTE.ACC")),
+               ("RCCHECK.TOS", "RCCHECK.TMP", os.path.join(tools, "RCCHECK.TOS")),
+               ("DESKTOP.INF", "DESKTOP.TMP", os.path.join(HERE, "..", "atari", "remote_desk.inf")))
+    payloads = []
+    for name, tmp, src in sources:
+        try:
+            with open(src, "rb") as f:
+                payloads.append((name, tmp, f.read()))
+        except OSError as e:
+            emit("error", error=f"cannot read {src}: {e.strerror}. "
+                                f"Build the tools with: bash atari/build.sh {shlex.quote(tools)} remote rccheck")
+            return 4
+
+    c = card.open_card(host)
+    t = Transport(c)
+    occupied = {entry["name"].upper() for entry in c.ls(FOLDER)}
+    for name, tmp, _ in payloads:
+        for path in (name, tmp):
+            if path in occupied:
+                raise CardError(409, "exists", f"{t.path(path)} is already on the card")
+    c.mkdirs(FOLDER)
+    files = []
+    for name, tmp, data in payloads:
+        t.write_batch(tmp, name, data, replace=False)
+        path = t.path(name)
+        files.append(path)
+        emit("uploaded", file=path)
+    emit("install", ok=True, files=files)
+    return 0
 
 
 def check_upload(host, tool):
@@ -518,11 +560,15 @@ def main(argv):
     if len(args) >= 2 and args[0] == "--host":
         host = args[1]
         args = args[2:]
-    if not args or args[0] not in ("check", "send", "status", "shot", "key", "tap", "type", *MOUSE_VERBS):
+    if not args or args[0] not in ("install", "check", "send", "status", "shot", "key", "tap", "type", *MOUSE_VERBS):
         print(__doc__)
         return 4
     rest = args[1:]
     try:
+        if args[0] == "install":
+            if rest and (len(rest) != 2 or rest[0] != "--tools" or not rest[1]):
+                raise ValueError("usage: remote.py install [--tools DIR]")
+            return install(host, rest[1] if rest else default_tools())
         if args[0] == "status":
             r = Remote(Transport(card.open_card(host)), state_path())
             res = r.status(SEND_TIMEOUT_S)

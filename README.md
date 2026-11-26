@@ -138,8 +138,16 @@ line STPROBE marks each step of its way out, so a run that dies names the last s
 `REMOTE.ACC` is a desk accessory for taking screenshots and sending keyboard and mouse input to the ST.
 The mod's `remote.py` worker exchanges files with the accessory through the cartridge in `D:\REMOTE\`.
 
-Build `REMOTE.ACC` with `bash atari/build.sh ~/atari-st/tools remote`. Use `atari/remote_desk.inf` as
-`DESKTOP.INF` and place both files in `/REMOTE/` in the card's GEMDRIVE folder.
+With the cartridge's DevOps app or File Manager running, build and upload the install kit from the repository root.
+
+```sh
+bash atari/build.sh "${ATARI_HOME:-$HOME/atari-st}/tools" remote rccheck
+python3 scripts/remote.py install
+```
+
+The worker creates `/REMOTE/` on the card and uploads `REMOTE.ACC`, `RCCHECK.TOS` and `DESKTOP.INF`
+(from `atari/remote_desk.inf`). If you build into a different directory, pass `install --tools DIR`.
+The upload stops if any kit file or its temporary name already exists on the card.
 
 1. Format a double-sided 720 KB floppy on the ST.
 2. Boot the cartridge's DevOps app in `[G]` GEMDRIVE-only mode with GEMDRIVE as D:.
@@ -165,7 +173,7 @@ Coordinates are non-negative integers. The pane's **Remote** section keeps the l
 saved screenshot path. The accessory runs when GEM programs wait for events. Plain `.TOS` programs
 and games block it. Each screenshot needs a separate request. Keyboard input uses a ROM-specific
 path for the matching TOS 1.00 ROM and falls back to the BIOS keyboard buffer on other ROMs when available.
-ST computer use has yet to be proven on the real ST.
+ST computer use has been exercised in Hatari only.
 
 ## What is in this repository
 
@@ -174,8 +182,8 @@ ST computer use has yet to be proven on the real ST.
   prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
   `floppylab.py`, `stprobe.py`, `remote.py`.
 - `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
-  `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`) and the tests of STIMAGE, STWRITE and
-  STPROBE under the Hatari emulator. `probe.S` has no build target.
+  `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`, `rccheck`, `remote`, `gdshim`, `keytest`) and the
+  Hatari tests of STIMAGE, STWRITE and STPROBE. `probe.S` has no build target.
 - `docs/superpowers/specs/2026-11-23-stprobe-design.md`: the STPROBE design and its report format.
 
 The cartridge's interfaces (HTTP routes, command words, addresses) were read from the SidecarTridge project's

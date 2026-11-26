@@ -192,6 +192,64 @@ class CheckVerbTest(unittest.TestCase):
         self.assertEqual(evs[-1]["ev"], "error")
 
 
+class InstallVerbTest(unittest.TestCase):
+
+    def test_install_uploads_three_files_and_deletes_nothing(self):
+        untouched = {"/REMOTE/CMD.TXT": b"batch", "/REMOTE/CHECK.OUT": b"result", "/OTHER.TXT": b"other"}
+        c = FakeCard(untouched)
+        with tempfile.TemporaryDirectory() as tools:
+            for name, data in (("REMOTE.ACC", b"accessory"), ("RCCHECK.TOS", b"check program")):
+                with open(os.path.join(tools, name), "wb") as f:
+                    f.write(data)
+            rc, evs = run_main(["install", "--tools", tools], c)
+        self.assertEqual(rc, 0, evs)
+        with open(os.path.join(os.path.dirname(__file__), "..", "atari", "remote_desk.inf"), "rb") as f:
+            desk = f.read()
+        installed = {"/REMOTE/REMOTE.ACC": b"accessory", "/REMOTE/RCCHECK.TOS": b"check program",
+                     "/REMOTE/DESKTOP.INF": desk}
+        files = list(installed)
+        self.assertEqual(c.files, untouched | installed)
+        self.assertEqual(c.calls, [("mkdirs", "/REMOTE"),
+                                   ("put", "/REMOTE/REMOTE.TMP"), ("mv", "/REMOTE/REMOTE.TMP", files[0]),
+                                   ("put", "/REMOTE/RCCHECK.TMP"), ("mv", "/REMOTE/RCCHECK.TMP", files[1]),
+                                   ("put", "/REMOTE/DESKTOP.TMP"), ("mv", "/REMOTE/DESKTOP.TMP", files[2])])
+        self.assertEqual([{k: v for k, v in ev.items() if k != "t"} for ev in evs],
+                         [{"ev": "uploaded", "file": path} for path in files]
+                         + [{"ev": "install", "ok": True, "files": files}])
+
+    def test_install_missing_default_tool_exits_4_before_opening_card(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"ATARI_HOME": home}):
+            tools = os.path.join(home, "tools")
+            os.mkdir(tools)
+            with open(os.path.join(tools, "REMOTE.ACC"), "wb") as f:
+                f.write(b"accessory")
+            out = io.StringIO()
+            with mock.patch.object(remote.card, "open_card") as open_card, contextlib.redirect_stdout(out):
+                rc = remote.main(["remote.py", "install"])
+            open_card.assert_not_called()
+            self.assertEqual(rc, 4)
+            error = json.loads(out.getvalue())["error"]
+            self.assertIn(os.path.join(tools, "RCCHECK.TOS"), error)
+            self.assertIn(f"bash atari/build.sh {tools} remote rccheck", error)
+
+    def test_install_preserves_existing_kit_and_temp_names(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"ATARI_HOME": home}):
+            tools = os.path.join(home, "tools")
+            os.mkdir(tools)
+            for name in ("REMOTE.ACC", "RCCHECK.TOS"):
+                with open(os.path.join(tools, name), "wb") as f:
+                    f.write(b"new binary")
+            for name in ("DESKTOP.INF", "DESKTOP.TMP"):
+                with self.subTest(name=name):
+                    existing = {f"/REMOTE/{name}": b"keep"}
+                    c = FakeCard(existing)
+                    rc, evs = run_main(["install"], c)
+                    self.assertEqual(rc, 3, evs)
+                    self.assertIn(name, evs[0]["error"])
+                    self.assertEqual(c.calls, [])
+                    self.assertEqual(c.files, existing)
+
+
 class LocalCardTest(unittest.TestCase):
     """remote.LocalCard: a host folder standing in for the card (the Hatari harness's D:), with the card.Card calls
     Transport makes and the same refusals the fake card above has."""
