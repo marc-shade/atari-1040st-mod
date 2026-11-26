@@ -4,8 +4,12 @@
 |
 | Every C-visible stub takes 32-bit stack arguments only (declare them as
 | long), so the layout is the same whatever GCC does with short promotion.
+|
+| Assembled with -DTRAPS_ONLY (aes.S includes it that way for REMOTE.ACC, which has its own start code in
+| acc_crt0.S) it holds the stubs and helpers only: no _start, no _ssp_start, no stacks.
 
         .text
+#ifndef TRAPS_ONLY
         .globl  _start
 _start:
         move.l  4(%sp),%a5              | basepage
@@ -56,6 +60,7 @@ _start:
 1:      move.w  %d0,-(%sp)
         move.w  #0x4c,-(%sp)            | Pterm(code): main's result, or Mshrink's error
         trap    #1
+#endif
 
 | ---- GEMDOS (trap #1) ----
 
@@ -384,6 +389,7 @@ __modsi3:
 3:      move.l  (%sp)+,%d2
         rts
 
+#ifndef TRAPS_ONLY
         .bss
         .balign 4
         .globl  _ssp_start              | long: the supervisor stack pointer this process was started with
@@ -401,3 +407,4 @@ _sstack:
 _sstack_top:
 _stack: .space  8192
 _stack_top:
+#endif

@@ -189,3 +189,97 @@ class CheckVerbTest(unittest.TestCase):
             rc, evs = run_main(["check", "--wait", "0"], FakeCard())
         self.assertEqual(rc, 3)
         self.assertEqual(evs[-1]["ev"], "error")
+
+
+class LocalCardTest(unittest.TestCase):
+    """remote.LocalCard: a host folder standing in for the card (the Hatari harness's D:), with the card.Card calls
+    Transport makes and the same refusals the fake card above has."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        self.c = remote.LocalCard(self.root)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def host(self, *parts):
+        return os.path.join(self.root, *parts)
+
+    def test_put_get_stat_ls_on_a_host_folder(self):
+        self.c.mkdirs("/REMOTE")
+        self.c.put("/remote/cmd.txt", b"RC1 batch")
+        with open(self.host("REMOTE", "CMD.TXT"), "rb") as f:
+            self.assertEqual(f.read(), b"RC1 batch", "names are stored upper case, as GEMDOS writes them")
+        self.assertEqual(self.c.get("/REMOTE/CMD.TXT"), b"RC1 batch")
+        self.assertEqual(self.c.stat("/REMOTE/CMD.TXT"), {"name": "CMD.TXT", "size": 9, "is_dir": False})
+        self.assertIsNone(self.c.stat("/REMOTE/ACK.TXT"))
+        self.assertEqual(self.c.ls("/"), [{"name": "REMOTE", "size": 0, "is_dir": True}])
+        self.assertEqual(self.c.ls("/NOWHERE"), [])
+
+    def test_missing_files_and_refusals_raise_card_errors(self):
+        self.c.mkdirs("/REMOTE")
+        for call in (lambda: self.c.get("/REMOTE/NOPE.TXT"), lambda: self.c.rm("/REMOTE/NOPE.TXT"),
+                     lambda: self.c.mv("/REMOTE/NOPE.TXT", "/REMOTE/B.TXT")):
+            with self.assertRaises(card.CardError) as e:
+                call()
+            self.assertEqual(e.exception.status, 404)
+        self.c.put("/REMOTE/A.TXT", b"a")
+        self.c.put("/REMOTE/B.TXT", b"b")
+        with self.assertRaises(card.CardError) as e:
+            self.c.mv("/REMOTE/A.TXT", "/REMOTE/B.TXT")
+        self.assertEqual(e.exception.status, 409, "a rename onto an existing name is refused, as DevOps does")
+        with self.assertRaises(card.CardError) as e:
+            self.c.put("/REMOTE/A.TXT", b"x", overwrite=False)
+        self.assertEqual(e.exception.status, 409)
+        self.assertEqual(self.c.get("/REMOTE/A.TXT"), b"a")
+        with self.assertRaises(ValueError):
+            self.c.get("/../etc/passwd")
+
+    def test_a_file_the_st_wrote_in_lower_case_is_found(self):
+        os.makedirs(self.host("REMOTE"))
+        with open(self.host("REMOTE", "ack.txt"), "wb") as f:
+            f.write(b"RC1")
+        self.assertEqual(self.c.get("/REMOTE/ACK.TXT"), b"RC1")
+        self.assertEqual(self.c.stat("/REMOTE/ACK.TXT")["size"], 3)
+
+    def test_transport_over_a_local_card(self):
+        self.c.mkdirs("/REMOTE")
+        t = remote.Transport(self.c)
+        t.write_batch("CMD.TMP", "CMD.TXT", b"first")
+        t.write_batch("CMD.TMP", "CMD.TXT", b"second")
+        self.assertEqual(sorted(os.listdir(self.host("REMOTE"))), ["CMD.TXT"])
+        self.assertEqual(t.read("CMD.TXT"), b"second")
+        self.assertIsNone(t.read("ACK.TXT"))
+
+
+class BatchFormatTest(unittest.TestCase):
+    """CMD.TXT and ACK.TXT as the plan's Protocol section defines them."""
+
+    def test_make_batch_header_counts_and_sums_the_body(self):
+        data = remote.make_batch("0000abcd", 7, ["hello", "wait 100"])
+        body = b"hello\r\nwait 100\r\n"
+        self.assertEqual(data, b"RC1 0000abcd 7 2 %04x\r\n" % (sum(body) & 0xFFFF) + body)
+
+    def test_make_batch_refuses_what_the_st_could_not_parse(self):
+        for session, seq, cmds in (("abcd", 1, ["hello"]), ("0000abcg", 1, ["hello"]), ("0000abcd", -1, ["hello"]),
+                                   ("0000abcd", 1, ["a\r\nb"])):
+            with self.assertRaises(ValueError):
+                remote.make_batch(session, seq, cmds)
+
+    def test_parse_ack_ok_with_version(self):
+        a = remote.parse_ack(b"RC1 0000abcd 7 ok 160 100 0\r\n"
+                             b"V REMOTE 1 rom=d331af30 inject=rom menu=0 shift=00 buttons=0 \r\n")
+        self.assertEqual((a["session"], a["seq"], a["status"], a["x"], a["y"], a["rez"]), ("0000abcd", 7, "ok", 160, 100, 0))
+        self.assertIsNone(a["error"])
+        self.assertEqual(a["version"], {"version": "1", "rom": "d331af30", "inject": "rom", "menu": "0", "shift": "00",
+                                        "buttons": "0"})
+
+    def test_parse_ack_err_line(self):
+        a = remote.parse_ack(b"RC1 0000abcd 8 err 1 2 1\r\nE 2 unknown\r\n")
+        self.assertEqual((a["status"], a["error"], a["version"]), ("err", (2, "unknown"), None))
+
+    def test_parse_ack_refuses_other_text(self):
+        for text in (b"", b"RC1 0000abcd 7 maybe 1 2 0\r\n", b"RC2 0000abcd 7 ok 1 2 0\r\n", b"RC1 0000abcd x ok 1 2 0\r\n",
+                     b"\xff\xfe"):
+            self.assertIsNone(remote.parse_ack(text), text)

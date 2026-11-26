@@ -15,6 +15,9 @@ Verbs (JSON Lines out, one {"ev": ...} per line):
                                  read_ms: the ST's own 200 Hz timing of a 32,000-byte write and read-back through
                                  GEMDRIVE; api_ms: how long the cartridge took to hand CHECK.OUT over
 Host: --host first, else $SIDECART_HOST, else sidecart.local.
+
+For the Hatari harness and later verbs: LocalCard(root) is a host folder with the card calls Transport makes;
+make_batch builds CMD.TXT and parse_ack reads ACK.TXT (formats: the plan's Protocol section).
 Exit: 0 ok; 1 the ST did not see CHECK.IN or its 32 KB check failed; 2 no manage app answering; 3 the device refused,
 or no CHECK.OUT in time; 4 bad arguments.
 
@@ -22,9 +25,11 @@ Gaps / not covered: run only against a fake card and Hatari (atari/test_remote_h
 cartridge in [G] mode, so the API answering while the ST runs, and GEMDRIVE's real speed, are unmeasured. Replacing
 a file deletes the old one before the rename (DevOps refuses a rename onto an existing name, per its API document,
 not seen on the device): for that moment the name is absent, which the ST must treat as "nothing new". A temporary
-file left by a failed rename stays on the card until the next write replaces it.
+file left by a failed rename stays on the card until the next write replaces it. LocalCard models only the rename
+refusal and missing-file errors, not GEMDRIVE's limits or the device's timing.
 """
 import os
+import re
 import sys
 import time
 
@@ -80,6 +85,119 @@ class Transport:
             if self.clock() >= end:
                 return None
             self.sleep(interval_s)
+
+
+class LocalCard:
+    """A host folder standing in for the card's GEMDRIVE folder, with the card.Card calls Transport makes (ls, stat,
+    get, put, mkdir, mkdirs, rm, mv). The Hatari harness points it at the folder Hatari serves as D:. Paths are card
+    paths (card.norm: upper case 8.3); a host name in another case is found too. Refusals are CardErrors as the
+    device gives them: 404 for a missing file, 409 for a rename onto an existing name (DevOps's rule) and for a put
+    with overwrite=False onto one."""
+
+    mode = "local"
+
+    def __init__(self, root):
+        self.root = os.path.abspath(root)
+
+    def _host(self, path):
+        """card path -> host path; each component that is not there under its own name is matched ignoring case"""
+        p = self.root
+        for part in [x for x in card.norm(path).split("/") if x]:
+            q = os.path.join(p, part)
+            if not os.path.lexists(q) and os.path.isdir(p):
+                q = next((os.path.join(p, n) for n in sorted(os.listdir(p)) if n.upper() == part), q)
+            p = q
+        return p
+
+    def ls(self, path="/"):
+        d = self._host(path)
+        if not os.path.isdir(d):
+            return []
+        out = []
+        for n in sorted(os.listdir(d)):
+            full = os.path.join(d, n)
+            is_dir = os.path.isdir(full)
+            out.append({"name": n.upper(), "size": 0 if is_dir else os.path.getsize(full), "is_dir": is_dir})
+        return out
+
+    stat = card.Card.stat
+
+    def get(self, path):
+        try:
+            with open(self._host(path), "rb") as f:
+                return f.read()
+        except (FileNotFoundError, IsADirectoryError):
+            raise CardError(404, "not_found", f"{card.norm(path)} not found") from None
+
+    def put(self, path, data, overwrite=True):
+        h = self._host(path)
+        if os.path.exists(h) and not overwrite:
+            raise CardError(409, "exists", f"{card.norm(path)} is already there")
+        if not os.path.isdir(os.path.dirname(h)):
+            raise CardError(404, "not_found", f"no folder for {card.norm(path)}")
+        with open(h, "wb") as f:
+            f.write(bytes(data))
+        return 200, {}
+
+    def mkdir(self, path):
+        os.makedirs(self._host(path), exist_ok=True)
+
+    def mkdirs(self, path, made=None):
+        self.mkdir(path)
+
+    def rm(self, path):
+        h = self._host(path)
+        if not os.path.isfile(h):
+            raise CardError(404, "not_found", f"{card.norm(path)} not found")
+        os.unlink(h)
+
+    def mv(self, src, dst):
+        a, b = self._host(src), self._host(dst)
+        if not os.path.exists(a):
+            raise CardError(404, "not_found", f"{card.norm(src)} not found")
+        if os.path.exists(b):
+            raise CardError(409, "conflict", f"{card.norm(dst)} exists")
+        os.rename(a, b)
+
+
+# ---------------------------------------------------------------- batches (CMD.TXT) and answers (ACK.TXT)
+
+HEX8 = re.compile(r"^[0-9a-f]{8}$")
+
+
+def make_batch(session, seq, commands):
+    """CMD.TXT: 'RC1 <session:8 hex> <seq> <count> <sum:4 hex>\\r\\n', then one command per line; sum is the 16-bit
+    sum of every byte after the header line."""
+    if not HEX8.match(session) or not isinstance(seq, int) or seq < 0:
+        raise ValueError(f"a batch needs an 8-digit lower-case hex session and a seq >= 0, not {session!r} {seq!r}")
+    if any(not c or "\r" in c or "\n" in c for c in commands):
+        raise ValueError("each command is one non-empty line")
+    body = "".join(c + "\r\n" for c in commands).encode("ascii")
+    return f"RC1 {session} {seq} {len(commands)} {sum(body) & 0xFFFF:04x}\r\n".encode("ascii") + body
+
+
+ACK_HEAD = re.compile(r"^RC1 ([0-9a-f]{8}) (\d+) (ok|err) (-?\d+) (-?\d+) (\d+)$")
+
+
+def parse_ack(data):
+    """ACK.TXT -> {session, seq, status, x, y, rez, error: (command index, word) | None, version: {...} | None}, or
+    None when the first line is not an ACK. The V line (after hello) gives version and its key=value fields."""
+    try:
+        lines = [x.strip() for x in data.decode("ascii").split("\n") if x.strip()]
+    except UnicodeDecodeError:
+        return None
+    m = ACK_HEAD.match(lines[0]) if lines else None
+    if not m:
+        return None
+    a = {"session": m.group(1), "seq": int(m.group(2)), "status": m.group(3), "x": int(m.group(4)),
+         "y": int(m.group(5)), "rez": int(m.group(6)), "error": None, "version": None}
+    for x in lines[1:]:
+        f = x.split()
+        if f[0] == "E" and len(f) == 3 and f[1].isdigit():
+            a["error"] = (int(f[1]), f[2])
+        elif f[0] == "V" and len(f) >= 3 and f[1] == "REMOTE":
+            a["version"] = {"version": f[2], **dict(y.split("=", 1) for y in f[3:] if "=" in y)}
+    return a
 
 
 # ---------------------------------------------------------------- the transport check (RCCHECK.TOS)

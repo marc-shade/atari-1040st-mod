@@ -8,7 +8,9 @@
 # helper: starts a program with the GEMDOS calls DevOps GEMDRIVE v1.1.0 gets wrong
 # refused). Named explicitly it also builds STUDIO.PRG (studio), POSTMORT.TOS
 # (postmort), BOARDPRB.TOS (boardprb), RESERVE.PRG (reserve), TOP4MB.PRG (top4mb),
-# STPROBE.TOS (stprobe) and RCCHECK.TOS (rccheck).
+# STPROBE.TOS (stprobe), RCCHECK.TOS (rccheck), REMOTE.ACC (remote: the ST computer-use desk accessory, own start
+# code acc_crt0.S and AES stubs aes.S) and GDSHIM.PRG (gdshim: test helper, GDBUGS's refusals kept resident from
+# an AUTO folder).
 # Needs: dnf install gcc-m68k-linux-gnu binutils-m68k-linux-gnu
 # Proves position independence by linking each program at two bases and
 # comparing the binaries, and refuses a build that needs a GOT.
@@ -41,17 +43,21 @@ TRAP_SAFE="-fcall-used-d2 -fcall-used-a2"
 # program the top of its boot stack, which a caller inside TOS's boot (the DevOps runner) is still using.
 # test_sstack_hatari.sh checks that for each program, test_stprobe_hatari.sh for STPROBE.
 
+# build_one SRC NAME [START [STUBS]]: SRC.c linked after the start code START.S (default crt0, which stimage.ld
+# puts first: any name ending in crt0) and before the stub file STUBS.S (default SRC_sys, linked when it exists).
 build_one() {
-  local src=$1 name=$2 extra=() cflags="$CFLAGS $TRAP_SAFE" crt0="$obj/crt0.o"
+  local src=$1 name=$2 start=${3:-crt0} stubs=${4:-${1}_sys} extra=() cflags="$CFLAGS $TRAP_SAFE"
+  local crt0="$obj/$start.o"
+  [ "$start" = crt0 ] || $CC $CFLAGS -c "$here/$start.S" -o "$crt0"
   $CC $cflags -c "$here/$src.c" -o "$obj/$src.o"
   if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
     echo "$src.o needs a GOT; -mpcrel did not take" >&2
     exit 1
   fi
-  # a program with its own stubs (<src>_sys.S) links them after crt0
-  if [ -f "$here/${src}_sys.S" ]; then
-    $CC $CFLAGS -c "$here/${src}_sys.S" -o "$obj/${src}_sys.o"
-    extra=("$obj/${src}_sys.o")
+  # a program with its own stubs links them after its C code
+  if [ -f "$here/$stubs.S" ]; then
+    $CC $CFLAGS -c "$here/$stubs.S" -o "$obj/$stubs.o"
+    extra=("$obj/$stubs.o")
   fi
   $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
   $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
@@ -87,6 +93,8 @@ for p in "${progs[@]}"; do
     top4mb) build_one top4mb TOP4MB.PRG ;;
     stprobe) build_one stprobe STPROBE.TOS ;;
     rccheck) build_one rccheck RCCHECK.TOS ;;
-    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck)" >&2; exit 2 ;;
+    remote) build_one remote REMOTE.ACC acc_crt0 aes ;;
+    gdshim) build_one gdshim GDSHIM.PRG crt0 gdbugs_sys ;;
+    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck, remote, gdshim)" >&2; exit 2 ;;
   esac
 done

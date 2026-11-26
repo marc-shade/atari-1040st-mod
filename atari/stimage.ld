@@ -5,7 +5,8 @@ OUTPUT_ARCH(m68k)
 ENTRY(_start)
 SECTIONS
 {
-  . = DEFINED(_base) ? _base : 0;
+  PROVIDE(_base = 0);   /* build.sh links a second time with --defsym=_base=0x20000 */
+  . = _base;
   .text : {
     *crt0.o(.text)
     *(.text .text.*)
