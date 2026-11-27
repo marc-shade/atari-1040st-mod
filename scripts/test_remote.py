@@ -1048,25 +1048,42 @@ class BootFaultTest(unittest.TestCase):
             "Bus Error writing at address $480000, PC=$fecef8"])
         self.assertEqual(h.boot_faults("INFO : Hatari starting\nINFO : done\n"), [])
 
-    def run_boot(self, first_faults):
+    def run_boot(self, boots_spec, work_dir=None, preexisting=()):
+        """boots_spec: per boot (fault in log, polls, trace text). -> (harness, work, fake boots, rd contents, result)"""
         h = load_hatari_harness()
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        work = os.path.join(tmp.name, "case-x")
-        os.makedirs(work)
+        if work_dir is None:
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            work_dir = os.path.join(tmp.name, "case-x")
+            os.makedirs(work_dir)
+        for name in preexisting:
+            with open(os.path.join(work_dir, name), "w") as f:
+                f.write("earlier evidence")
         boots = []
         seen_rd = []
+        floppies = []
+
+        def fake_floppy(work, tools, extra=()):
+            if floppies:
+                raise AssertionError("make_floppy called twice: the retry must reuse the first image")
+            floppies.append("a.st")
+            return "a.st"
+
+        def fake_floppy_args(work, rom, img, d):
+            self.assertEqual(img, "a.st")
+            return []
 
         class Fake:
             def __init__(self, work, auto=None, tos_args=None):
                 n = len(boots)
                 boots.append(self)
-                self.polls = n == 1
+                fault, self.polls, trace = boots_spec[n]
                 self.quit_called = False
-                seen_rd.append(sorted(os.listdir(os.path.join(work, "d", "REMOTE"))))
+                rd = os.path.join(work, "d", "REMOTE")
+                seen_rd.append({k: open(os.path.join(rd, k), "rb").read() for k in sorted(os.listdir(rd))})
                 with open(os.path.join(work, "hatari.log"), "w") as f:
-                    f.write(FAULT_WARN + "\n" if (n == 0 and first_faults) else "INFO : fine\n")
-                for name, text in (("trace.txt", f"trace{n}"), ("hatari.out", f"out{n}")):
+                    f.write(FAULT_WARN + "\n" if fault else "INFO : fine\n")
+                for name, text in (("trace.txt", trace), ("hatari.out", f"out{n}")):
                     with open(os.path.join(work, name), "w") as f:
                         f.write(text)
 
@@ -1077,29 +1094,73 @@ class BootFaultTest(unittest.TestCase):
                 self.quit_called = True
 
         h.RECORDS.clear()
-        with mock.patch.object(h, "Hatari", Fake), mock.patch.object(h, "make_floppy", lambda *a, **k: "f.st"), \
-                mock.patch.object(h, "floppy_args", lambda *a, **k: []), \
+        with mock.patch.object(h, "Hatari", Fake), mock.patch.object(h, "make_floppy", fake_floppy), \
+                mock.patch.object(h, "floppy_args", fake_floppy_args), \
                 mock.patch.object(h, "tos100_rom", lambda: "rom"), \
-                mock.patch.object(h, "trace_has", lambda *a: False), \
                 mock.patch.object(h, "tail", lambda *a, **k: "T"):
-            result = h.boot_remote(work, "tools", {"ACK.TXT": b"x"})
-        return h, work, boots, seen_rd, result
+            result = h.boot_remote(work_dir, "tools", {"ACK.TXT": b"seed\x00\xff bytes"})
+        return h, work_dir, boots, seen_rd, result
+
+    SEED = {"ACK.TXT": b"seed\x00\xff bytes"}
+    NO_ACC = "GEMDOS 0x3D Fopen(\"DESKTOP.INF\")"
+    ACC = 'GEMDOS 0x4B Pexec(3, "REMOTE.ACC", [0]"", 0x0) at PC 0xFD92BC'
+
+    def read(self, work, name):
+        with open(os.path.join(work, name)) as f:
+            return f.read()
 
     def test_boot_remote_retries_once_after_a_fault_without_a_poll(self):
-        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(True)
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot([(True, False, self.NO_ACC), (False, True, "t1")])
         self.assertEqual(len(boots), 2)
         self.assertTrue(boots[0].quit_called)
         self.assertIs(hat, boots[1])
         self.assertIsNone(why)
-        self.assertEqual(seen_rd, [["ACK.TXT"], ["ACK.TXT"]])
-        for name, text in (("hatari.log", FAULT_WARN + "\n"), ("trace.txt", "trace0"), ("hatari.out", "out0")):
-            with open(os.path.join(work, name + ".boot1")) as f:
-                self.assertEqual(f.read(), text)
+        self.assertEqual(seen_rd, [self.SEED, self.SEED])
+        self.assertEqual(self.read(work, "hatari.log.boot1"), FAULT_WARN + "\n")
+        self.assertEqual(self.read(work, "trace.txt.boot1"), self.NO_ACC)
+        self.assertEqual(self.read(work, "hatari.out.boot1"), "out0")
         self.assertEqual(h.RECORDS, [("case-x", "Bus Error reading at address $fa54b200, PC=$fc583a", "retried")])
 
     def test_boot_remote_returns_the_error_without_retry_when_the_log_has_no_fault(self):
-        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(False)
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot([(False, False, self.NO_ACC)])
         self.assertEqual(len(boots), 1)
         self.assertIn("never looked", why)
         self.assertEqual(h.RECORDS, [])
         self.assertFalse(os.path.exists(os.path.join(work, "hatari.log.boot1")))
+
+    def test_second_retry_in_one_folder_keeps_both_sets_of_evidence(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(
+            [(True, False, self.NO_ACC), (False, True, "t1")], preexisting=("hatari.log.boot1", "trace.txt.boot1"))
+        self.assertEqual(self.read(work, "hatari.log.boot1"), "earlier evidence")
+        self.assertEqual(self.read(work, "trace.txt.boot1"), "earlier evidence")
+        self.assertEqual(self.read(work, "hatari.log.boot2"), FAULT_WARN + "\n")
+        self.assertEqual(self.read(work, "trace.txt.boot2"), self.NO_ACC)
+        self.assertEqual(self.read(work, "hatari.out.boot2"), "out0")
+
+    def test_fault_in_the_retry_boot_gets_its_own_record(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot([(True, False, self.NO_ACC), (True, True, "t1")])
+        self.assertIsNone(why)
+        self.assertEqual([r[2] for r in h.RECORDS], ["retried", "retry boot restarted itself"])
+        self.assertEqual(len(h.RECORDS), 2)
+
+    def test_failed_boot_with_remote_acc_loaded_is_not_retried_but_recorded(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot([(True, False, self.ACC)])
+        self.assertEqual(len(boots), 1)
+        self.assertIn("never looked", why)
+        self.assertEqual(h.RECORDS, [("case-x", "Bus Error reading at address $fa54b200, PC=$fc583a",
+                                      "after REMOTE.ACC was loaded, not retried")])
+        self.assertFalse(os.path.exists(os.path.join(work, "hatari.log.boot1")))
+
+    def test_main_starts_each_invocation_with_no_records(self):
+        h = load_hatari_harness()
+        h.RECORDS.append(("hello", "Bus Error reading at address $1, PC=$2", "retried"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            h.main(["x", "no-such-case"])
+        h.RECORDS.append(("hello", "Bus Error reading at address $1, PC=$2", "retried"))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            with mock.patch.object(h, "CASES", {}):
+                h.main(["x"])
+        self.assertNotIn("BOOTFAULT", buf.getvalue())
+        self.assertIn("0 boot faults", buf.getvalue())

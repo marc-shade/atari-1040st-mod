@@ -23,7 +23,8 @@ Fopen of DESKTOP.INF). It also happens with a helper that installs nothing (10 o
 (0 of 300), and equally with older and newer accessory builds (1 of 80 each): the fault is in the emulator test
 stack (Hatari itself wants TOS 1.04 for GEMDOS drives), not in REMOTE.ACC. boot_remote reads hatari.log after the
 wait: faults are reported as BOOTFAULT lines and counted in the summary; a boot that faulted and never reached the
-poll is redone once (first boot's logs kept as *.boot1); boot faults alone never fail the run.
+poll is redone once (first boot's logs kept as *.boot1, .boot2, ...) unless REMOTE.ACC was already loaded in that
+boot's trace, in which case the accessory could be the cause and the error stands; boot faults alone never fail the run.
 
 A case that raises an exception is reported as FAIL with the exception, and the suite goes on.
 
@@ -352,7 +353,7 @@ def read_log_faults(work):
         return []
 
 
-def boot_remote_once(work, tools, rd_files, extra, rom):
+def boot_remote_once(work, tools, rd_files, img, rom):
     d = os.path.join(work, "d")
     shutil.rmtree(d, ignore_errors=True)
     rd = os.path.join(d, "REMOTE")
@@ -360,7 +361,6 @@ def boot_remote_once(work, tools, rd_files, extra, rom):
     for name, data in (rd_files or {}).items():
         with open(os.path.join(rd, name), "wb") as f:
             f.write(data)
-    img = make_floppy(work, tools, extra)
     trace = os.path.join(work, "trace.txt")
     if os.path.exists(trace):
         os.unlink(trace)
@@ -370,29 +370,49 @@ def boot_remote_once(work, tools, rd_files, extra, rom):
     return h, d, None
 
 
+def keep_boot_evidence(work):
+    """Rename hatari.log, trace.txt and hatari.out to <name>.boot<N>, N the first number none of them has yet."""
+    names = ("hatari.log", "trace.txt", "hatari.out")
+    n = 1
+    while any(os.path.exists(os.path.join(work, f"{name}.boot{n}")) for name in names):
+        n += 1
+    for name in names:
+        src = os.path.join(work, name)
+        if os.path.exists(src):
+            os.replace(src, f"{src}.boot{n}")
+
+
 def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
     """D: (host folder work/d) with an empty REMOTE folder plus rd_files {name: bytes}, the test floppy, and Hatari
     booted on the supplied ROM (default TOS 1.00) until REMOTE.ACC's first look for D:\\REMOTE\\CMD.TXT shows in
     the GEMDOS trace.
-    TOS 1.00 under Hatari's GEMDOS drive sometimes takes a bus error during start-up (see the module docstring):
-    the faults in hatari.log are recorded in RECORDS; a boot that never reached the poll after a fault is redone
-    once (the first boot's hatari.log, trace.txt and hatari.out are kept as *.boot1).
+    TOS 1.00 under Hatari's GEMDOS drive sometimes takes a bus error during start-up (see the module docstring).
+    Every boot's hatari.log is read and its first fault goes into RECORDS. A boot that never reached the poll after
+    a fault is redone once with the same floppy image and rd_files, but only when the accessory cannot be the cause:
+    its trace shows no load of REMOTE.ACC (Pexec(3, "REMOTE.ACC"). If REMOTE.ACC was loaded and the boot still
+    never polled there is no retry: the error is returned and the fault is recorded as "after REMOTE.ACC was
+    loaded, not retried". The failed boot's files are kept as *.boot<N>, never overwritten.
     -> (Hatari, D: host path, None) or (Hatari, D: host path, what went wrong)."""
-    h, d, why = boot_remote_once(work, tools, rd_files, extra, rom)
-    faults = read_log_faults(work)
+    img = make_floppy(work, tools, extra)
     case = os.path.basename(work.rstrip(os.sep))
+    h, d, why = boot_remote_once(work, tools, rd_files, img, rom)
+    faults = read_log_faults(work)
     if not faults:
         return h, d, why
     if why is None:
         RECORDS.append((case, faults[0], "restarted itself"))
         return h, d, why
+    if trace_has(os.path.join(work, "trace.txt"), b'Pexec(3, "REMOTE.ACC"'):
+        RECORDS.append((case, faults[0], "after REMOTE.ACC was loaded, not retried"))
+        return h, d, why
     RECORDS.append((case, faults[0], "retried"))
     h.quit()
-    for name in ("hatari.log", "trace.txt", "hatari.out"):
-        src = os.path.join(work, name)
-        if os.path.exists(src):
-            os.replace(src, src + ".boot1")
-    return boot_remote_once(work, tools, rd_files, extra, rom)
+    keep_boot_evidence(work)
+    h, d, why = boot_remote_once(work, tools, rd_files, img, rom)
+    faults = read_log_faults(work)
+    if faults:
+        RECORDS.append((case, faults[0], "retry boot restarted itself" if why is None else "retry boot failed"))
+    return h, d, why
 
 
 def hello_case(work, tools, check):
@@ -1529,6 +1549,7 @@ def main(argv):
                              if not os.path.isfile(path)]
     results = []
     skipped = 0
+    RECORDS.clear()
 
     def check(name, ok, detail):
         results.append(ok)
