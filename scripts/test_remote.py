@@ -1015,3 +1015,91 @@ class KeyboardVerbTest(unittest.TestCase):
                      ["type"], ["type", "two", "args"]):
             self.assertEqual(run_main(argv, self.card)[0], 4, argv)
         self.assertEqual(self.sent, [])
+
+
+def load_hatari_harness():
+    """atari/test_remote_hatari.py, loaded by file path (it sits beside scripts/, not in it)."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "atari", "test_remote_hatari.py")
+    spec = importlib.util.spec_from_file_location("test_remote_hatari_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+FAULT_WARN = "WARN : Bus Error reading at address $fa54b200, PC=$fc583a addr_e3=fc583a op_e3=302c"
+
+
+class BootFaultTest(unittest.TestCase):
+    def test_boot_faults_reads_hatari_log(self):
+        h = load_hatari_harness()
+        log = "\n".join([
+            "INFO : Hatari starting",
+            FAULT_WARN,
+            "INFO : something else",
+            FAULT_WARN,
+            "8 repeats of: " + FAULT_WARN,
+            "WARN : Bus Error writing at address $480000, PC=$fecef8 addr_e3=fecef8 op_e3=18dd",
+            "INFO : done",
+        ])
+        self.assertEqual(h.boot_faults(log), [
+            "Bus Error reading at address $fa54b200, PC=$fc583a",
+            "Bus Error reading at address $fa54b200, PC=$fc583a",
+            "Bus Error writing at address $480000, PC=$fecef8"])
+        self.assertEqual(h.boot_faults("INFO : Hatari starting\nINFO : done\n"), [])
+
+    def run_boot(self, first_faults):
+        h = load_hatari_harness()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        work = os.path.join(tmp.name, "case-x")
+        os.makedirs(work)
+        boots = []
+        seen_rd = []
+
+        class Fake:
+            def __init__(self, work, auto=None, tos_args=None):
+                n = len(boots)
+                boots.append(self)
+                self.polls = n == 1
+                self.quit_called = False
+                seen_rd.append(sorted(os.listdir(os.path.join(work, "d", "REMOTE"))))
+                with open(os.path.join(work, "hatari.log"), "w") as f:
+                    f.write(FAULT_WARN + "\n" if (n == 0 and first_faults) else "INFO : fine\n")
+                for name, text in (("trace.txt", f"trace{n}"), ("hatari.out", f"out{n}")):
+                    with open(os.path.join(work, name), "w") as f:
+                        f.write(text)
+
+            def wait_for(self, test, seconds=60):
+                return self.polls
+
+            def quit(self):
+                self.quit_called = True
+
+        h.RECORDS.clear()
+        with mock.patch.object(h, "Hatari", Fake), mock.patch.object(h, "make_floppy", lambda *a, **k: "f.st"), \
+                mock.patch.object(h, "floppy_args", lambda *a, **k: []), \
+                mock.patch.object(h, "tos100_rom", lambda: "rom"), \
+                mock.patch.object(h, "trace_has", lambda *a: False), \
+                mock.patch.object(h, "tail", lambda *a, **k: "T"):
+            result = h.boot_remote(work, "tools", {"ACK.TXT": b"x"})
+        return h, work, boots, seen_rd, result
+
+    def test_boot_remote_retries_once_after_a_fault_without_a_poll(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(True)
+        self.assertEqual(len(boots), 2)
+        self.assertTrue(boots[0].quit_called)
+        self.assertIs(hat, boots[1])
+        self.assertIsNone(why)
+        self.assertEqual(seen_rd, [["ACK.TXT"], ["ACK.TXT"]])
+        for name, text in (("hatari.log", FAULT_WARN + "\n"), ("trace.txt", "trace0"), ("hatari.out", "out0")):
+            with open(os.path.join(work, name + ".boot1")) as f:
+                self.assertEqual(f.read(), text)
+        self.assertEqual(h.RECORDS, [("case-x", "Bus Error reading at address $fa54b200, PC=$fc583a", "retried")])
+
+    def test_boot_remote_returns_the_error_without_retry_when_the_log_has_no_fault(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(False)
+        self.assertEqual(len(boots), 1)
+        self.assertIn("never looked", why)
+        self.assertEqual(h.RECORDS, [])
+        self.assertFalse(os.path.exists(os.path.join(work, "hatari.log.boot1")))

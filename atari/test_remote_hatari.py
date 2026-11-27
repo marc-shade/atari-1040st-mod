@@ -16,6 +16,15 @@ D: stands for the card's GEMDRIVE folder, so D:\\REMOTE\\ is the card's /REMOTE/
   call is traced to trace.txt. The host starts sending batches once the trace shows the accessory looking for
   D:\\REMOTE\\CMD.TXT.
 
+Boot faults: with an AUTO program on the floppy, TOS 1.00 under Hatari's GEMDOS drive emulation took a bus error
+during start-up in about 2% of boots (20 of 1,060 measured 2026-11-26), always before REMOTE.ACC loads, e.g.
+"Bus Error reading at address $fa54b200, PC=$fc583a" (GEMDOS following a bad link in its buffer list during the first
+Fopen of DESKTOP.INF). It also happens with a helper that installs nothing (10 of 300), never without an AUTO program
+(0 of 300), and equally with older and newer accessory builds (1 of 80 each): the fault is in the emulator test
+stack (Hatari itself wants TOS 1.04 for GEMDOS drives), not in REMOTE.ACC. boot_remote reads hatari.log after the
+wait: faults are reported as BOOTFAULT lines and counted in the summary; a boot that faulted and never reached the
+poll is redone once (first boot's logs kept as *.boot1); boot faults alone never fail the run.
+
 A case that raises an exception is reported as FAIL with the exception, and the suite goes on.
 
 Cases (default: all):
@@ -80,7 +89,9 @@ $TOS100 or $ATARI_HOME/roms/tos100-own-1040st-20261025.img. The tos104 case uses
 /data/retro/roms/tos104us.img and reports FAIL if that ROM is absent. Hatari runs the accessory cases without
 --fast-boot, which patches the ROM in memory and so changes the CRC the accessory checks.
 
-Gaps / not covered: EmuTOS and Hatari's GEMDOS drive stand in for TOS 1.00 and the cartridge's GEMDRIVE; GDBUGS and
+Gaps / not covered: the cause of the boot fault was not narrowed further (not tried: without the D: drive emulation,
+with a non-resident AUTO program); Marc's real boot floppy has no AUTO folder. The retry path is tested only with
+fakes, since the fault cannot be forced. EmuTOS and Hatari's GEMDOS drive stand in for TOS 1.00 and the cartridge's GEMDRIVE; GDBUGS and
 GDSHIM reproduce only the refusals, none of GEMDRIVE's other behavior, and nothing here limits writes to 4,000 bytes.
 Hatari warns that its GEMDOS drive is not complete for TOS before 1.04; the calls REMOTE.ACC makes (Fopen, Fread,
 Fcreate, Fwrite, Fclose, Fdelete, Frename) worked. The hello case does not prove the GDSHIM refusals fire (only that
@@ -316,11 +327,32 @@ def tail(path, n=600):
         return ""
 
 
-def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
-    """D: (host folder work/d) with an empty REMOTE folder plus rd_files {name: bytes}, the test floppy, and Hatari
-    booted on the supplied ROM (default TOS 1.00) until REMOTE.ACC's first look for D:\\REMOTE\\CMD.TXT shows in
-    the GEMDOS trace.
-    -> (Hatari, D: host path, None) or (Hatari, D: host path, what went wrong)."""
+BOOT_FAULT = re.compile(r"Bus Error (reading|writing) at address (\$[0-9a-fA-F]+), PC=(\$[0-9a-fA-F]+)")
+RECORDS = []          # (case work folder name, first fault line, "retried" | "restarted itself") per boot fault
+
+
+def boot_faults(log_text):
+    """The "Bus Error ..." lines of a Hatari log, each trimmed to 'Bus Error <reading|writing> at address $X,
+    PC=$Y', in order. "N repeats of:" lines are not counted separately."""
+    found = []
+    for line in log_text.splitlines():
+        if re.match(r"\s*\d+ repeats of:", line):
+            continue
+        m = BOOT_FAULT.search(line)
+        if m:
+            found.append(f"Bus Error {m.group(1)} at address {m.group(2)}, PC={m.group(3)}")
+    return found
+
+
+def read_log_faults(work):
+    try:
+        with open(os.path.join(work, "hatari.log"), "rb") as f:
+            return boot_faults(f.read().decode("latin-1"))
+    except OSError:
+        return []
+
+
+def boot_remote_once(work, tools, rd_files, extra, rom):
     d = os.path.join(work, "d")
     shutil.rmtree(d, ignore_errors=True)
     rd = os.path.join(d, "REMOTE")
@@ -336,6 +368,31 @@ def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
     if not h.wait_for(lambda: trace_has(trace, b'Fopen("D:\\REMOTE\\CMD.TXT"'), 90):
         return h, d, f"REMOTE.ACC never looked for D:\\REMOTE\\CMD.TXT; trace ends {tail(trace)!r}"
     return h, d, None
+
+
+def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
+    """D: (host folder work/d) with an empty REMOTE folder plus rd_files {name: bytes}, the test floppy, and Hatari
+    booted on the supplied ROM (default TOS 1.00) until REMOTE.ACC's first look for D:\\REMOTE\\CMD.TXT shows in
+    the GEMDOS trace.
+    TOS 1.00 under Hatari's GEMDOS drive sometimes takes a bus error during start-up (see the module docstring):
+    the faults in hatari.log are recorded in RECORDS; a boot that never reached the poll after a fault is redone
+    once (the first boot's hatari.log, trace.txt and hatari.out are kept as *.boot1).
+    -> (Hatari, D: host path, None) or (Hatari, D: host path, what went wrong)."""
+    h, d, why = boot_remote_once(work, tools, rd_files, extra, rom)
+    faults = read_log_faults(work)
+    case = os.path.basename(work.rstrip(os.sep))
+    if not faults:
+        return h, d, why
+    if why is None:
+        RECORDS.append((case, faults[0], "restarted itself"))
+        return h, d, why
+    RECORDS.append((case, faults[0], "retried"))
+    h.quit()
+    for name in ("hatari.log", "trace.txt", "hatari.out"):
+        src = os.path.join(work, name)
+        if os.path.exists(src):
+            os.replace(src, src + ".boot1")
+    return boot_remote_once(work, tools, rd_files, extra, rom)
 
 
 def hello_case(work, tools, check):
@@ -1513,7 +1570,10 @@ def main(argv):
             CASES[n](os.path.join(work, n), tools, check)
         except Exception as e:                    # a case that raises fails; the suite goes on to the next one
             check(n, False, f"the case raised {type(e).__name__}: {e}")
-    print(f"remote hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip", flush=True)
+    for case, fault, what in RECORDS:
+        print(f"BOOTFAULT {case}: {fault} ({what})", flush=True)
+    print(f"remote hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip, "
+          f"{len(RECORDS)} boot faults", flush=True)
     return 0 if all(results) else 1
 
 
