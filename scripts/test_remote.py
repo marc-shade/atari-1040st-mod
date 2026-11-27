@@ -1216,12 +1216,90 @@ class BootFaultTest(unittest.TestCase):
         inst.fifo = fifo
         inst.p = FakeProc()
 
-        def send(line):
+        def no_reader(*a, **k):
             raise OSError(errno.ENXIO, "no reader")
-        inst.send = send
-        inst.quit()
+        with mock.patch.object(h.os, "open", no_reader):
+            inst.quit()
         self.assertTrue(calls and calls[0] == "terminate", calls)
         self.assertFalse(os.path.exists(fifo))
+
+    def quit_rig(self, write_exc=None, close_exc=None):
+        """-> (harness, Hatari instance without a process, log of calls, fifo path); os.open/write/close are faked."""
+        h = load_hatari_harness()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fifo = os.path.join(tmp.name, "fifo")
+        open(fifo, "w").close()
+        calls = []
+
+        class FakeProc:
+            dead = False
+
+            def poll(self):
+                return 0 if self.dead else None
+
+            def wait(self, timeout=None):
+                calls.append("wait")
+                if not self.dead and "terminate" not in calls and "kill" not in calls and write_exc is None \
+                        and close_exc is None:
+                    raise h.subprocess.TimeoutExpired("hatari", timeout)
+                self.dead = True
+
+            def terminate(self):
+                calls.append("terminate")
+
+            def kill(self):
+                calls.append("kill")
+                self.dead = True
+
+        inst = object.__new__(h.Hatari)
+        inst.fifo = fifo
+        inst.p = FakeProc()
+
+        def fake_write(fd, data):
+            calls.append("write")
+            if write_exc:
+                raise write_exc
+            return len(data)
+
+        def fake_close(fd):
+            calls.append("close")
+            if close_exc:
+                raise close_exc
+        self.addCleanup(mock.patch.stopall)
+        return h, inst, calls, fifo, fake_write, fake_close
+
+    def test_quit_with_a_failed_write_terminates_closes_and_removes_the_fifo(self):
+        import errno
+        h, inst, calls, fifo, fw, fc = self.quit_rig(write_exc=OSError(errno.EPIPE, "broken"))
+        with mock.patch.object(h.os, "open", lambda *a, **k: 77), mock.patch.object(h.os, "write", fw), \
+                mock.patch.object(h.os, "close", fc):
+            inst.quit()
+        self.assertIn("terminate", calls)
+        self.assertIn("close", calls)
+        self.assertFalse(os.path.exists(fifo))
+
+    def test_quit_propagates_a_close_error_after_the_process_is_ended(self):
+        import errno
+        h, inst, calls, fifo, fw, fc = self.quit_rig(close_exc=OSError(errno.EIO, "close failed"))
+        with mock.patch.object(h.os, "open", lambda *a, **k: 77), mock.patch.object(h.os, "write", fw), \
+                mock.patch.object(h.os, "close", fc):
+            with self.assertRaises(OSError) as cm:
+                inst.quit()
+        self.assertEqual(cm.exception.errno, errno.EIO)
+        self.assertNotIn("terminate", calls)
+        self.assertIn("wait", calls)
+        self.assertFalse(os.path.exists(fifo))
+
+    def test_send_closes_the_descriptor_when_the_write_fails(self):
+        import errno
+        h, inst, calls, fifo, fw, fc = self.quit_rig(write_exc=OSError(errno.EPIPE, "broken"))
+        with mock.patch.object(h.os, "open", lambda *a, **k: 77), mock.patch.object(h.os, "write", fw), \
+                mock.patch.object(h.os, "close", fc):
+            with self.assertRaises(OSError) as cm:
+                inst.send("x")
+        self.assertEqual(cm.exception.errno, errno.EPIPE)
+        self.assertIn("close", calls)
 
     def test_give_up_archives_and_reports_even_when_shutdown_raises(self):
         h = load_hatari_harness()

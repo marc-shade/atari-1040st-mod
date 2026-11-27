@@ -160,26 +160,55 @@ class Hatari:
 
     def send(self, line):
         fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
-        os.write(fd, (line + "\n").encode())
+        try:
+            os.write(fd, (line + "\n").encode())
+        except BaseException:
+            with contextlib.suppress(OSError):    # the write's error is the one that matters
+                os.close(fd)
+            raise
         os.close(fd)
+
+    def deliver(self, line):
+        """send(), but False when the line could not be delivered (the FIFO cannot be opened or written); an error
+        from closing the descriptor after a successful write propagates."""
+        try:
+            fd = os.open(self.fifo, os.O_WRONLY | os.O_NONBLOCK)
+        except OSError:
+            return False
+        try:
+            os.write(fd, (line + "\n").encode())
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            return False
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+            raise
+        os.close(fd)
+        return True
 
     def key(self, k):
         time.sleep(0.5)
         self.send(f"hatari-event keypress {k}")
 
     def quit(self):
-        if self.p.poll() is None and os.path.exists(self.fifo):
-            try:
-                self.send("hatari-shortcut quit")
-            except OSError:                       # no reader on the FIFO (Hatari already closing) or FIFO gone
-                self.p.terminate()
+        """Ask Hatari to quit; end the process and remove the FIFO on every path. A shortcut that cannot be delivered
+        terminates the process; any other error propagates after the wait, kill-on-timeout and FIFO removal."""
         try:
-            self.p.wait(20)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
-        if os.path.exists(self.fifo):
-            os.unlink(self.fifo)
+            if self.p.poll() is None and os.path.exists(self.fifo):
+                if not self.deliver("hatari-shortcut quit"):
+                    self.p.terminate()
+        finally:
+            try:
+                try:
+                    self.p.wait(20)
+                except subprocess.TimeoutExpired:
+                    self.p.kill()
+                    self.p.wait()
+            finally:
+                if os.path.exists(self.fifo):
+                    os.unlink(self.fifo)
 
 
 def emutos_args(drives, auto):
