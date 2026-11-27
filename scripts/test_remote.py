@@ -1126,7 +1126,11 @@ class BootFaultTest(unittest.TestCase):
         self.assertEqual(len(boots), 1)
         self.assertIn("never looked", why)
         self.assertEqual(h.RECORDS, [])
-        self.assertFalse(os.path.exists(os.path.join(work, "hatari.log.boot1")))
+        self.assertIn("evidence kept as *.boot1", why)
+        self.assertEqual(self.read(work, "trace.txt.boot1"), self.NO_ACC)
+        self.assertEqual(self.read(work, "hatari.out.boot1"), "out0")
+        self.assertEqual(self.read(work, "hatari.log.boot1"), "INFO : fine\n")
+        self.assertFalse(os.path.exists(os.path.join(work, "trace.txt")))
 
     def test_second_retry_in_one_folder_keeps_both_sets_of_evidence(self):
         h, work, boots, seen_rd, (hat, d, why) = self.run_boot(
@@ -1149,7 +1153,36 @@ class BootFaultTest(unittest.TestCase):
         self.assertIn("never looked", why)
         self.assertEqual(h.RECORDS, [("case-x", "Bus Error reading at address $fa54b200, PC=$fc583a",
                                       "after REMOTE.ACC was loaded, not retried")])
-        self.assertFalse(os.path.exists(os.path.join(work, "hatari.log.boot1")))
+        self.assertIn("evidence kept as *.boot1", why)
+        self.assertEqual(self.read(work, "trace.txt.boot1"), self.ACC)
+        self.assertEqual(self.read(work, "hatari.log.boot1"), FAULT_WARN + "\n")
+        self.assertFalse(os.path.exists(os.path.join(work, "hatari.log")))
+
+    def test_failed_retry_leaves_both_evidence_sets_and_the_plain_names_free(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot(
+            [(True, False, self.NO_ACC), (True, False, "second trace")])
+        self.assertEqual(len(boots), 2)
+        self.assertIn("never looked", why)
+        self.assertIn("evidence kept as *.boot2", why)
+        self.assertEqual(self.read(work, "trace.txt.boot1"), self.NO_ACC)
+        self.assertEqual(self.read(work, "trace.txt.boot2"), "second trace")
+        self.assertEqual(self.read(work, "hatari.out.boot2"), "out1")
+        for name in ("hatari.log", "trace.txt", "hatari.out"):
+            self.assertFalse(os.path.exists(os.path.join(work, name)), name)
+        self.assertEqual([r[2] for r in h.RECORDS], ["retried", "retry boot failed"])
+
+    def test_a_successful_boot_keeps_the_plain_names(self):
+        h, work, boots, seen_rd, (hat, d, why) = self.run_boot([(False, True, "t0")])
+        self.assertIsNone(why)
+        self.assertEqual(self.read(work, "trace.txt"), "t0")
+        self.assertFalse(os.path.exists(os.path.join(work, "trace.txt.boot1")))
+
+    def test_main_with_an_invalid_case_leaves_no_stale_records(self):
+        h = load_hatari_harness()
+        h.RECORDS.append(("hello", "Bus Error reading at address $1, PC=$2", "retried"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(h.main(["x", "no-such-case"]), 2)
+        self.assertEqual(h.RECORDS, [])
 
     def test_main_starts_each_invocation_with_no_records(self):
         h = load_hatari_harness()

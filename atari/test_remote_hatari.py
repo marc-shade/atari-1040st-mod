@@ -380,6 +380,14 @@ def keep_boot_evidence(work):
         src = os.path.join(work, name)
         if os.path.exists(src):
             os.replace(src, f"{src}.boot{n}")
+    return n
+
+
+def give_up(h, work, why):
+    """Stop the failed boot's Hatari, keep its files under the next unused .boot<N> and name them in the error."""
+    h.quit()
+    n = keep_boot_evidence(work)
+    return f"{why}; evidence kept as *.boot{n}"
 
 
 def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
@@ -391,27 +399,30 @@ def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
     a fault is redone once with the same floppy image and rd_files, but only when the accessory cannot be the cause:
     its trace shows no load of REMOTE.ACC (Pexec(3, "REMOTE.ACC"). If REMOTE.ACC was loaded and the boot still
     never polled there is no retry: the error is returned and the fault is recorded as "after REMOTE.ACC was
-    loaded, not retried". The failed boot's files are kept as *.boot<N>, never overwritten.
+    loaded, not retried". Every boot given up on has its files kept as *.boot<N> (next unused N, never overwritten),
+    and the returned error names the suffix; a successful boot keeps the plain names.
     -> (Hatari, D: host path, None) or (Hatari, D: host path, what went wrong)."""
     img = make_floppy(work, tools, extra)
     case = os.path.basename(work.rstrip(os.sep))
     h, d, why = boot_remote_once(work, tools, rd_files, img, rom)
     faults = read_log_faults(work)
-    if not faults:
-        return h, d, why
     if why is None:
-        RECORDS.append((case, faults[0], "restarted itself"))
+        if faults:
+            RECORDS.append((case, faults[0], "restarted itself"))
         return h, d, why
+    if not faults:
+        return h, d, give_up(h, work, why)
     if trace_has(os.path.join(work, "trace.txt"), b'Pexec(3, "REMOTE.ACC"'):
         RECORDS.append((case, faults[0], "after REMOTE.ACC was loaded, not retried"))
-        return h, d, why
+        return h, d, give_up(h, work, why)
     RECORDS.append((case, faults[0], "retried"))
-    h.quit()
-    keep_boot_evidence(work)
+    give_up(h, work, why)
     h, d, why = boot_remote_once(work, tools, rd_files, img, rom)
     faults = read_log_faults(work)
     if faults:
         RECORDS.append((case, faults[0], "retry boot restarted itself" if why is None else "retry boot failed"))
+    if why is not None:
+        why = give_up(h, work, why)
     return h, d, why
 
 
@@ -1522,6 +1533,7 @@ ON_TOS100 = set(CASES) - {"check", "check-bad", "tos104"}
 
 
 def main(argv):
+    RECORDS.clear()
     args = list(argv[1:])
     home = os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
     work = os.path.join(home, "build", "remote-test")
@@ -1549,7 +1561,6 @@ def main(argv):
                              if not os.path.isfile(path)]
     results = []
     skipped = 0
-    RECORDS.clear()
 
     def check(name, ok, detail):
         results.append(ok)
