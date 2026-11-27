@@ -1184,6 +1184,64 @@ class BootFaultTest(unittest.TestCase):
             self.assertEqual(h.main(["x", "no-such-case"]), 2)
         self.assertEqual(h.RECORDS, [])
 
+    def test_hatari_quit_survives_an_undeliverable_shortcut(self):
+        import errno
+        h = load_hatari_harness()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fifo = os.path.join(tmp.name, "fifo")
+        open(fifo, "w").close()
+        calls = []
+
+        class FakeProc:
+            def __init__(self):
+                self.dead = False
+
+            def poll(self):
+                return 0 if self.dead else None
+
+            def wait(self, timeout=None):
+                if not self.dead and not calls:
+                    raise h.subprocess.TimeoutExpired("hatari", timeout)
+                self.dead = True
+
+            def terminate(self):
+                calls.append("terminate")
+
+            def kill(self):
+                calls.append("kill")
+                self.dead = True
+
+        inst = object.__new__(h.Hatari)
+        inst.fifo = fifo
+        inst.p = FakeProc()
+
+        def send(line):
+            raise OSError(errno.ENXIO, "no reader")
+        inst.send = send
+        inst.quit()
+        self.assertTrue(calls and calls[0] == "terminate", calls)
+        self.assertFalse(os.path.exists(fifo))
+
+    def test_give_up_archives_and_reports_even_when_shutdown_raises(self):
+        h = load_hatari_harness()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        for name in ("hatari.log", "trace.txt", "hatari.out"):
+            with open(os.path.join(tmp.name, name), "w") as f:
+                f.write(name)
+
+        class Bad:
+            def quit(self):
+                raise RuntimeError("stuck")
+        text = h.give_up(Bad(), tmp.name, "never looked")
+        self.assertIn("never looked", text)
+        self.assertIn("evidence kept as *.boot1", text)
+        self.assertIn("Hatari shutdown: stuck", text)
+        for name in ("hatari.log", "trace.txt", "hatari.out"):
+            self.assertTrue(os.path.exists(os.path.join(tmp.name, name + ".boot1")))
+            self.assertFalse(os.path.exists(os.path.join(tmp.name, name)))
+
     def test_main_starts_each_invocation_with_no_records(self):
         h = load_hatari_harness()
         h.RECORDS.append(("hello", "Bus Error reading at address $1, PC=$2", "retried"))

@@ -169,7 +169,10 @@ class Hatari:
 
     def quit(self):
         if self.p.poll() is None and os.path.exists(self.fifo):
-            self.send("hatari-shortcut quit")
+            try:
+                self.send("hatari-shortcut quit")
+            except OSError:                       # no reader on the FIFO (Hatari already closing) or FIFO gone
+                self.p.terminate()
         try:
             self.p.wait(20)
         except subprocess.TimeoutExpired:
@@ -385,9 +388,13 @@ def keep_boot_evidence(work):
 
 def give_up(h, work, why):
     """Stop the failed boot's Hatari, keep its files under the next unused .boot<N> and name them in the error."""
-    h.quit()
+    problem = ""
+    try:
+        h.quit()
+    except Exception as e:                        # the evidence is archived and the error reported whatever this did
+        problem = f"; Hatari shutdown: {e}"
     n = keep_boot_evidence(work)
-    return f"{why}; evidence kept as *.boot{n}"
+    return f"{why}; evidence kept as *.boot{n}{problem}"
 
 
 def boot_remote(work, tools, rd_files=None, extra=(), rom=None):
