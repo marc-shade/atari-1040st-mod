@@ -9,6 +9,7 @@ import type { Register } from 'claude-code'
 import { ACTIONS, GROUPS, act, command, findSpec, helpText } from './actions'
 import type { Input } from './actions'
 import { cartStatus, imageShelf, libStatus, menuRun, summary, usbProbe } from './domain'
+import { emuSessionEnd, reconcile, terminalPictures } from './emu'
 import { drawPane } from './pane'
 import { COMMAND, PANE, TITLE, TOOL, quietLog, settle } from './state'
 
@@ -25,7 +26,9 @@ const TOOL_DESCRIPTION =
   'st2msa, compare), menu_* (show, add, set, rm, wait, push, pull), studio_build, studio_start, lib_* (status, titles, programs, verify), ' +
   'probe_* (run, list, show, diff, import, pull: STPROBE, what the ST reports about itself, stored on this host), ' +
   'rc_* (status, shot, key, tap, type, move, click, dclick, drag, batch: ST computer use through REMOTE.ACC; shot returns a PNG path for Read), ' +
-  'midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
+  'emu_* (status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells: Hatari on this host, ' +
+  'an emulated ST shown live in the pane\'s Emulator view and driven like rc_*; one at a time, no cartridge; emu_shot returns a PNG path for Read whose pixels are click coordinates; ' +
+  'stop ends it too), midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
   'cartridge setting or resets a device (st_run of STWRITE and probe_run with rom included) refuses without confirm: true; pass it only when the user has asked for that exact action. ' +
@@ -45,7 +48,18 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   hidden: { type: 'boolean', description: 'fm_attr: set or clear the hidden attribute' },
   readonly: { type: 'boolean', description: 'fm_attr: set or clear the read-only attribute' },
   dry: { type: 'boolean', description: 'card_sync: only say what would be uploaded' },
-  image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a raw .ST on the card; an .MSA only from this host), on the card for fm_img*' },
+  image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a raw .ST on the card; an .MSA only from this host), on the card for fm_img*; emu_start / emu_insert: an .st or .msa on this host (a bare name is looked for in floppies/ under the data folder)' },
+  imageb: { type: 'string', description: 'emu_start: the image for drive B:' },
+  tos: { type: 'string', description: 'emu_start: 1.00 (the default), 1.04, or the path of a TOS ROM image on this host' },
+  mono: { type: 'boolean', description: 'emu_start: the mono monitor (640 x 400) instead of colour' },
+  mem: { type: 'number', description: 'emu_start: MB of RAM, 1 (the default), 2 or 4' },
+  floppy: { type: 'boolean', description: 'emu_start: boot from A: like a real ST (A:\\AUTO runs; no REMOTE.ACC, so no mouse verbs) instead of from C: with REMOTE.ACC' },
+  copy: { type: 'boolean', description: 'emu_start / emu_insert: mount working copies the ST may write, instead of the image write-protected' },
+  fps: { type: 'number', description: 'emu_start: pictures a second sent to the pane, 1 to 15 (default 10)' },
+  drive: { type: 'string', description: 'emu_insert / emu_eject: a (the default) or b' },
+  cold: { type: 'boolean', description: 'emu_reset: a cold reset (memory cleared, as at power on) instead of warm' },
+  display: { type: 'string', description: 'emu_display: auto (the default: the terminal decides), pixels (kitty, Ghostty) or cells (any terminal)' },
+  style: { type: 'string', description: 'emu_cells: braille (the default: sharp lines) or half (half blocks: smoother areas)' },
   inner: { type: 'string', description: 'a path inside an image' },
   other: { type: 'string', description: 'img_compare: the second image; probe_diff: the second report (default latest)' },
   folder: { type: 'string', description: 'fm_mkst / fm_fetch / fm_dbget: the folder on the card; img_shelf: a folder on this host' },
@@ -61,7 +75,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   rez: { type: 'string', description: 'st_res: low or med' },
   address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
   size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
-  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot: optional host PNG path' },
+  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot / emu_shot: optional host PNG path' },
   format: { type: 'boolean', description: 'st_write: format each track before writing it (9 or 10 sectors per track)' },
   noverify: { type: 'boolean', description: 'st_write / usb_write: skip the read-back of each track' },
   files: { type: 'array', items: { type: 'string' }, description: 'img_add: host files to copy onto the image' },
@@ -72,22 +86,22 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   category: { type: 'string', description: 'lib_verify: one category, such as SEQ' },
   title: { type: 'string', description: 'lib_programs / lib_verify: one title, as DIR or CAT/DIR' },
   filter: { type: 'string', description: 'lib_titles: a category, any | d20 | juno | other, mono, shareware, part of a title, or all' },
-  view: { type: 'string', description: 'view: studio, floppies, card, library or rig' },
+  view: { type: 'string', description: 'view: studio, floppies, card, library, rig or emulator' },
   level: { type: 'number', description: 'probe_run: 1 (ROM, OS, memory, vectors, speed, video, ports, drives, MIDI) or 2 (the default: also guarded hardware reads, the CPU type, drive A:\'s boot sector)' },
   screenshot: { type: 'boolean', description: 'probe_run: also keep the ST\'s screen as a PNG beside the report' },
   rom: { type: 'boolean', description: 'probe_run: probe the ROM TOS that is running instead of starting EmuTOS: no file on the card, no screenshot, and STPROBE restarts the ST when it is done' },
   report: { type: 'string', description: 'probe_show / probe_diff: a stored report: latest, -2, a source name such as hatari-tos100, a stored name, or a file' },
   all: { type: 'boolean', description: 'probe_diff: also compare timers, clocks and measured rates' },
   source: { type: 'string', description: 'probe_import / probe_pull: the name the report is stored under, such as studio or hatari-tos100' },
-  x: { type: 'integer', description: 'rc_move / click / dclick / drag: horizontal pixel coordinate from the rc_shot PNG, at least 0' },
-  y: { type: 'integer', description: 'rc_move / click / dclick / drag: vertical pixel coordinate from the rc_shot PNG, at least 0' },
-  x2: { type: 'integer', description: 'rc_drag: destination horizontal pixel coordinate, at least 0' },
-  y2: { type: 'integer', description: 'rc_drag: destination vertical pixel coordinate, at least 0' },
-  text: { type: 'string', description: 'rc_type: non-empty text to type' },
-  scancode: { type: 'string', description: 'rc_key / rc_tap: Atari key scancode, one or two hex digits' },
-  edge: { type: 'string', description: 'rc_key: down (press) or up (release)' },
-  mods: { type: 'string', description: 'rc_tap: optional modifier letters s (Shift), c (Control), a (Alternate), e.g. sc' },
-  button: { type: 'string', description: 'rc_click: left (default) or right' },
+  x: { type: 'integer', description: 'rc_* / emu_* move, click, dclick, drag: horizontal pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
+  y: { type: 'integer', description: 'rc_* / emu_* move, click, dclick, drag: vertical pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
+  x2: { type: 'integer', description: 'rc_drag / emu_drag: destination horizontal pixel coordinate, at least 0' },
+  y2: { type: 'integer', description: 'rc_drag / emu_drag: destination vertical pixel coordinate, at least 0' },
+  text: { type: 'string', description: 'rc_type / emu_type: non-empty text to type' },
+  scancode: { type: 'string', description: 'rc_key / rc_tap / emu_key / emu_tap: Atari key scancode, one or two hex digits' },
+  edge: { type: 'string', description: 'rc_key / emu_key: down (press) or up (release)' },
+  mods: { type: 'string', description: 'rc_tap / emu_tap: optional modifier letters s (Shift), c (Control), a (Alternate), e.g. sc' },
+  button: { type: 'string', description: 'rc_click / emu_click: left (default) or right' },
   commands: { type: 'array', items: { type: 'string' }, description: 'rc_batch: one or more raw protocol commands, one non-empty line per string' },
   group: { type: 'string', description: `help: one of ${GROUPS.map(g => g.key).join(', ')}` },
 }
@@ -99,8 +113,8 @@ export const register: Register = (on, options) => {
     await settle($, options)
     await $.command.register({
       name: COMMAND,
-      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, floppies (drive A:, USB, images), the STUDIO menu and the music library',
-      argumentHint: 'status | cart | card | fm | st | probe | rc | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
+      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, an emulated ST (Hatari), floppies (drive A:, USB, images), the STUDIO menu and the music library',
+      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,
@@ -109,6 +123,9 @@ export const register: Register = (on, options) => {
       isDeferred: false,
     })
     const started = await next(e)
+    // which picture this terminal takes, read once; an atom an earlier copy of the mod left running is stopped
+    void terminalPictures($).catch(err => quietLog($, `emulator terminal: ${String(err)}`))
+    await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
     // Fire and forget: the pane waits undrawn on a narrow terminal; these fill it. Each can outlive the session
     // (a test's teardown, a reload); a late failure goes to the debug log.
     void $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))
@@ -123,6 +140,7 @@ export const register: Register = (on, options) => {
   // The matchers are literals so the engine's scan can read them: COMMAND, the tool's full name, PANE.
   on('command.run', { command: 'atari' }, async ($, e) => {
     await settle($, options)
+    await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
     const text = await command($, e.args).catch(err => `/atari failed: ${String(err)}`)
     if (text !== undefined) return { text }
     await $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))
@@ -131,11 +149,18 @@ export const register: Register = (on, options) => {
 
   on('tool.call', { tool: 'mcp__atari-1040st__atari' }, async ($, e) => {
     await settle($, options)
+    await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
     const input = e as unknown as Input
     const sp = findSpec(String(input.action ?? ''))
     // The engine wants text (or content blocks) back from a plugin tool, not an object.
     if (!sp) return { result: `unknown action "${String(input.action)}".\n\n${helpText()}` }
     return { result: await act($, sp, input).catch(err => `${String(input.action)} failed: ${String(err)}`) }
+  })
+
+  // The emulator child outlives turns, not the session: ask serve to end (it takes Hatari with it), then end the child.
+  on('session.end', async ($, e, next) => {
+    await emuSessionEnd($).catch(err => quietLog($, `emulator at session end: ${String(err)}`))
+    return next(e)
   })
 
   on('ui.render', { component: 'Pane', requestId: 'atari-1040st' }, async ($, e) => {

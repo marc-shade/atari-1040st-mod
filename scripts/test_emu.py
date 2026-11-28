@@ -1,0 +1,1097 @@
+"""Tests of scripts/emu.py without Hatari: .neo decoding, the cell pictures, fifo lines, arguments and exit codes, the
+ROM lookup, the run folder, and `emu.py serve` against a fake Hatari (a small Python script that reads the command
+fifo and answers screenshot requests like Hatari 2.6.1 does)."""
+import base64
+import contextlib
+import io
+import json
+import os
+import random
+import shutil
+import signal
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import emu  # noqa: E402
+import stprobe  # noqa: E402
+
+GREEN, BLACK, WHITE, RED = 0x00FF00, 0x000000, 0xFFFFFF, 0xFF0000
+REAL_TOS100 = "/data/retro/roms/tos100-own-1040st-20261025.img"
+
+
+def run_main(*args, env=None):
+    """emu.main(['emu.py', *args]) -> (exit code, [events])"""
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), _env(env or {}):
+        code = emu.main(["emu.py", *args])
+    return code, [json.loads(x) for x in out.getvalue().splitlines() if x.strip()]
+
+
+@contextlib.contextmanager
+def _env(values):
+    old = {k: os.environ.get(k) for k in values}
+    os.environ.update({k: v for k, v in values.items() if v is not None})
+    for k, v in values.items():
+        if v is None:
+            os.environ.pop(k, None)
+    try:
+        yield
+    finally:
+        for k, v in old.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def neo(rez, pal, scr):
+    head = bytearray(128)
+    head[2:4] = rez.to_bytes(2, "big")
+    head[4:36] = struct.pack(">16H", *pal)
+    return bytes(head) + bytes(scr)
+
+
+def png_rgb(png):
+    """an 8-bit RGB PNG from stprobe._png (filter 0 everywhere) -> raw RGB bytes"""
+    pos, idat, w = 8, b"", None
+    while pos < len(png):
+        n = int.from_bytes(png[pos:pos + 4], "big")
+        kind, data = png[pos + 4:pos + 8], png[pos + 8:pos + 8 + n]
+        if kind == b"IHDR":
+            w = int.from_bytes(data[:4], "big")
+        elif kind == b"IDAT":
+            idat += data
+        pos += 12 + n
+    raw = zlib.decompress(idat)
+    line = 1 + 3 * w
+    return b"".join(raw[i + 1:i + line] for i in range(0, len(raw), line))
+
+
+class DecodeTest(unittest.TestCase):
+    def test_low_known_pixels(self):
+        scr = bytearray(32000)
+        scr[0] |= 0x80          # (0, 0): plane 0 and plane 2 -> index 5
+        scr[4] |= 0x80
+        for p in range(4):      # (17, 1): every plane -> index 15; row 1 at 160, group 1 at +8, bit 14
+            scr[160 + 8 + 2 * p] |= 0x40
+        pal = [0x777] + [0] * 15
+        pal[5], pal[15] = 0x700, 0x070
+        s = emu.decode_neo(neo(0, pal, scr))
+        self.assertEqual((s.rez, s.w, s.h), (0, 320, 200))
+        self.assertEqual(s.idx[0], 5)
+        self.assertEqual(s.idx[320 + 17], 15)
+        self.assertEqual(sum(1 for v in s.idx if v), 2)
+        rgb = emu.screen_rgb(s)
+        self.assertEqual(len(rgb), 320 * 200 * 3)
+        self.assertEqual(rgb[0:3], b"\xff\x00\x00")
+        self.assertEqual(rgb[3:6], b"\xff\xff\xff")
+        o = (320 + 17) * 3
+        self.assertEqual(rgb[o:o + 3], b"\x00\xff\x00")
+
+    def test_medium_known_pixel(self):
+        scr = bytearray(32000)
+        o = 199 * 160 + 156     # (639, 199): group 39, bit 0 of both planes -> index 3
+        scr[o + 1] |= 1
+        scr[o + 3] |= 1
+        pal = [0x777, 0x700, 0x070, 0x007] + [0] * 12
+        s = emu.decode_neo(neo(1, pal, scr))
+        self.assertEqual((s.rez, s.w, s.h), (1, 640, 200))
+        self.assertEqual(s.idx[199 * 640 + 639], 3)
+        self.assertEqual(sum(1 for v in s.idx if v), 1)
+        rgb = emu.screen_rgb(s)
+        self.assertEqual(rgb[-3:], b"\x00\x00\xff")
+
+    def test_high_polarity(self):
+        scr = bytearray(32000)
+        scr[0] = 0x80           # (0, 0) set
+        white0 = emu.screen_rgb(emu.decode_neo(neo(2, [0x777] + [0] * 15, scr)))
+        self.assertEqual(len(white0), 640 * 400 * 3)
+        self.assertEqual(white0[0:3], b"\x00\x00\x00")      # palette word 0 = 0x777: index 0 white, set bits black
+        self.assertEqual(white0[3:6], b"\xff\xff\xff")
+        black0 = emu.screen_rgb(emu.decode_neo(neo(2, [0x000] + [0] * 15, scr)))
+        self.assertEqual(black0[0:3], b"\xff\xff\xff")
+        self.assertEqual(black0[3:6], b"\x00\x00\x00")
+
+    def test_matches_stprobe_for_every_resolution(self):
+        rnd = random.Random(7)
+        for rez in (0, 1, 2):
+            scr = bytes(rnd.getrandbits(8) for _ in range(32000))
+            pal = [rnd.getrandbits(12) & 0x777 for _ in range(16)]
+            pal[3] |= 0x808 if rez == 0 else 0          # one STE colour in low: 4-bit channels
+            data = neo(rez, pal, scr)
+            want = png_rgb(stprobe.degas_to_png(data[2:36] + data[128:], native=True))
+            self.assertEqual(emu.screen_rgb(emu.decode_neo(data)), want, f"resolution {rez}")
+
+    def test_refuses_wrong_size_and_resolution(self):
+        with self.assertRaises(ValueError):
+            emu.decode_neo(b"\0" * 32127)
+        with self.assertRaises(ValueError):
+            emu.decode_neo(neo(3, [0] * 16, bytes(32000)))
+
+
+def tiny(w, h, colors, rows):
+    """a Screen from rows of index strings"""
+    idx = bytes(int(c, 16) for r in rows for c in r)
+    assert len(idx) == w * h
+    return emu.Screen(0, w, h, idx, colors)
+
+
+def triplets(data):
+    return [struct.unpack("<III", data[i:i + 12]) for i in range(0, len(data), 12)]
+
+
+class CellsTest(unittest.TestCase):
+    def test_braille_exact(self):
+        colors = [GREEN, BLACK, WHITE, RED]
+        s = tiny(4, 8, colors, [
+            "1000",
+            "0000",
+            "0000",
+            "0100",
+            "1122",
+            "1022",
+            "0020",
+            "0300",
+        ])
+        # cell (1, 1) is x 2..3, y 4..7: white 2,2 / 2,2 / 2,0 / 0,0 -> white background, green dots
+        cells = triplets(emu.render_cells(s, 2, 2, "braille", {}))
+        self.assertEqual(cells, [
+            (0x2800 | 0x01 | 0x80, BLACK, GREEN),      # (0,0) and (1,3) black on green
+            (0x20, GREEN, GREEN),                      # one colour: a space
+            (0x2800 | 0x01 | 0x08 | 0x02 | 0x80, BLACK, GREEN),   # red at (1,7) is nearer black than green
+            (0x2800 | 0x20 | 0x40 | 0x80, GREEN, WHITE),
+        ])
+
+    def test_braille_samples_thin_lines(self):
+        """a one-pixel line survives scaling 8 pixels per dot down: a dot lights when any of its samples is ink"""
+        rows = ["0" * 16] * 32
+        rows = [r for r in rows]
+        rows[13] = "1" * 16
+        s = tiny(16, 32, [WHITE, BLACK], rows)
+        cells = triplets(emu.render_cells(s, 2, 2, "braille", {}))
+        self.assertTrue(all(c[0] != 0x20 for c in cells[:2]), cells)      # the line is in the first cell row
+        self.assertTrue(all(c[0] == 0x20 for c in cells[2:]), cells)
+
+    def test_half_exact(self):
+        colors = [GREEN, BLACK, WHITE, RED]
+        s = tiny(2, 4, colors, ["12", "30", "00", "21"])
+        cells = triplets(emu.render_cells(s, 2, 2, "half", {}))
+        self.assertEqual(cells, [(0x2580, BLACK, RED), (0x2580, WHITE, GREEN),
+                                 (0x2580, GREEN, WHITE), (0x2580, GREEN, BLACK)])
+
+    def test_half_area_average(self):
+        s = tiny(4, 4, [BLACK, WHITE], ["0111", "1111", "0000", "0000"])
+        cells = triplets(emu.render_cells(s, 2, 1, "half", {}))
+        self.assertEqual(cells, [(0x2580, 0xBFBFBF, BLACK), (0x2580, WHITE, BLACK)])
+
+    def test_pairs_bounded(self):
+        colors = [((i * 37) % 256) << 16 | ((i * 91) % 256) << 8 | ((i * 53) % 256) for i in range(256)]
+        rnd = random.Random(3)
+        rows = ["".join("%02x" % rnd.randrange(256) for _ in range(64)) for _ in range(64)]
+        idx = b"".join(bytes.fromhex(r) for r in rows)
+        s = emu.Screen(0, 64, 64, idx, colors)
+        raw = triplets(emu.render_cells(s, 64, 32, "half", {}, max_pairs=10 ** 9))
+        self.assertGreater(len({c[1:] for c in raw}), 1024)          # the picture needs bounding
+        cells = triplets(emu.render_cells(s, 64, 32, "half", {}))
+        self.assertEqual(len(cells), 64 * 32)
+        self.assertLessEqual(len({c[1:] for c in cells}), 1024)
+
+    def test_sizes_for_every_resolution(self):
+        for rez in (0, 1, 2):
+            s = emu.decode_neo(neo(rez, [0x777] + [0x123] * 15, bytes(range(256)) * 125))
+            for style in ("braille", "half"):
+                data = emu.render_cells(s, 80, 30, style, {})
+                self.assertEqual(len(data), 80 * 30 * 12)
+
+    def test_cache_follows_palette(self):
+        cache = {}
+        a = emu.Screen(0, 2, 4, bytes(8), [GREEN])
+        b = emu.Screen(0, 2, 4, bytes(8), [RED])
+        self.assertEqual(triplets(emu.render_cells(a, 1, 1, "braille", cache)), [(0x20, GREEN, GREEN)])
+        self.assertEqual(triplets(emu.render_cells(b, 1, 1, "braille", cache)), [(0x20, RED, RED)])
+
+
+class FifoLinesTest(unittest.TestCase):
+    def test_scancodes_are_hex(self):
+        self.assertEqual(emu.key_group(0x02, "d"), ["hatari-event keydown 0x02"])
+        self.assertEqual(emu.key_group(0x1E, "u"), ["hatari-event keyup 0x1e"])
+
+    def test_tap_chord(self):
+        self.assertEqual(emu.tap_group(0x10, "as"), [
+            "hatari-event keydown 0x2a", "hatari-event keydown 0x38",
+            "hatari-event keypress 0x10",
+            "hatari-event keyup 0x38", "hatari-event keyup 0x2a"])
+        self.assertEqual(emu.tap_group(0x39, ""), ["hatari-event keypress 0x39"])
+
+    def test_type_plan_us(self):
+        groups = emu.type_groups("aA;\n", emu.US_KEYMAP)
+        self.assertEqual(groups, [
+            ["hatari-event keypress 0x1e"],
+            ["hatari-event keydown 0x2a", "hatari-event keypress 0x1e", "hatari-event keyup 0x2a"],
+            ["hatari-event keypress 0x27"],
+            ["hatari-event keypress 0x1c"]])
+
+    def test_type_plan_machine_table(self):
+        table = {"\n": [0x1C, ""], "z": [0x15, ""], "Z": [0x15, "s"]}           # a German layout's z
+        self.assertEqual(emu.type_groups("zZ", table), [
+            ["hatari-event keypress 0x15"],
+            ["hatari-event keydown 0x2a", "hatari-event keypress 0x15", "hatari-event keyup 0x2a"]])
+
+    def test_type_refuses_unknown_character(self):
+        with self.assertRaisesRegex(ValueError, "'€'"):
+            emu.type_groups("a€", emu.US_KEYMAP)
+
+    def test_line_check(self):
+        self.assertTrue(emu.KEY_LINE.fullmatch("hatari-event keypress 0x1e"))
+        self.assertFalse(emu.KEY_LINE.fullmatch("hatari-shortcut quit"))
+        self.assertFalse(emu.KEY_LINE.fullmatch("hatari-event keypress 2"))
+
+    def test_pacing(self):
+        # Hatari 2.6.1 drops some fifo writes that come closer than a frame (measured: 8 % at 20 ms, none at 40 ms)
+        self.assertEqual(emu.FIFO_GAP_S, 0.04)
+        self.assertEqual(emu.KEY_PACE_S, emu.FIFO_GAP_S)
+
+
+class ArgsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-args-")
+        self.env = {"ATARI_HOME": self.tmp, "ATARI_EMU_FRAMES": os.path.join(self.tmp, "frames")}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_usage(self):
+        self.assertEqual(run_main(env=self.env)[0], 4)
+        code, ev = run_main("bogus", env=self.env)
+        self.assertEqual(code, 4)
+
+    def test_bad_verb_arguments(self):
+        for args in (("key", "zz", "d"), ("key", "1e"), ("key", "1e", "x"), ("tap", "123"), ("tap", "1e", "--mods", "x"),
+                     ("view", "--cols", "19"), ("view", "--rows", "129"), ("view", "--style", "ascii"),
+                     ("move", "1"), ("click", "1", "2", "--button", "middle"), ("drag", "1", "2", "3"),
+                     ("insert",), ("eject", "--drive", "c"), ("reset", "--hot"), ("type",),
+                     ("serve", "--fps", "0"), ("serve", "--fps", "16"), ("serve", "--mem", "3"),
+                     ("serve", "--monitor", "tv"), ("serve", "--boot", "floppy"), ("serve", "--style", "x"),
+                     ("serve", "--cols", "300"), ("serve", "--frobnicate")):
+            code, ev = run_main(*args, env=self.env)
+            self.assertEqual(code, 4, args)
+            self.assertEqual(ev[-1]["ev"], "error", args)
+
+    def test_not_running(self):
+        img = os.path.join(self.tmp, "x.st")
+        with open(img, "wb") as f:
+            f.write(bytes(737280))
+        for args in (("key", "1e", "d"), ("tap", "1e"), ("type", "hi"), ("move", "1", "2"), ("shot",),
+                     ("insert", img), ("eject",), ("reset",), ("view", "--cols", "40"), ("stop",)):
+            code, ev = run_main(*args, env=self.env)
+            self.assertEqual(code, 2, args)
+            self.assertIn("no emulator is running", ev[-1]["error"], args)
+        code, ev = run_main("status", env=self.env)
+        self.assertEqual((code, ev[-1]["ev"], ev[-1]["running"]), (0, "emu_status", False))
+
+    def test_unknown_image_type(self):
+        p = os.path.join(self.tmp, "x.txt")
+        open(p, "w").write("x")
+        code, ev = run_main("serve", "--image", p, env=self.env)
+        self.assertEqual(code, 4)
+        self.assertIn(".st", ev[-1]["error"])
+
+
+def write_rom(path, version):
+    data = bytearray(196608)
+    data[2:4] = version.to_bytes(2, "big")
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+class RomTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-rom-")
+        self.roms = os.path.join(self.tmp, "roms")
+        os.makedirs(self.roms)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_by_version_word_first_by_name(self):
+        write_rom(os.path.join(self.roms, "b.img"), 0x0100)
+        write_rom(os.path.join(self.roms, "a.img"), 0x0100)
+        write_rom(os.path.join(self.roms, "c.img"), 0x0104)
+        self.assertEqual(emu.find_rom("1.00", self.tmp)[:2], (os.path.join(self.roms, "a.img"), "1.00"))
+        self.assertEqual(emu.find_rom("1.04", self.tmp)[:2], (os.path.join(self.roms, "c.img"), "1.04"))
+
+    @unittest.skipUnless(os.path.isfile(REAL_TOS100), "Marc's TOS 1.00 dump is not on this host")
+    def test_prefers_marcs_tos100(self):
+        write_rom(os.path.join(self.roms, "a.img"), 0x0100)
+        shutil.copy(REAL_TOS100, os.path.join(self.roms, "z.img"))
+        path, version, crc = emu.find_rom("1.00", self.tmp)
+        self.assertEqual((path, version, crc), (os.path.join(self.roms, "z.img"), "1.00", "d331af30"))
+
+    def test_path_and_missing(self):
+        p = os.path.join(self.tmp, "mine.rom")
+        write_rom(p, 0x0104)
+        self.assertEqual(emu.find_rom(p, self.tmp)[:2], (p, "1.04"))
+        with self.assertRaises(emu.EmuError) as e:
+            emu.find_rom("1.04", os.path.join(self.tmp, "nowhere"))
+        self.assertEqual(e.exception.code, 5)
+        self.assertIn("1.04", str(e.exception))
+        with self.assertRaises(emu.EmuError) as e:
+            emu.find_rom(os.path.join(self.tmp, "absent.img"), self.tmp)
+        self.assertEqual(e.exception.code, 5)
+
+
+class LayoutTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-layout-")
+        self.tools = os.path.join(self.tmp, "tools")
+        os.makedirs(self.tools)
+        with open(os.path.join(self.tools, "REMOTE.ACC"), "wb") as f:
+            f.write(b"ACC!")
+        self.img = os.path.join(self.tmp, "disk one.st")
+        with open(self.img, "wb") as f:
+            f.write(bytes(737280))
+
+    def tearDown(self):
+        for root, dirs, files in os.walk(self.tmp):
+            for n in files:
+                os.chmod(os.path.join(root, n), 0o600)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_hd(self):
+        run = os.path.join(self.tmp, "run")
+        o = {"boot": "hd", "acc": os.path.join(self.tools, "REMOTE.ACC"), "monitor": "color", "mem": 1,
+             "rom": "/r.img", "a": self.img, "b": None, "copy": False}
+        paths = emu.prepare_run(run, o)
+        self.assertEqual(stat.S_IMODE(os.stat(run).st_mode), 0o700)
+        self.assertEqual(open(os.path.join(run, "hd", "C", "REMOTE.ACC"), "rb").read(), b"ACC!")
+        self.assertEqual(open(os.path.join(run, "hd", "C", "DESKTOP.INF"), "rb").read(),
+                         open(os.path.join(HERE, "..", "atari", "emu_desk.inf"), "rb").read())
+        self.assertTrue(os.path.isdir(os.path.join(run, "hd", "D", "REMOTE")))
+        mount = paths["a_mounted"]
+        self.assertEqual(os.path.dirname(mount), run)
+        self.assertNotIn(" ", mount)
+        self.assertFalse(os.access(mount, os.W_OK))            # protected: a read-only copy, --protect-floppy auto
+        argv = emu.hatari_argv("/usr/bin/hatari", o, paths, run)
+        self.assertEqual(argv[argv.index("--harddrive") + 1], os.path.join(run, "hd"))
+        self.assertEqual(argv[argv.index("--disk-a") + 1], mount)
+        self.assertEqual(argv[argv.index("--protect-floppy") + 1], "auto")
+        self.assertEqual(argv[argv.index("--fast-boot") + 1], "off")
+        self.assertEqual(argv[argv.index("--fast-forward") + 1], "off")
+        self.assertEqual(argv[argv.index("--alert-level") + 1], "fatal")
+        self.assertEqual(argv[argv.index("--monitor") + 1], "rgb")
+        self.assertIn("--trace-file", argv)
+        self.assertNotIn("--disk-b", argv)
+
+    def test_hd_without_a_disk_gets_a_blank_one(self):
+        run = os.path.join(self.tmp, "run")
+        o = {"boot": "hd", "acc": os.path.join(self.tools, "REMOTE.ACC"), "monitor": "color", "mem": 1,
+             "rom": "/r.img", "a": None, "b": None, "copy": False}
+        paths = emu.prepare_run(run, o)
+        self.assertTrue(paths["a_blank"])
+        self.assertEqual(paths["a_mounted"], os.path.join(run, "a-blank.st"))
+        data = open(paths["a_mounted"], "rb").read()
+        self.assertEqual(len(data), 737280)
+        self.assertEqual(struct.unpack_from("<HBHBHHBHHHH", data, 11), (512, 2, 1, 2, 112, 1440, 0xF9, 5, 9, 2, 0))
+        self.assertEqual((data[512:515], data[512 * 6:512 * 6 + 3]), (b"\xf9\xff\xff", b"\xf9\xff\xff"))
+        self.assertNotEqual(sum(struct.unpack(">256H", data[:512])) & 0xFFFF, 0x1234)     # not a boot program
+        self.assertFalse(os.access(paths["a_mounted"], os.W_OK))
+        argv = emu.hatari_argv("/usr/bin/hatari", o, paths, run)
+        self.assertEqual(argv[argv.index("--disk-a") + 1], paths["a_mounted"])
+        emu.remove_ro_mounts(run)
+        self.assertFalse(os.path.exists(paths["a_mounted"]))
+
+    def test_hd_keeps_what_the_st_saved(self):
+        run = os.path.join(self.tmp, "run")
+        o = {"boot": "hd", "acc": os.path.join(self.tools, "REMOTE.ACC"), "monitor": "color", "mem": 1,
+             "rom": "/r.img", "a": None, "b": None, "copy": False}
+        emu.prepare_run(run, o)
+        c, d = os.path.join(run, "hd", "C"), os.path.join(run, "hd", "D")
+        # what the ST wrote through Hatari's GEMDOS drive in the first session, and the mailbox's leftovers
+        for path, data in ((os.path.join(c, "SONG.ARR"), b"song"), (os.path.join(d, "MYFILE.TXT"), b"mine"),
+                           (os.path.join(d, "WORK", "PART.SEQ"), b"part"), (os.path.join(c, "DESKTOP.INF"), b"saved"),
+                           (os.path.join(c, "REMOTE.ACC"), b"old"), (os.path.join(d, "REMOTE", "ACK.TXT"), b"ack"),
+                           (os.path.join(d, "REMOTE", "CMD.TXT"), b"cmd"), (os.path.join(d, "REMOTE", "SCREEN.PI"), b"pi")):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(data)
+        emu.prepare_run(run, o)
+        self.assertEqual(open(os.path.join(c, "SONG.ARR"), "rb").read(), b"song")
+        self.assertEqual(open(os.path.join(d, "MYFILE.TXT"), "rb").read(), b"mine")
+        self.assertEqual(open(os.path.join(d, "WORK", "PART.SEQ"), "rb").read(), b"part")
+        # REMOTE.ACC and DESKTOP.INF are written again; the mailbox starts empty
+        self.assertEqual(open(os.path.join(c, "REMOTE.ACC"), "rb").read(), b"ACC!")
+        self.assertEqual(open(os.path.join(c, "DESKTOP.INF"), "rb").read(),
+                         open(os.path.join(HERE, "..", "atari", "emu_desk.inf"), "rb").read())
+        self.assertEqual(os.listdir(os.path.join(d, "REMOTE")), [])
+        # a floppy boot leaves C: and D: alone too
+        emu.prepare_run(run, {**o, "boot": "floppy", "acc": None, "a": self.img})
+        self.assertEqual(open(os.path.join(c, "SONG.ARR"), "rb").read(), b"song")
+
+    def test_copy_mount_never_loses_a_working_copy(self):
+        run = os.path.join(self.tmp, "run")
+        os.makedirs(run, mode=0o700)
+        other = os.path.join(self.tmp, "other.st")
+        with open(other, "wb") as f:
+            f.write(b"\x01" * 737280)
+        mount, kept = emu.mount_image(run, "a", self.img, True)
+        self.assertEqual((os.path.basename(mount), kept), ("a-copy.st", []))
+        with open(mount, "r+b") as f:
+            f.write(b"SAVED WORK")
+        # the working copy itself, mounted again with --copy: used as it is
+        again, kept = emu.mount_image(run, "a", mount, True)
+        self.assertEqual((again, kept), (mount, []))
+        self.assertEqual(open(mount, "rb").read(10), b"SAVED WORK")
+        self.assertTrue(os.access(mount, os.W_OK))
+        # another image with --copy: the earlier working copy is kept under a new name, never overwritten
+        mount2, kept = emu.mount_image(run, "a", other, True)
+        self.assertEqual(mount2, mount)
+        self.assertEqual(open(mount2, "rb").read(10), b"\x01" * 10)
+        self.assertEqual(len(kept), 1)
+        self.assertRegex(os.path.basename(kept[0]), r"^a-copy-\d{8}T\d{6}Z(-\d+)?\.st$")
+        self.assertEqual(open(kept[0], "rb").read(10), b"SAVED WORK")
+        with open(mount2, "r+b") as f:
+            f.write(b"MORE WORK!")
+        _, kept2 = emu.mount_image(run, "a", self.img, True)          # the same second: another name
+        self.assertEqual(len(kept2), 1)
+        self.assertNotEqual(kept2[0], kept[0])
+        self.assertEqual(open(kept[0], "rb").read(10), b"SAVED WORK")
+        self.assertEqual(open(kept2[0], "rb").read(10), b"MORE WORK!")
+        # a protected mount leaves the working copy alone
+        ro, kept = emu.mount_image(run, "a", other, False)
+        self.assertEqual((os.path.basename(ro), kept), ("a-ro.st", []))
+        self.assertTrue(os.path.exists(mount))
+        # a copy that fails leaves the drive's working copy and the folder as they were
+        before = sorted(os.listdir(run))
+        real = shutil.copyfile
+
+        def broken(src, dst, **kw):
+            with open(dst, "wb") as f:
+                f.write(b"half")
+            raise OSError(28, "No space left on device")
+        shutil.copyfile = broken
+        try:
+            with self.assertRaises(OSError):
+                emu.mount_image(run, "a", other, True)
+        finally:
+            shutil.copyfile = real
+        self.assertEqual(sorted(os.listdir(run)), before)
+        self.assertEqual(open(mount, "rb").read(10), bytes(10))
+
+    def test_floppy_copy(self):
+        run = os.path.join(self.tmp, "run")
+        o = {"boot": "floppy", "acc": None, "monitor": "mono", "mem": 4, "rom": "/r.img", "a": self.img,
+             "b": None, "copy": True}
+        paths = emu.prepare_run(run, o)
+        self.assertFalse(os.path.exists(os.path.join(run, "hd")))
+        mount = paths["a_mounted"]
+        self.assertEqual(os.path.basename(mount), "a-copy.st")
+        self.assertTrue(os.access(mount, os.W_OK))
+        argv = emu.hatari_argv("/usr/bin/hatari", o, paths, run)
+        self.assertNotIn("--harddrive", argv)
+        self.assertNotIn("--trace-file", argv)
+        self.assertEqual(argv[argv.index("--monitor") + 1], "mono")
+        self.assertEqual(argv[argv.index("--memsize") + 1], "4")
+
+
+# ---------------------------------------------------------------- serve against a fake Hatari
+
+FAKE = r'''
+import json, os, sys, time
+args = sys.argv[1:]
+def opt(n):
+    return args[args.index(n) + 1] if n in args else None
+fifo, logp, trace = opt("--cmd-fifo"), opt("--log-file"), opt("--trace-file")
+ctl = os.environ["FAKE_DIR"]
+mode = os.environ.get("FAKE_MODE", "")
+rec = open(os.path.join(ctl, "events.log"), "a", buffering=1)
+rec.write(json.dumps({"t": time.time(), "argv": args, "pid": os.getpid()}) + "\n")
+if "slow" in mode:                       # a first start under load: no fifo for 6 s
+    time.sleep(6)
+if not os.path.exists(fifo):
+    os.mkfifo(fifo, 0o600)
+fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+log = open(logp, "a", buffering=1)
+for d in ("a", "b"):
+    if opt("--disk-" + d):
+        log.write("INFO : Inserted disk '%s' to drive %s:.\n" % (opt("--disk-" + d), d.upper()))
+tr = open(trace, "w", buffering=1) if trace else None
+t0, shots, buf, last_tr = time.time(), 0, b"", 0
+def screen():
+    try:
+        with open(os.path.join(ctl, "screen.neo"), "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return bytes(4) + b"\x07\x77" + bytes(32122)
+def handle(line):
+    global shots
+    rec.write(json.dumps({"t": time.time(), "line": line}) + "\n")
+    w = line.split()
+    if w[:2] == ["hatari-debug", "screenshot"]:
+        shots += 1
+        if "die" in mode and shots > 3:
+            sys.exit(7)
+        if "hang" in mode and shots > 3:
+            return
+        if "drop" in mode and shots == 4:       # one request lost, as around a cold reset
+            return
+        data = screen()
+        with open(w[2], "wb") as f:          # in place, in two writes, like Hatari: never complete before the line
+            f.write(data[:1000])
+            f.flush()
+            time.sleep(0.01)
+            f.write(data[1000:])
+        print("Screen dump to '%s' succeeded" % w[2], flush=True)
+    elif w[:2] == ["hatari-debug", "m"]:
+        print("000004BA: %08x                             ...." % int((time.time() - t0) * 200), flush=True)
+    elif w[:2] == ["hatari-shortcut", "quit"]:
+        sys.exit(0)
+    elif w[:1] == ["hatari-option"] and w[1] in ("--disk-a", "--disk-b"):
+        d = w[1][-1].upper()
+        if w[2] == "none":
+            log.write("INFO : Floppy %s: has been removed from drive.\n" % d)
+        else:
+            log.write("INFO : Inserted disk '%s' to drive %s:.\n" % (w[2], d))
+while True:
+    try:
+        got = os.read(fd, 4096)
+        if got:
+            rec.write(json.dumps({"t": time.time(), "read": len(got)}) + "\n")
+        buf += got
+    except BlockingIOError:
+        pass
+    while b"\n" in buf:
+        line, buf = buf.split(b"\n", 1)
+        handle(line.decode())
+    if tr and "acc" in mode and time.time() - last_tr > 0.2:
+        tr.write('GEMDOS 0x3D Fopen("D:\\REMOTE\\CMD.TXT", read-only) at PC=0x1047C\n')
+        last_tr = time.time()
+    time.sleep(0.002)                    # fast polling: arrival times show the writer's pacing
+'''
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def wait_until(pred, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        v = pred()
+        if v:
+            return v
+        time.sleep(0.02)
+    return pred()
+
+
+class Serve:
+    """emu.py serve as a child process, its stdout lines collected with arrival times"""
+
+    def __init__(self, test, *args):
+        self.lines = []
+        self.p = subprocess.Popen([sys.executable, os.path.join(HERE, "emu.py"), "serve", *args],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=test.env)
+        self.t = threading.Thread(target=self._read, daemon=True)
+        self.t.start()
+        test.addCleanup(self.kill)
+
+    def _read(self):
+        for raw in self.p.stdout:
+            self.lines.append((time.monotonic(), json.loads(raw)))
+
+    def events(self, ev=None, state=None):
+        return [e for _, e in self.lines if (ev is None or e["ev"] == ev) and (state is None or e.get("state") == state)]
+
+    def wait(self, ev, state=None, seconds=10, n=1):
+        return wait_until(lambda: len(self.events(ev, state)) >= n and self.events(ev, state)[n - 1], seconds)
+
+    def kill(self):
+        if self.p.poll() is None:
+            self.p.kill()
+        self.p.wait()
+
+
+class ServeTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-serve-")
+        self.home = os.path.join(self.tmp, "home")
+        self.fake = os.path.join(self.tmp, "fake")
+        os.makedirs(os.path.join(self.home, "roms"))
+        os.makedirs(os.path.join(self.home, "tools"))
+        os.makedirs(self.fake)
+        write_rom(os.path.join(self.home, "roms", "tos100.img"), 0x0100)
+        with open(os.path.join(self.home, "tools", "REMOTE.ACC"), "wb") as f:
+            f.write(b"ACC")
+        exe = os.path.join(self.tmp, "fake_hatari.py")
+        with open(exe, "w") as f:
+            f.write(f"#!{sys.executable}\n" + FAKE)
+        os.chmod(exe, 0o755)
+        self.frames = os.path.join(self.tmp, "frames")
+        self.env = dict(os.environ, ATARI_HOME=self.home, ATARI_EMU_FRAMES=self.frames, ATARI_HATARI=exe,
+                        FAKE_DIR=self.fake, FAKE_MODE="acc")
+        self.run_dir = os.path.join(self.home, "emu", "run")
+        self.addCleanup(self._cleanup)
+
+    def _cleanup(self):
+        for rec in self.fake_records():
+            if "pid" in rec and alive(rec["pid"]):
+                with contextlib.suppress(ProcessLookupError):      # it may end between the check and the kill
+                    os.kill(rec["pid"], signal.SIGKILL)
+        for root, dirs, files in os.walk(self.tmp):
+            for n in files:
+                with contextlib.suppress(OSError):
+                    os.chmod(os.path.join(root, n), 0o600)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def fake_records(self):
+        try:
+            with open(os.path.join(self.fake, "events.log")) as f:
+                return [json.loads(x) for x in f if x.strip()]
+        except FileNotFoundError:
+            return []
+
+    def fake_pids(self):
+        return [r["pid"] for r in self.fake_records() if "pid" in r]
+
+    def set_screen(self, rez=0, pal=None, fill=0):
+        data = neo(rez, pal or ([0x777] + [0] * 15), bytes([fill]) * 32000)
+        tmp = os.path.join(self.fake, "screen.tmp")
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(self.fake, "screen.neo"))
+
+    def short(self, *args):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "emu.py"), *args], capture_output=True, text=True,
+                           env=self.env, timeout=60)
+        return r.returncode, [json.loads(x) for x in r.stdout.splitlines() if x.strip()]
+
+    def start(self, *args):
+        s = Serve(self, *args)
+        self.assertTrue(s.wait("emu", "running"), s.lines)
+        return s
+
+    def test_frames_only_on_change_complete_and_atomic(self):
+        self.set_screen(fill=0)
+        s = self.start("--fps", "15")
+        first = s.wait("frame")
+        self.assertTrue(first)
+        self.assertEqual((first["n"], first["w"], first["h"], first["rez"], first["cols"], first["rows"],
+                          first["style"]), (1, 320, 200, 0, 80, 30, "braille"))
+        running = s.events("emu", "running")[0]
+        self.assertEqual((running["a"], running["a_blank"]), (None, True))
+        self.assertEqual(running["tos"], "1.00")
+        self.assertEqual(running["boot"], "hd")
+        self.assertTrue(os.path.samefile(running["frames"], self.frames))
+        time.sleep(1.0)                               # 15 screenshots of a still screen: no new frame
+        self.assertEqual(len(s.events("frame")), 1)
+        inode = os.stat(first["rgb"]).st_ino
+        seen = []
+        for fill in (0x55, 0xAA, 0xFF):
+            self.set_screen(fill=fill)
+            ev = s.wait("frame", n=len(s.events("frame")) + 1)
+            self.assertTrue(ev)
+            with open(ev["rgb"], "rb") as f:          # read at once: both files are complete when the line comes
+                rgb = f.read()
+            with open(ev["cells"], "rb") as f:
+                cells = f.read()
+            self.assertEqual(len(rgb), 320 * 200 * 3)
+            self.assertEqual(len(cells), 80 * 30 * 12)
+            want = emu.screen_rgb(emu.decode_neo(neo(0, [0x777] + [0] * 15, bytes([fill]) * 32000)))
+            self.assertEqual(rgb, want)
+            seen.append((ev["n"], os.stat(ev["rgb"]).st_ino))
+        self.assertEqual([n for n, _ in seen], [2, 3, 4])
+        inodes = [inode] + [i for _, i in seen]        # replaced by rename (a new file each time), not rewritten
+        self.assertTrue(all(x != y for x, y in zip(inodes, inodes[1:])), inodes)
+        self.assertEqual(sorted(x for x in os.listdir(self.frames) if x.startswith(".")), [])
+        times = [t for t, e in s.lines if e["ev"] == "frame"]
+        self.assertTrue(all(b > a for a, b in zip(times, times[1:])))
+
+    def test_rate_and_status(self):
+        self.set_screen(fill=0)
+        s = self.start("--fps", "5")
+        st = s.wait("emu", "status")
+        self.assertTrue(st)
+        self.assertEqual(st["accessory"], "answering")
+        stop = threading.Event()
+
+        def churn():
+            k = 0
+            while not stop.is_set():
+                self.set_screen(fill=k % 256)
+                k += 1
+                time.sleep(0.01)
+        th = threading.Thread(target=churn)
+        th.start()
+        n0 = len(s.events("frame"))
+        time.sleep(3)
+        n1 = len(s.events("frame"))
+        stop.set()
+        th.join()
+        self.assertLessEqual(n1 - n0, 5 * 3 + 2)       # never more than --fps a second
+        self.assertGreaterEqual(n1 - n0, 3 * 3)
+        sts = s.events("emu", "status")
+        t = [tt for tt, e in s.lines if e.get("state") == "status"]
+        self.assertTrue(all(b - a >= 1.9 for a, b in zip(t, t[1:])), t)
+        self.assertTrue(any(e.get("fps", 0) > 0 for e in sts), sts)
+        code, ev = self.short("status")
+        self.assertEqual(code, 0)
+        self.assertEqual((ev[-1]["ev"], ev[-1]["running"], ev[-1]["accessory"], ev[-1]["boot"]),
+                         ("emu_status", True, "answering", "hd"))
+        self.assertGreater(ev[-1]["speed"], 0.8)
+
+    def test_keys_paced_while_frames_flow(self):
+        self.set_screen(fill=0)
+        s = self.start("--fps", "10")
+        stop = threading.Event()
+
+        def churn():
+            k = 0
+            while not stop.is_set():
+                self.set_screen(fill=k % 256)
+                k += 1
+                time.sleep(0.02)
+        th = threading.Thread(target=churn)
+        th.start()
+        n0 = len(s.events("frame"))
+        t0 = time.monotonic()
+        code, ev = self.short("type", "a" * 100)
+        took = time.monotonic() - t0
+        n1 = len(s.events("frame"))
+        stop.set()
+        th.join()
+        self.assertEqual((code, ev[-1]), (0, {**ev[-1], "ev": "emu_key", "ok": True, "sent": 100}))
+        self.assertGreaterEqual(took, 3.9)
+        self.assertGreaterEqual(n1 - n0, 10)           # frames kept coming while 100 keys were paced out
+        keys = [r for r in self.fake_records() if r.get("line", "").startswith("hatari-event")]
+        self.assertEqual(len(keys), 100)
+        self.assertTrue(all(r["line"] == "hatari-event keypress 0x1e" for r in keys))
+        gaps = [b["t"] - a["t"] for a, b in zip(keys, keys[1:])]
+        # 40 ms apart as written; the fake's own 10 ms screenshot writes delay some reads, so look at the bulk
+        self.assertGreater(sorted(gaps)[len(gaps) // 10], 0.035, gaps)
+        self.assertGreater(keys[-1]["t"] - keys[0]["t"], 99 * 0.039)
+        # every write to the fifo (lines read together) is at least FIFO_GAP_S after the one before: screenshot and
+        # clock requests ride along with a key group instead of coming between two
+        reads = [r["t"] for r in self.fake_records() if "read" in r]     # the fake reads every 2 ms when idle
+        wgaps = [b - a for a, b in zip(reads, reads[1:])]
+        self.assertGreater(min(wgaps), 0.03, sorted(wgaps)[:5])
+        code, ev = self.short("tap", "10", "--mods", "s")
+        self.assertEqual(code, 0)
+        code, ev = self.short("key", "2a", "u")
+        self.assertEqual(code, 0)
+        code, ev = self.short("type", "a€")
+        self.assertEqual(code, 4)
+        self.assertIn("'€'", ev[-1]["error"])
+        lines = [r["line"] for r in self.fake_records() if r.get("line", "").startswith("hatari-event")][100:]
+        self.assertEqual(lines, ["hatari-event keydown 0x2a", "hatari-event keypress 0x10", "hatari-event keyup 0x2a",
+                                 "hatari-event keyup 0x2a"])
+        # no empty line ever reaches the fifo (Hatari answers one with "unrecognized command" and its help text)
+        self.assertEqual([r for r in self.fake_records() if "line" in r and not r["line"].strip()], [])
+
+    def test_view_shot_insert_eject_reset_and_stop(self):
+        self.set_screen(rez=2, pal=[0x777] + [0] * 15, fill=0x0F)
+        s = self.start("--cols", "40", "--rows", "15", "--style", "half")
+        ev = s.wait("frame")
+        self.assertEqual((ev["w"], ev["h"], ev["rez"], ev["cols"], ev["rows"], ev["style"]), (640, 400, 2, 40, 15, "half"))
+        n = len(s.events("frame"))
+        code, out = self.short("view", "--cols", "100", "--rows", "37", "--style", "braille")
+        self.assertEqual((code, out[-1]["ev"], out[-1]["cols"], out[-1]["rows"], out[-1]["style"]),
+                         (0, "emu_view", 100, 37, "braille"))
+        ev = s.wait("frame", n=n + 1)                 # the same picture, re-rendered for the new grid
+        self.assertEqual((ev["cols"], ev["rows"], ev["style"]), (100, 37, "braille"))
+        self.assertEqual(os.path.getsize(ev["cells"]), 100 * 37 * 12)
+        out_png = os.path.join(self.tmp, "shot.png")
+        code, out = self.short("shot", "--out", out_png)
+        self.assertEqual((code, out[-1]["ev"], out[-1]["w"], out[-1]["h"], out[-1]["rez"], out[-1]["png"]),
+                         (0, "emu_shot", 640, 400, 2, out_png))
+        self.assertEqual(png_rgb(open(out_png, "rb").read()), open(ev["rgb"], "rb").read())
+        code, out = self.short("shot")
+        self.assertEqual(code, 0)
+        self.assertTrue(out[-1]["png"].startswith(os.path.join(self.home, "emu", "shots", "shot-")))
+        img = os.path.join(self.tmp, "my disk.st")
+        with open(img, "wb") as f:
+            f.write(bytes(737280))
+        before = open(img, "rb").read()
+        code, out = self.short("insert", img, "--drive", "b")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((out[-1]["ev"], out[-1]["drive"], out[-1]["file"], out[-1]["copy"]), ("emu_insert", "b", img, False))
+        mounted = out[-1]["mounted"]
+        self.assertFalse(os.access(mounted, os.W_OK))
+        st = s.wait("emu", "status", n=len(s.events("emu", "status")) + 1, seconds=5)
+        self.assertEqual(st["b"], img)
+        code, out = self.short("insert", img, "--drive", "a", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out[-1]["mounted"].endswith("a-copy.st"))
+        self.assertTrue(os.access(out[-1]["mounted"], os.W_OK))
+        code, out = self.short("eject", "--drive", "b")
+        self.assertEqual((code, out[-1]["ev"], out[-1]["drive"], out[-1]["file"]), (0, "emu_eject", "b", img))
+        code, out = self.short("eject", "--drive", "b")
+        self.assertEqual(code, 3)
+        self.assertIn("empty", out[-1]["error"])
+        code, out = self.short("reset", "--cold")
+        self.assertEqual((code, out[-1]["ev"], out[-1]["cold"]), (0, "emu_reset", True))
+        self.assertEqual(open(img, "rb").read(), before)
+        lines = [r["line"] for r in self.fake_records() if "line" in r and not r["line"].startswith("hatari-debug")]
+        self.assertIn("hatari-shortcut coldreset", lines)
+        self.assertIn(f"hatari-option --disk-b {mounted}", lines)
+        self.assertNotIn(img, " ".join(lines))        # Hatari only ever sees the copies in the run folder
+        pid = self.fake_pids()[0]
+        code, out = self.short("stop")
+        self.assertEqual((code, out[-1]["ev"]), (0, "emu_stop"))
+        s.p.wait(5)
+        self.assertEqual(s.p.returncode, 0)
+        stopped = s.events("emu", "stopped")
+        self.assertEqual(len(stopped), 1)
+        self.assertEqual(s.lines[-1][1], stopped[0])  # the last line
+        self.assertEqual((stopped[0]["reason"], stopped[0]["code"]), ("stop", 0))
+        self.assertFalse(alive(pid))
+        self.assertFalse(os.path.exists(self.frames))
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "ctl.sock")))
+        code, out = self.short("status")
+        self.assertEqual((code, out[-1]["running"]), (0, False))
+
+    def test_mouse_verbs_refused_with_words(self):
+        self.env["FAKE_MODE"] = ""                     # no accessory heartbeat
+        self.set_screen()
+        self.start()
+        code, out = self.short("click", "10", "20")
+        self.assertEqual(code, 3)
+        self.assertIn("REMOTE.ACC", out[-1]["error"])
+        self.assertIn("not answering", out[-1]["error"])
+
+    def test_floppy_boot_refuses_mouse(self):
+        img = os.path.join(self.tmp, "boot.st")
+        with open(img, "wb") as f:
+            f.write(bytes(737280))
+        self.set_screen()
+        s = self.start("--boot", "floppy", "--image", img)
+        st = s.wait("emu", "status")
+        self.assertEqual(st["accessory"], "off")
+        argv = self.fake_records()[0]["argv"]
+        self.assertNotIn("--harddrive", argv)
+        code, out = self.short("dclick", "10", "20")
+        self.assertEqual(code, 3)
+        self.assertIn("floppy", out[-1]["error"])
+
+    def test_dead_hatari_ends_serve(self):
+        self.env["FAKE_MODE"] = "acc die"
+        self.set_screen()
+        s = Serve(self)
+        self.assertTrue(s.wait("emu", "stopped", seconds=10), s.lines)
+        s.p.wait(5)
+        st = s.events("emu", "stopped")[0]
+        self.assertEqual((st["reason"], st["code"], s.p.returncode), ("hatari exited", 7, 3))
+        self.assertEqual(s.lines[-1][1]["state"], "stopped")
+
+    def test_lost_request_is_sent_again(self):
+        self.env["FAKE_MODE"] = "acc drop"
+        self.set_screen(fill=0)
+        s = self.start("--fps", "10")
+        time.sleep(2.5)
+        self.set_screen(fill=0x33)
+        self.assertTrue(s.wait("frame", n=2, seconds=5), s.lines)
+        self.assertIsNone(s.p.poll())
+        shots = [r for r in self.fake_records() if r.get("line", "").startswith("hatari-debug screenshot")]
+        gaps = [b["t"] - a["t"] for a, b in zip(shots, shots[1:])]
+        self.assertTrue(any(0.9 < g < 1.6 for g in gaps), gaps)       # the lost one was asked again after 1 s
+
+    def test_silent_hatari_ends_serve(self):
+        self.env["FAKE_MODE"] = "acc hang"
+        self.set_screen()
+        s = Serve(self)
+        self.assertTrue(s.wait("emu", "running"))
+        t0 = time.monotonic()
+        self.assertTrue(s.wait("emu", "stopped", seconds=12), s.lines)
+        self.assertGreater(time.monotonic() - t0, 3.5)
+        s.p.wait(5)
+        st = s.events("emu", "stopped")[0]
+        self.assertIn("stopped answering", st["reason"])
+        self.assertEqual(s.p.returncode, 3)
+        self.assertFalse(any(alive(p) for p in self.fake_pids()))
+
+    def test_slow_first_picture_is_waited_for(self):
+        self.env["FAKE_MODE"] = "acc slow"
+        self.set_screen()
+        s = Serve(self)
+        self.assertTrue(s.wait("emu", "running", seconds=20), s.lines)
+        self.assertEqual(s.events("emu", "stopped"), [])
+        self.assertEqual(s.events("error"), [])
+        self.assertIsNone(s.p.poll())
+
+    def test_screenshot_file_is_in_the_frame_folder(self):
+        self.set_screen()
+        s = self.start()
+        self.assertTrue(s.wait("frame"))
+        asked = [r["line"].split()[2] for r in self.fake_records() if r.get("line", "").startswith("hatari-debug screenshot")]
+        self.assertTrue(asked)
+        self.assertTrue(all(os.path.dirname(p) == self.frames for p in asked), asked)
+        self.assertFalse(os.path.exists(os.path.join(self.run_dir, "frame.neo")))
+        self.assertEqual(stat.S_IMODE(os.stat(self.frames).st_mode), 0o700)
+
+    def test_keys_behind_another_type_are_refused_and_never_sent(self):
+        self.env["FAKE_MODE"] = ""                     # no accessory: type maps with the US table at once
+        self.set_screen()
+        self.start()
+        typing = subprocess.Popen([sys.executable, os.path.join(HERE, "emu.py"), "type", "a" * 60],
+                                  stdout=subprocess.PIPE, text=True, env=self.env)
+        self.addCleanup(lambda: typing.poll() is None and typing.kill())
+        self.assertTrue(wait_until(lambda: any(r.get("line", "").startswith("hatari-event")
+                                               for r in self.fake_records()), 10))
+        code, ev = self.short("tap", "1c")
+        self.assertEqual(code, 3, ev)
+        self.assertIn("busy typing", ev[-1]["error"])
+        self.assertIn("nothing was sent", ev[-1]["error"])
+        out, _ = typing.communicate(timeout=30)
+        self.assertEqual(typing.returncode, 0, out)
+        self.assertEqual(json.loads(out.splitlines()[-1])["sent"], 60)
+        lines = [r["line"] for r in self.fake_records() if r.get("line", "").startswith("hatari-event")]
+        self.assertEqual(len(lines), 60)
+        self.assertNotIn("hatari-event keypress 0x1c", lines)
+        code, ev = self.short("tap", "1c")                 # the queue is free again
+        self.assertEqual(code, 0, ev)
+
+    def test_drive_copy_flags_and_kept_working_copies(self):
+        img = os.path.join(self.tmp, "game.st")
+        with open(img, "wb") as f:
+            f.write(bytes(737280))
+        self.set_screen()
+        s = self.start("--image", img)
+        running = s.events("emu", "running")[0]
+        self.assertEqual((running["a_copy"], running["b_copy"], running.get("kept")), (False, None, None))
+        code, out = self.short("insert", img, "--drive", "b", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((out[-1]["copy"], out[-1]["kept"]), (True, []))
+        work = out[-1]["mounted"]
+        st = s.wait("emu", "status", n=len(s.events("emu", "status")) + 1, seconds=5)
+        self.assertEqual((st["a_copy"], st["b_copy"]), (False, True))
+        with open(work, "r+b") as f:
+            f.write(b"SAVED WORK")
+        # the working copy itself, inserted again with --copy: kept as it is
+        code, out = self.short("insert", work, "--drive", "b", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual((out[-1]["mounted"], out[-1]["kept"]), (work, []))
+        self.assertEqual(open(work, "rb").read(10), b"SAVED WORK")
+        # another image with --copy: the earlier working copy is kept and named
+        code, out = self.short("insert", img, "--drive", "b", "--copy")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(out[-1]["kept"]), 1)
+        self.assertEqual(open(out[-1]["kept"][0], "rb").read(10), b"SAVED WORK")
+        code, st = self.short("status")
+        self.assertEqual((st[-1]["a_copy"], st[-1]["b_copy"]), (False, True))
+        # the next start with --copy keeps B:'s working copy too, and says so in its running event
+        self.short("stop")
+        s.p.wait(10)
+        s = self.start("--image", img, "--image-b", img, "--copy")
+        running = s.events("emu", "running")[-1]
+        self.assertEqual((running["a_copy"], running["b_copy"]), (True, True))
+        self.assertEqual(len(running["kept"]), 1)
+        self.assertRegex(os.path.basename(running["kept"][0]), r"^b-copy-\d{8}T\d{6}Z(-\d+)?\.st$")
+
+    def test_second_serve_refused(self):
+        self.set_screen()
+        s1 = self.start()
+        s2 = Serve(self)
+        s2.p.wait(10)
+        self.assertEqual(s2.p.returncode, 2)
+        self.assertEqual([e["ev"] for _, e in s2.lines], ["error"])
+        self.assertIn("already running", s2.lines[0][1]["error"])
+        self.assertEqual(len(self.fake_pids()), 1)
+        self.assertIsNone(s1.p.poll())
+
+    def test_signals_and_sigkill_end_hatari(self):
+        self.set_screen()
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            s = self.start()
+            pid = self.fake_pids()[-1]
+            s.p.send_signal(sig)
+            s.p.wait(10)
+            self.assertEqual(s.p.returncode, 0, sig)
+            self.assertEqual(s.events("emu", "stopped")[0]["reason"], "signal")
+            self.assertFalse(alive(pid), sig)
+        s = self.start()
+        pid = self.fake_pids()[-1]
+        s.p.kill()
+        s.p.wait()
+        self.assertTrue(wait_until(lambda: not alive(pid), 3), "the fake Hatari outlived a SIGKILLed serve")
+        s = self.start()                               # the stale run folder is taken over
+        self.assertIsNone(s.p.poll())
+
+    def test_stdout_closed_ends_serve(self):
+        self.set_screen()
+        p = subprocess.Popen([sys.executable, os.path.join(HERE, "emu.py"), "serve"], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=self.env)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        line = p.stdout.readline()
+        self.assertIn(b"starting", line)
+        self.assertTrue(wait_until(lambda: self.fake_pids(), 10))
+        pid = self.fake_pids()[0]
+        p.stdout.close()
+        self.assertEqual(p.wait(10), 0)
+        self.assertFalse(alive(pid))
+
+    def test_stale_hatari_is_ended(self):
+        os.makedirs(self.run_dir, mode=0o700)
+        fifo = os.path.join(self.run_dir, "fifo")
+        os.mkfifo(fifo)
+        stale = subprocess.Popen([self.env["ATARI_HATARI"], "--cmd-fifo", fifo, "--log-file",
+                                  os.path.join(self.tmp, "stale.log")], env=self.env)
+        self.addCleanup(lambda: stale.poll() is None and stale.kill())
+        with open(os.path.join(self.run_dir, "state.json"), "w") as f:
+            json.dump({"pid": stale.pid, "fifo": fifo}, f)
+        innocent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.addCleanup(lambda: innocent.poll() is None and innocent.kill())
+        os.makedirs(self.frames)
+        with open(os.path.join(self.frames, "screen-1x1.rgb"), "wb") as f:
+            f.write(b"old")
+        self.set_screen()
+        self.start()
+        self.assertEqual(stale.wait(5), stale.returncode)
+        self.assertNotIn("screen-1x1.rgb", os.listdir(self.frames))
+        # a pid in state.json that is not our Hatari is left alone
+        code, out = self.short("stop")
+        with open(os.path.join(self.run_dir, "state.json"), "w") as f:
+            json.dump({"pid": innocent.pid, "fifo": fifo}, f)
+        self.start()
+        self.assertIsNone(innocent.poll())
+
+    def test_start_errors(self):
+        code, ev = run_main("serve", "--tos", "1.04", env={"ATARI_HOME": self.home, "ATARI_EMU_FRAMES": self.frames})
+        self.assertEqual(code, 5)
+        self.assertIn("1.04", ev[-1]["error"])
+        os.unlink(os.path.join(self.home, "tools", "REMOTE.ACC"))
+        code, ev = run_main("serve", env={"ATARI_HOME": self.home, "ATARI_EMU_FRAMES": self.frames})
+        self.assertEqual(code, 5)
+        self.assertIn(os.path.join(self.home, "tools"), ev[-1]["error"])
+        self.assertIn(os.path.join(self.home, "build", "remote", "tools"), ev[-1]["error"])
+        self.assertIn("atari/build.sh", ev[-1]["error"])
+        code, ev = run_main("serve", "--boot", "floppy", "--image", os.path.join(self.tmp, "absent.st"),
+                            env={"ATARI_HOME": self.home, "ATARI_EMU_FRAMES": self.frames})
+        self.assertEqual(code, 5)
+        self.assertIn("absent.st", ev[-1]["error"])
+        img = os.path.join(self.tmp, "ok.st")
+        open(img, "wb").write(bytes(737280))
+        code, ev = run_main("serve", "--boot", "floppy", "--image", img,
+                            env={"ATARI_HOME": self.home, "ATARI_EMU_FRAMES": self.frames,
+                                 "ATARI_HATARI": os.path.join(self.tmp, "no-hatari")})
+        self.assertEqual(code, 5)
+        self.assertIn("hatari", ev[-1]["error"])
+
+
+if __name__ == "__main__":
+    unittest.main()

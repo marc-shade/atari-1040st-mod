@@ -7,6 +7,7 @@ import {
   APP_LABELS, atariImage, atariWrite, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts,
   stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
 } from './domain'
+import { emuCells, emuDisplay, emuStart, emuStop, imagePath } from './emu'
 import { backupsDir, base, downloadsDir, imagesDir, name83, note, parent, slot, stamp } from './state'
 import type { Dollar } from './state'
 
@@ -28,6 +29,8 @@ export type Input = {
   x?: number; y?: number; x2?: number; y2?: number
   text?: string; scancode?: string; edge?: string; mods?: string; button?: string; commands?: string[]
   view?: string; group?: string
+  imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
+  drive?: string; cold?: boolean; display?: string; style?: string
 }
 type Field = Exclude<keyof Input, 'action'>
 
@@ -145,14 +148,27 @@ function remoteScancode(scancode?: string): string | undefined {
 }
 
 function remoteMouse(verb: string, coords: (number | undefined)[], ...args: string[]): Plan | string {
+  return mousePlan('rc', remotePlan, verb, coords, ...args)
+}
+
+function mousePlan(group: string, plan: (...args: string[]) => Plan, verb: string, coords: (number | undefined)[], ...args: string[]): Plan | string {
   if (!coords.every((x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0)) {
-    return '/atari rc: each coordinate must be a non-negative integer'
+    return `/atari ${group}: each coordinate must be a non-negative integer`
   }
-  return remotePlan(verb, ...coords.map(x => BigInt(x).toString()), ...args)
+  return plan(verb, ...coords.map(x => BigInt(x).toString()), ...args)
+}
+
+/** emu.py's short verbs: this host only, no --host, no job slot. */
+const emuPlan = (...args: string[]): Plan => ({ script: 'emu.py', args, local: true })
+
+function emuDrive(drive: string | undefined): string[] | string {
+  if (drive === undefined || drive === '') return []
+  const d = drive.trim().toLowerCase()
+  return d === 'a' || d === 'b' ? ['--drive', d] : '/atari emu: drive is a or b'
 }
 
 async function setView($: Dollar, i: Input): Promise<string> {
-  const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig']
+  const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator']
   const want = names.find(x => x === v(i.view).toLowerCase())
   if (!want) return `view is one of ${names.join(', ')}`
   await update($, view, () => want)
@@ -168,6 +184,7 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'st', title: 'The Atari through the DevOps runner, and its drive A: (DevOps running)', first: 'status' },
   { key: 'probe', title: 'STPROBE: what the ST reports about itself (run needs DevOps; list, show, diff and import read this host)', first: 'list' },
   { key: 'rc', title: 'ST computer use through REMOTE.ACC (DevOps in GEMDRIVE-only mode)', first: 'status' },
+  { key: 'emu', title: 'Hatari on this host: an emulated ST, live in the Emulator view, driven like the real one (no cartridge; one at a time)', first: 'status' },
   { key: 'usb', title: 'USB floppy drive on this host', first: 'probe' },
   { key: 'img', title: 'Floppy image files on this host', first: 'shelf' },
   { key: 'menu', title: 'STUDIO boot menu (the master list is on this host; push and pull need a manage app)', first: 'show' },
@@ -179,8 +196,8 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
 export const SPECS: Spec[] = [
   // ---- top level
   { group: 'top', verb: 'status', usage: '', help: 'summary: cartridge mode, menu, library, drives, the running job, the last disk job' },
-  { group: 'top', verb: 'stop', usage: '', help: 'stop the running job (a program already started on the ST runs to its end)' },
-  { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
+  { group: 'top', verb: 'stop', usage: '', help: 'stop the running job (a program already started on the ST runs to its end) and the emulator' },
+  { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig|emulator', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
   { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, the cartridge, the floppy paths' },
   { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
   { group: 'midi', verb: 'ports', usage: '', help: 'the raw MIDI ports ALSA shows on this host (amidi -l)' },
@@ -366,6 +383,66 @@ export const SPECS: Spec[] = [
       return remotePlan('send', ...commands)
     } },
 
+  // ---- the emulated ST (Hatari on this host)
+  { group: 'emu', verb: 'status', usage: '', help: 'whether an emulator runs, and what: TOS, monitor, disks, the accessory, pictures a second',
+    plan: () => emuPlan('status') },
+  { group: 'emu', verb: 'start', usage: '[IMAGE] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N]',
+    help: 'boot Hatari headless and show it live in the Emulator view; IMAGE (.st or .msa; a bare name is looked for in floppies/ under the data folder) goes in A:, ' +
+      'write-protected unless --copy mounts working copies (emu/run/a-copy.st and b-copy.st under the data folder; they are kept after a stop, a working copy given as IMAGE is used as it is, and one a new --copy would replace is kept as a-copy-<UTC time>.st); ' +
+      'it boots from C: with REMOTE.ACC (mouse verbs work, A:\\AUTO does not run; C: and D: are emu/run/hd/C and hd/D and keep what the ST saves), --floppy boots from A: like a real ST (AUTO runs, no mouse); TOS 1.00, colour, 1 MB, 10 pictures a second unless told',
+    pos: ['image'] },
+  { group: 'emu', verb: 'stop', usage: '', help: 'end the emulator: Hatari and the worker that holds it' },
+  { group: 'emu', verb: 'shot', usage: '[--out PNG]', help: 'a PNG of the screen at its own resolution (320 x 200, 640 x 200 or 640 x 400): its pixels are click coordinates',
+    plan: i => emuPlan('shot', ...(i.out ? ['--out', i.out] : [])) },
+  { group: 'emu', verb: 'key', usage: 'SCANCODE down|up', help: 'press or release a key (one or two hex digits)', pos: ['scancode', 'edge'], need: ['scancode', 'edge'],
+    plan: i => {
+      const sc = remoteScancode(i.scancode)
+      if (!sc) return '/atari emu key: scancode must be one or two hex digits'
+      if (i.edge !== 'down' && i.edge !== 'up') return '/atari emu key: edge must be down or up'
+      return emuPlan('key', sc, i.edge === 'down' ? 'd' : 'u')
+    } },
+  { group: 'emu', verb: 'tap', usage: 'SCANCODE [MODS]', help: 'press and release a key, with optional s (Shift), c (Control), a (Alternate)', pos: ['scancode', 'mods'], need: ['scancode'],
+    plan: i => {
+      const sc = remoteScancode(i.scancode)
+      if (!sc) return '/atari emu tap: scancode must be one or two hex digits'
+      const mods = i.mods === undefined ? '' : i.mods
+      if (typeof mods !== 'string' || !/^[sca]*$/.test(mods)) return '/atari emu tap: mods can use only the letters s, c and a'
+      return emuPlan('tap', sc, ...(mods ? ['--mods', mods] : []))
+    } },
+  { group: 'emu', verb: 'type', usage: 'TEXT', help: 'type literal text, 40 ms a key (quote it to keep spaces; a character with no key on the ST refuses the whole text)', rest: 'text', raw: true, need: ['text'],
+    plan: i => typeof i.text === 'string' ? { ...emuPlan('type', i.text), timeoutMs: 180000 } : '/atari emu type needs text' },
+  { group: 'emu', verb: 'move', usage: 'X Y', help: 'move the pointer to screen coordinates (REMOTE.ACC: boot from C:)', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => mousePlan('emu', emuPlan, 'move', [i.x, i.y]) },
+  { group: 'emu', verb: 'click', usage: 'X Y [--button left|right]', help: 'click at screen coordinates (left by default)', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => {
+      const button = i.button === undefined ? 'left' : i.button
+      if (button !== 'left' && button !== 'right') return '/atari emu click: button must be left or right'
+      return mousePlan('emu', emuPlan, 'click', [i.x, i.y], '--button', button)
+    } },
+  { group: 'emu', verb: 'dclick', usage: 'X Y', help: 'double-click at screen coordinates', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => mousePlan('emu', emuPlan, 'dclick', [i.x, i.y]) },
+  { group: 'emu', verb: 'drag', usage: 'X Y X2 Y2', help: 'drag from X Y to X2 Y2', pos: ['x', 'y', 'x2', 'y2'], need: ['x', 'y', 'x2', 'y2'],
+    plan: i => mousePlan('emu', emuPlan, 'drag', [i.x, i.y, i.x2, i.y2]) },
+  { group: 'emu', verb: 'insert', usage: 'IMAGE [--drive a|b] [--copy]', help: 'put an image in a drive of the running emulator (A: by default; write-protected unless --copy, which mounts a working copy, emu/run/a-copy.st or b-copy.st under the data folder: the drive\'s working copy given as IMAGE is used as it is, an earlier one is kept as a-copy-<UTC time>.st and the reply names it)',
+    pos: ['image'], need: ['image'],
+    plan: i => {
+      const drive = emuDrive(i.drive)
+      if (typeof drive === 'string') return drive
+      const image = v(i.image).trim()
+      if (image.startsWith('-')) return `/atari emu insert: a path cannot start with '-' (it would be read as an option)`
+      return emuPlan('insert', imagePath(image), ...drive, ...flag(i.copy, '--copy'))
+    } },
+  { group: 'emu', verb: 'eject', usage: '[--drive a|b]', help: 'take the disk out of a drive (A: by default)',
+    plan: i => {
+      const drive = emuDrive(i.drive)
+      return typeof drive === 'string' ? drive : emuPlan('eject', ...drive)
+    } },
+  { group: 'emu', verb: 'reset', usage: '[--cold]', help: 'reset the emulated ST (warm; --cold clears its memory as a power cycle does)', plan: i => emuPlan('reset', ...flag(i.cold, '--cold')) },
+  { group: 'emu', verb: 'display', usage: 'auto|pixels|cells', help: 'how the Emulator view draws the screen: pixels (kitty, Ghostty), cells (any terminal), or auto (the terminal decides; the default)',
+    pos: ['display'], need: ['display'] },
+  { group: 'emu', verb: 'cells', usage: 'braille|half', help: 'the cell picture\'s glyphs: braille (2 x 4 dots a cell: sharp lines, the default) or half blocks (smoother areas)',
+    pos: ['style'], need: ['style'] },
+
   // ---- USB floppy drive
   { group: 'usb', verb: 'probe', usage: '', help: 'the drive\'s identity and what it says about the disk in it' },
   { group: 'usb', verb: 'image', usage: '[OUT.img]', help: 'read the disk track by track with retries into a raw image', pos: ['out'] },
@@ -432,7 +509,7 @@ export function helpText(group?: string): string {
 const GROUP_ALIASES: Record<string, string> = {
   cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
   runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
-  probe: 'probe', stprobe: 'probe', rc: 'rc',
+  probe: 'probe', stprobe: 'probe', rc: 'rc', emu: 'emu', emulator: 'emu', hatari: 'emu',
 }
 function aliasOf(word: string): string {
   return GROUP_ALIASES[word] ?? ''
@@ -440,13 +517,13 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all', rom: 'rom',
+  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
-  level: 'level', midi: 'seconds', source: 'source', button: 'button',
+  level: 'level', midi: 'seconds', source: 'source', button: 'button', b: 'imageb', tos: 'tos', mem: 'mem', fps: 'fps', drive: 'drive',
 }
-const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level'])
+const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps'])
 const COORDINATES: ReadonlySet<Field> = new Set<Field>(['x', 'y', 'x2', 'y2'])
 const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
 
@@ -523,6 +600,10 @@ async function perform($: Dollar, action: string, i: Input): Promise<string> {
     case 'view': return setView($, i)
     case 'rig': return rigText()
     case 'help': return helpText(i.group)
+    case 'emu_start': return emuStart($, i)
+    case 'emu_stop': return emuStop($)
+    case 'emu_display': return emuDisplay($, v(i.display))
+    case 'emu_cells': return emuCells($, v(i.style))
     case 'midi_ports': return midiPorts($)
     case 'cart_status': return cartStatus($)
     case 'cart_launch': return cartLaunch($, v(i.app))

@@ -294,6 +294,9 @@ test('help and the tool description claim no more than the workers do', async ($
   await $.session.start(START)
   expect(description).not.toMatch(/every control/)
   for (const f of ['other', 'report', 'source', 'all', 'level', 'rom', 'screenshot', 'image', 'out']) expect(fields).toContain(f)
+  // the emulator's fields
+  for (const f of ['imageb', 'tos', 'mono', 'mem', 'floppy', 'copy', 'fps', 'drive', 'cold', 'display', 'style']) expect(fields).toContain(f)
+  expect(description).toMatch(/emu_\* \(status, start, stop, shot/)
   const st = await cmd($, 'help st')
   expect(st).toMatch(/st write .*\.MSA only from this host/)
   const fm = await cmd($, 'help fm')

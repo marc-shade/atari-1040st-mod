@@ -9,7 +9,7 @@
 export type CartridgeMode = 'devops' | 'files' | 'booster' | 'offline' | 'unknown'
 
 /** The page of the pane. */
-export type AtariView = 'studio' | 'floppies' | 'card' | 'library' | 'rig'
+export type AtariView = 'studio' | 'floppies' | 'card' | 'library' | 'rig' | 'emulator'
 
 /** How the host-side worker reaches the USB floppy's block device. */
 export type DiskRunner = 'direct' | 'sudo' | 'ssh-loopback' | 'none' | 'unknown'
@@ -225,6 +225,58 @@ export type MidiPorts = { ports: string[]; error?: string; at: number } | null
 /** The last ACK from REMOTE.ACC and the last screenshot saved on this host. */
 export type RemoteState = { ack?: string; png?: string } | null
 
+/** How the Emulator view draws the screen: pixels (an Image, kitty or Ghostty), cells (a Raster, any terminal), or auto. */
+export type EmuDisplay = 'auto' | 'pixels' | 'cells'
+
+/** The cell picture's glyphs: braille (2 x 4 dots a cell, two colours) or half blocks (two colours a cell, upper and lower). */
+export type EmuStyle = 'braille' | 'half'
+
+/**
+ * The emulated ST (Hatari under scripts/emu.py serve), as its sparse events said it. Frames never pass through here:
+ * the pane is repainted by $.ui.blit from the files serve writes. `state` is `running` only while the mod holds a
+ * live serve child; the pane checks that too, so a reload never shows a dead emulator as running.
+ */
+export type EmulatorState = {
+  state: 'off' | 'starting' | 'running' | 'stopped'
+  /** why it stopped, or why it did not start, in words */
+  reason?: string
+  /** the last error serve reported */
+  error?: string
+  /** serve's exit code, once it ended */
+  code?: number | null
+  /** Hatari's process id */
+  pid?: number
+  tos?: string
+  rom?: string
+  romCrc?: string
+  /** 'color' | 'mono' */
+  monitor?: string
+  /** MB of RAM */
+  mem?: number
+  /** 'hd' (TOS boots from C:, REMOTE.ACC loads, mouse verbs work) | 'floppy' (boots from A: like a real ST) */
+  boot?: string
+  /** the image in A: and B: (a working copy's path under --copy), null for an empty drive */
+  a?: string | null
+  b?: string | null
+  /** the start's --copy: true when the drives started with writable working copies */
+  copy?: boolean
+  /** each drive's own: true a writable working copy, false write-protected, null empty (from serve's events) */
+  aCopy?: boolean | null
+  bCopy?: boolean | null
+  /** serve's run folder and frame folder */
+  run?: string
+  frames?: string
+  /** pictures a second serve sent, emulated seconds per wall second, and whether REMOTE.ACC answers */
+  fps?: number
+  speed?: number
+  accessory?: string
+  display: EmuDisplay
+  style: EmuStyle
+  /** the newest screenshot PNG on this host */
+  shot?: string
+  at: number
+}
+
 declare module 'claude-code' {
   interface PluginState {
     'atari-1040st': {
@@ -247,6 +299,7 @@ declare module 'claude-code' {
       result: Shaped<DiskResult>
       runner: Shaped<DiskRunner>
       log: Shaped<LogLine[]>
+      emulator: Shaped<EmulatorState>
     }
   }
 }

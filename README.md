@@ -3,6 +3,7 @@
 A Claude Code mod that puts the controls a Linux host has over an Atari 1040ST music workstation in one place:
 the SidecarTridge Multi-device cartridge and its apps, the microSD card, the DevOps runner (programs on the ST and
 its drive A:), a USB floppy drive on the host, floppy image files, a STUDIO boot menu and a music software library.
+It also runs an emulated ST (Hatari on the host) live in its pane, driven with the same verbs as the real one.
 
 It was built on one rig: an Atari 1040ST (TOS 1.00 ROM, 1 MB, colour monitor, one double-density drive), a Roland
 D-20, a Roland Juno-60 behind a MIDI adapter, and a SidecarTridge Multi-device on the LAN. The Rig view and some
@@ -10,7 +11,7 @@ help texts describe that rig.
 
 It adds three things:
 
-- a pane, **Atari 1040ST**, with five views: Studio, Floppies, Card, Library, Rig
+- a pane, **Atari 1040ST**, with six views: Studio, Floppies, Card, Library, Rig, Emulator
 - a slash command, `/atari`
 - a tool for the model, `atari` (`mcp__atari-1040st__atari`), with the same verbs as actions
 
@@ -87,6 +88,7 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 | `st` | the Atari through the DevOps runner | status, run, log, cd, res, meminfo, adv, adv-meminfo, reset, jump, ramload, image, write |
 | `probe` | STPROBE: what the ST reports about itself, kept on this host | run, list, show, diff, import, pull |
 | `rc` | screenshots, keyboard and mouse through REMOTE.ACC | status, shot, key, tap, type, move, click, dclick, drag, batch |
+| `emu` (alias `emulator`) | an emulated ST: Hatari on this host, no cartridge | status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells |
 | `usb` | the USB floppy drive on this host | probe, image, watch, verify, write |
 | `img` | image files on this host | shelf, info, ls, new, add, extract, rm, mkdir, msa2st, st2msa, compare |
 | `menu` | the STUDIO menu list | show, add, set, rm, wait, push, pull |
@@ -94,7 +96,7 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 | `lib` | the music software library | status, titles, programs, verify |
 | `midi` | raw MIDI ports of this host | ports |
 
-Top level: `status`, `stop`, `view NAME`, `rig`, `help [GROUP]`.
+Top level: `status`, `stop` (the running job, and the emulator), `view NAME`, `rig`, `help [GROUP]`.
 
 These refuse without `--yes` (the tool: `confirm: true`), and the pane has no button for them: deleting on the
 card or inside an image without a backup, writing a floppy (`st write`, and `st run` of STWRITE), writing the ST's
@@ -176,12 +178,56 @@ and games block it. Each screenshot needs a separate request. Keyboard input use
 path for the matching TOS 1.00 ROM and falls back to the BIOS keyboard buffer on other ROMs when available.
 ST computer use has been exercised in Hatari only.
 
+## Emulator
+
+`/atari emu start [IMAGE]` boots Hatari headless on this host and the pane's **Emulator** view (hotkey 6) shows
+its screen live. It needs no cartridge and runs beside any disk job. One emulator runs at a time; it lives until
+`/atari emu stop`, `/atari stop` or the end of the session. The `atari` tool has the same verbs as `emu_*` actions.
+
+| `/atari emu` verb | What it does |
+| --- | --- |
+| `start [IMAGE] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. |
+| `stop` | End Hatari and the worker holding it. |
+| `status` | What runs: TOS, monitor, memory, boot, disks, the accessory, pictures a second. |
+| `shot [--out PNG]` | A PNG of the screen at its own resolution; its pixels are click coordinates. |
+| `key`, `tap`, `type`, `move`, `click`, `dclick`, `drag` | As the `rc` verbs above. |
+| `insert IMAGE [--drive a\|b] [--copy]`, `eject [--drive a\|b]` | Change a disk while it runs. |
+| `reset [--cold]` | Warm reset, or cold (memory cleared). |
+| `display auto\|pixels\|cells` | How the view draws the screen. |
+| `cells braille\|half` | The glyphs of the cell picture. |
+
+Two boot arrangements:
+
+- The default boots from C:, a folder holding REMOTE.ACC, so the mouse verbs work. C: and D: are the folders
+  `emu/run/hd/C` and `emu/run/hd/D` in the data folder, and they keep what the ST saves there from one start to
+  the next (only REMOTE.ACC, DESKTOP.INF and the mailbox `D:\REMOTE\` are written again). The disk in A: is read
+  but its `AUTO` folder does not run, and on TOS 1.00 a `DESKTOP.INF` on that disk is read instead of C:'s.
+  It needs REMOTE.ACC built: `bash atari/build.sh "${ATARI_HOME:-$HOME/atari-st}/tools" remote`.
+- `--floppy` boots from A: like a real ST: `AUTO` programs and boot sectors run. No accessory, so the mouse verbs
+  are refused; keys and text still work. It needs an image in A:.
+
+Images are mounted write-protected; `--copy` mounts working copies the ST may write, and the originals stay as
+they were. A working copy is `emu/run/a-copy.st` (or `b-copy.st`, `.msa` for an MSA image) in the data folder, and
+it is kept: what the ST saved stays there after the emulator stops. To go on with it, start or insert that file
+with `--copy`; it is used as it is. A `--copy` of another image into the same drive keeps the earlier working copy
+under a new name, `a-copy-<UTC time>.st`, and the reply says which. Nothing copies a working copy back to its
+original image; kept copies stay until you remove them. TOS ROM images are looked for in `roms/` in the data folder.
+
+Pictures: **pixels** (an Image) draw in kitty and Ghostty. **Cells** (a Raster of braille or half-block
+characters, two colours a cell) draw in any terminal. `auto` picks pixels when the environment names kitty or
+Ghostty, and cells under tmux and in iTerm2, whose Image shows a picture file as its text. When a pixel picture is
+refused because the terminal draws its text instead, `auto` falls back to cells until the mod reloads. The
+desktop app, VS Code and the mobile app show the status block and the newest screenshot path, not the live picture.
+
+Files: the run folder is `emu/run/` in the data folder (Hatari's log, C: and D:, the working copies), screenshots go to
+`emu/shots/`, and the live pictures are files in `/dev/shm/atari-emu-<uid>/`, removed when the emulator ends.
+
 ## What is in this repository
 
 - `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
 - `scripts/`: the workers, one JSON line per event, each usable by hand (`/usr/bin/python3 -I scripts/NAME.py`
   prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
-  `floppylab.py`, `stprobe.py`, `remote.py`.
+  `floppylab.py`, `stprobe.py`, `remote.py`, `emu.py`.
 - `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
   `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`, `rccheck`, `remote`, `gdshim`, `keytest`) and the
   Hatari tests of STIMAGE, STWRITE and STPROBE. `probe.S` has no build target.
@@ -221,6 +267,15 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - MSA conversion was checked against its own output, not third-party archives.
 - Booster install, update, delete and reboot have not been run against a device; launch and set have.
 - The mod's tests use recorded worker output, not a cartridge, an ST or a floppy drive.
+- The emulator view's tests replay lines captured from the real `emu.py` (run with the mod's own arguments); the
+  test kit starts no process, so the mod and `emu.py` have not yet run together inside a live Claude Code session.
+  No test shows a real terminal painting the picture.
+- In Hatari, a drag that started on the empty desktop left REMOTE.ACC silent (3 of 3 tries; GEM's rubber-band
+  selection is the likely cause, not proven), so the mouse verbs stop answering; `/atari emu reset` brought it
+  back (1 of 1). A drag that starts on an icon works.
+- Which terminal draws pixels is read from the environment (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`, `TMUX`).
+  The fallback to cells keys on the words Claude Code gives when an Image draws its text, which are not a stable
+  interface, and on the documented tmux code.
 - No ST program binaries, no boot disk recipe, no TOS image and no software are included.
 - Factory reset and firmware upgrade of the cartridge are not offered; Booster's own page has them.
 - The cartridge's pages have no login. Keep it on a trusted LAN.

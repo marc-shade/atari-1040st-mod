@@ -3,11 +3,11 @@ import { atom, read, update } from 'claude-code'
 
 import type {
   AtariJob, CardListing, CartridgeApp, CartridgeMode, CartridgeState, DevopsState, DeviceInfo, DiskMedia, DiskRunner,
-  ImageShelf, LibraryCheck, RemoteState, StudioMenu, UsbDrive,
+  EmulatorState, ImageShelf, LibraryCheck, RemoteState, StudioMenu, UsbDrive,
 } from '../types'
 import { remoteAck } from './describe'
 import type { Ran } from './describe'
-import { IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, release, s, shellQuote, slot, workerEnv } from './state'
+import { EMU_IDLE, IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, release, s, shellQuote, slot, workerEnv } from './state'
 import type { Device, Dollar, Ev, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
@@ -20,10 +20,11 @@ const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null a
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
 const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as RemoteState, { shape: 'remote-1' })
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
+const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 
-export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py' | 'remote.py'
+export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py' | 'remote.py' | 'emu.py'
 
-/** The workers that talk to the cartridge: each takes --host first. */
+/** The workers that talk to the cartridge: each takes --host first. emu.py is not one: it runs Hatari on this host. */
 const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py', 'stprobe.py', 'remote.py'])
 
 export function isNetworked(script: Script): boolean {
@@ -137,6 +138,12 @@ export function asMedia(m: Ev): DiskMedia {
 
 /** Fold one worker event into the state the pane draws. `listings: false` keeps a tree walk from replacing the shown folder. */
 export async function absorb($: Dollar, script: Script, ev: Ev, listings = true): Promise<void> {
+  // the emulator's short verbs: only a new screenshot is kept (serve's own events never come through here)
+  if (script === 'emu.py') {
+    const png = ev.ev === 'emu_shot' && ev.ok === true ? optStr(ev.png) : undefined
+    if (png) await update($, emulator, (x): EmulatorState => ({ ...x, shot: png }))
+    return
+  }
   if (script === 'remote.py') {
     const ack = remoteAck(ev) ?? remoteAck(o(ev.last))
     const png = ev.ev === 'shot' && ev.ok === true ? optStr(ev.png) : undefined

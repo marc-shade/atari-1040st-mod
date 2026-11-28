@@ -7,6 +7,7 @@ import type {
 } from '../types'
 import { describe, render } from './describe'
 import type { Ran } from './describe'
+import { emuHeld, emuStop } from './emu'
 import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, release, s, size, slot, stamp } from './state'
 import type { Device, Dollar, Ev, Running } from './state'
 
@@ -430,6 +431,14 @@ export function atariWrite($: Dollar, image: string, format: boolean, noverify: 
  * until the runner is idle. A second stop releases the slot at once, whatever still runs.
  */
 export async function stopRunning($: Dollar): Promise<string> {
+  // the emulator is held outside the slot: stop ends it too, and says so
+  const emulated = emuHeld() ? await emuStop($) : undefined
+  const words = await stopJob($)
+  if (!emulated) return words
+  return words === 'nothing is running' ? emulated : `${emulated}\n${words}`
+}
+
+async function stopJob($: Dollar): Promise<string> {
   const r = slot.running
   if (!r) return 'nothing is running'
   const onSt = r.onSt === true

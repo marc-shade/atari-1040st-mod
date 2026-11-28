@@ -1,17 +1,18 @@
-// The Atari 1040ST pane: the cartridge and the running job on top, five pages under them.
+// The Atari 1040ST pane: the cartridge and the running job on top, six pages under them.
 import { atom, read, update } from 'claude-code'
 import type { RenderInput } from 'claude-code'
 
 import type {
   AtariView, CardListing, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
-  ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
+  EmulatorState, ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
 } from '../types'
 import { RIG } from './actions'
 import {
   atariImage, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts, stopRunning, usbImage,
   usbProbe, usbWatch,
 } from './domain'
-import { IDLE, cfg, clock, failed, now, size, slot } from './state'
+import { emu, emuButton, emuHeld, emuStart, emuStop, emuType, gridFor, pictureMode, readCells, syncView, terminalPictures } from './emu'
+import { EMU_IDLE, IDLE, cfg, clock, failed, now, size, slot } from './state'
 import type { Dollar } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
@@ -34,10 +35,11 @@ const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape:
 const result = atom({ plugin: 'atari-1040st', key: 'result' } as const, null as DiskResult, { shape: 'result-1' })
 const runner = atom({ plugin: 'atari-1040st', key: 'runner' } as const, 'unknown' as DiskRunner, { shape: 'runner-1' })
 const log = atom({ plugin: 'atari-1040st', key: 'log' } as const, [] as LogLine[], { shape: 'log-1' })
+const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 import { long, run } from './work'
 
-const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig']
-const VIEW_TITLES: Record<AtariView, string> = { studio: 'Studio', floppies: 'Floppies', card: 'Card', library: 'Library', rig: 'Rig' }
+const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator']
+const VIEW_TITLES: Record<AtariView, string> = { studio: 'Studio', floppies: 'Floppies', card: 'Card', library: 'Library', rig: 'Rig', emulator: 'Emulator' }
 
 const COLORS = { ok: 0x3fb950, partial: 0xd29922, fail: 0xf85149, pending: 0x3a3f4b, active: 0x58a6ff, bgFail: 0x2a0f0f, none: 0x01000000 } as const
 const GLYPH: Record<TrackState, number> = { ok: 0x2588, partial: 0x2593, fail: 0x00d7, pending: 0x00b7, active: 0x2588 }
@@ -104,7 +106,7 @@ const when = (at: number) => new Date(at).toISOString().slice(5, 16).replace('T'
 
 export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
   {
-    const { Box, Text, Button } = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = $.ui.resolve(e)
     const width = Math.max(30, e.props.bodyColumns - 2)
     const v = await read($, view)
     const c = await read($, cartridge)
@@ -120,6 +122,78 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
     const eta = j.disk && j.totalTracks && j.doneTracks && j.phase === 1 ? (j.elapsed / j.doneTracks) * (j.totalTracks - j.doneTracks) : 0
     const press = (what: string, f: () => Promise<unknown>) => () => { void f().catch(err => failed($, what, err)) }
     const ls = (via: 'card' | 'files', path: string) => press('listing', () => run($, via === 'files' ? 'files.py' : 'card.py', ['ls', path], 30000))
+    const terminal = e.surface === 'terminal'
+    // the room the picture may take: kept for emu start, so serve starts at the grid this pane wants
+    if (terminal) {
+      emu.paneWidth = width
+      emu.paneRows = e.props.scroll.bodyRows
+    }
+
+    const emulatorPage = async () => {
+      const em = await read($, emulator)
+      const held = emu.held
+      const live = emuHeld() && held !== null
+      const running = live && em.state === 'running'
+      const why = em.state === 'off' ? undefined : !live && (em.state === 'running' || em.state === 'starting') ? 'the mod reloaded' : em.reason ?? em.error
+      const head = running ? `Hatari running (pid ${em.pid ?? '?'})` : live ? 'Hatari starting' : `Hatari not running${why ? `: ${why}` : ''}`
+      const term = await terminalPictures($)
+      const pick = pictureMode(em, term)
+      let picture: unknown = null
+      if (terminal) {
+        const { Image, Raster } = $.ui.resolve({ ...e, surface: 'terminal' as const })
+        const grid = gridFor(width, e.props.scroll.bodyRows, em.style)
+        const f = held?.frame
+        emu.want = running && pick.mode === 'cells' ? grid : null
+        if (!running) {
+          emu.drawn = null
+        } else if (pick.mode === 'pixels' && f) {
+          emu.drawn = { kind: 'pixels' }
+          picture = <Image key="emu-screen" source={{ file: f.rgb, format: 'rgb', width: f.w, height: f.h, generation: f.n }}
+            columns={Math.min(255, grid.cols)} rows={Math.min(255, grid.rows)}
+            alt="the emulated ST's screen: this terminal draws no pictures here (/atari emu display cells)" />
+        } else if (pick.mode === 'cells' && f) {
+          const cells = await readCells($, f)
+          emu.drawn = cells ? { kind: 'cells', cols: f.cols, rows: f.rows } : { kind: 'waiting' }
+          if (cells) picture = <Raster key="emu-cells" columns={f.cols} rows={f.rows} cells={cells} />
+        } else {
+          emu.drawn = { kind: 'waiting' }
+        }
+        if (running && !picture) picture = <Text color="inactive">waiting for serve's first picture</Text>
+        // the grid this pane wants goes to serve once per change, never per draw
+        if (emu.want) void syncView($).catch(err => failed($, 'emulator view', err))
+      }
+      const boot = em.boot === 'floppy' ? 'boots from A: like a real ST (AUTO runs; no mouse verbs)' : 'boots from C: with REMOTE.ACC (mouse verbs; A:\\AUTO does not run)'
+      const disk = (x: string | null | undefined, copy: boolean | null | undefined) =>
+        x ? `${x}${copy === true ? ' (working copy)' : copy === false ? ' (write-protected)' : ''}` : 'empty'
+      return (
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="column" borderStyle="round" borderColor={running ? 'success' : live ? 'suggestion' : 'subtle'} paddingX={1}>
+            <Text wrap="wrap" color={running ? 'success' : live ? 'suggestion' : em.error ? 'error' : 'inactive'}>{head}</Text>
+            {running && <Text wrap="truncate-end">TOS {em.tos ?? '?'}, {em.monitor === 'mono' ? 'mono' : 'colour'} monitor, {em.mem ?? '?'} MB, {boot}</Text>}
+            {running && <Text wrap="truncate-end">A: {disk(em.a, em.aCopy)}   B: {disk(em.b, em.bCopy)}</Text>}
+            {running && <Text wrap="truncate-end">accessory {em.accessory ?? 'not reported yet'}{typeof em.fps === 'number' ? `, ${em.fps} pictures a second` : ''}{typeof em.speed === 'number' ? `, speed ${em.speed}` : ''}</Text>}
+            {live && em.error && <Text wrap="wrap" color="error">last error: {em.error}</Text>}
+            {live && emu.viewError && <Text wrap="wrap" color="warning">cell grid not changed: {emu.viewError}</Text>}
+            {live && emu.lastDeny && <Text wrap="wrap" color="warning">picture not updated: {emu.lastDeny}</Text>}
+            {!live && <Text wrap="wrap" color="inactive">/atari emu start [IMAGE] boots Hatari here (TOS 1.00, colour, 1 MB); --floppy boots from A: like a real ST</Text>}
+            {terminal && <Text wrap="truncate-end" dimColor>display: {pick.mode} ({pick.why})</Text>}
+            {em.shot && <Text wrap="wrap" dimColor>screenshot {em.shot}</Text>}
+          </Box>
+          {running && terminal && <Box marginTop={1}>{picture as never}</Box>}
+          {running && !terminal && <Text color="inactive" wrap="wrap">the live picture needs the terminal: this surface draws no Raster or Image. /atari emu shot saves a PNG.</Text>}
+          {live && (
+            <Input key="emu-type" label="type into the ST" placeholder="text, Enter sends it (40 ms a key)"
+              onSubmit={(value: string) => press('type', () => emuType($, value))()} />
+          )}
+          <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+            <Button key="emu-start" hotkey="u" dimColor={live} onPress={press('emulator start', () => emuStart($, {}))}>Start (no disk)</Button>
+            <Button key="emu-stop" hotkey="x" dimColor={!live} onPress={press('emulator stop', () => emuStop($))}>Stop</Button>
+            <Button key="emu-reset" hotkey="r" dimColor={!running} onPress={press('emulator reset', () => emuButton($, ['reset']))}>Reset</Button>
+            <Button key="emu-shot" hotkey="o" dimColor={!running} onPress={press('emulator shot', () => emuButton($, ['shot']))}>Shot</Button>
+          </Box>
+        </Box>
+      )
+    }
 
     const studioPage = async () => {
       const mn = await read($, menu)
@@ -164,7 +238,6 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       const heads = geo?.heads || m?.heads || 2
       const cyls = geo?.cylinders || m?.cylinders || 80
       const columns = Math.max(10, Math.min(cyls, width - 4))
-      const terminal = e.surface === 'terminal'
       const headRow = (h: number) => {
         const runs: { color: string; text: string }[] = []
         for (const cell of headCells(list, heads, h, cyls, columns)) {
@@ -341,8 +414,13 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       )
     }
 
+    // a pane on another page draws no picture: frames have nothing to repaint
+    if (terminal && v !== 'emulator') {
+      emu.drawn = null
+      emu.want = null
+    }
     const page = v === 'studio' ? await studioPage() : v === 'floppies' ? await floppiesPage() : v === 'card' ? await cardPage()
-      : v === 'library' ? await libraryPage() : await rigPage()
+      : v === 'library' ? await libraryPage() : v === 'emulator' ? await emulatorPage() : await rigPage()
     const rc = await read($, remote)
 
     return (
@@ -399,7 +477,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           <Button key="files" hotkey="f" dimColor={!atBooster} onPress={press('launch files', () => cartLaunch($, 'files'))}>File Manager</Button>
           <Button key="studio" hotkey="e" dimColor={!atBooster} onPress={press('launch studio', () => cartLaunch($, 'studio'))}>Studio mode</Button>
           <Button key="back" hotkey="k" dimColor={mode !== 'files'} onPress={press('back to Booster', () => cartBack($))}>To Booster</Button>
-          <Button key="stop" hotkey="s" dimColor={!slot.running} onPress={press('stop', () => stopRunning($))}>Stop</Button>
+          <Button key="stop" hotkey="s" dimColor={!slot.running && !emuHeld()} onPress={press('stop', () => stopRunning($))}>Stop</Button>
         </Box>
 
         {page}

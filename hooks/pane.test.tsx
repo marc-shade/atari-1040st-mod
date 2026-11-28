@@ -416,7 +416,7 @@ test('help covers every group, and neither help nor the rig card names a synth t
   engine(on)
   await $.session.start(START)
   const help = (await $.command.run({ command: 'atari', args: 'help', ...TYPED })).text ?? ''
-  for (const verb of ['cart launch', 'card sync', 'fm mkst', 'st write', 'st image', 'usb verify', 'img st2msa', 'menu push', 'studio build', 'lib titles', 'midi ports']) {
+  for (const verb of ['cart launch', 'card sync', 'fm mkst', 'st write', 'st image', 'usb verify', 'img st2msa', 'menu push', 'studio build', 'lib titles', 'midi ports', 'emu start', 'emu display']) {
     expect(help).toContain(`/atari ${verb}`)
   }
   const rig = (await $.command.run({ command: 'atari', args: 'rig', ...TYPED })).text ?? ''

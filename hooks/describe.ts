@@ -28,6 +28,34 @@ export function remoteAck(ev: Ev): string | undefined {
   return `ACK ${session} ${seq} ${status}, mouse ${x}, ${y}, rez ${rez}` + (status === 'err' && error ? ` (${error})` : '')
 }
 
+const drive = (v: unknown, copy: unknown): string => (typeof v === 'string' && v ? `${v}${copy === true ? ' (working copy)' : copy === false ? ' (write-protected)' : ''}` : 'empty')
+/** A drive's own flag (a_copy / b_copy); a line from before the worker printed those carries one flag for both. */
+const driveCopy = (ev: Ev, d: 'a' | 'b'): unknown => (`${d}_copy` in ev ? ev[`${d}_copy`] : ev.copy)
+/** Where serve kept earlier working copies instead of replacing them (the run's or the insert's "kept"). */
+export function keptWords(ev: Ev): string {
+  const kept = Array.isArray(ev.kept) ? ev.kept.filter((x): x is string => typeof x === 'string' && x !== '') : []
+  if (!kept.length) return ''
+  return kept.length === 1 ? `; the earlier working copy was kept as ${kept[0]}` : `; the earlier working copies were kept as ${kept.join(', ')}`
+}
+
+/** What an emulator runs: Hatari's pid, the TOS, the monitor, the memory, how it boots, the drives. */
+export function emuWhat(ev: Ev): string {
+  const boot = ev.boot === 'floppy' ? 'boots from A: (AUTO runs; no mouse verbs)' : ev.boot === 'hd' ? 'boots from C: (REMOTE.ACC: mouse verbs)' : `boot ${s(ev.boot, '?')}`
+  return `Hatari pid ${s(ev.pid, '?')}, TOS ${s(ev.tos, '?')}${ev.rom ? ` (${s(ev.rom)}${ev.rom_crc ? `, crc ${s(ev.rom_crc)}` : ''})` : ''}, ` +
+    `${ev.monitor === 'mono' ? 'mono' : 'colour'} monitor, ${s(ev.mem, '?')} MB, ${boot}; A: ${drive(ev.a, driveCopy(ev, 'a'))}, B: ${drive(ev.b, driveCopy(ev, 'b'))}`
+}
+
+function emuLine(ev: Ev): string[] {
+  switch (ev.state) {
+    case 'starting': return [`emulator starting: TOS ${s(ev.tos, '?')}, ${s(ev.monitor, 'color')} monitor, ${s(ev.mem, '?')} MB, ${s(ev.boot, 'hd')} boot`]
+    case 'running': return [`emulator running: ${emuWhat(ev)}${ev.run ? `; run folder ${s(ev.run)}` : ''}${keptWords(ev)}`]
+    case 'status': return [`emulator: ${typeof ev.fps === 'number' ? `${ev.fps} pictures a second` : 'status'}${typeof ev.speed === 'number' ? `, speed ${ev.speed}` : ''}${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}`]
+    // code is Hatari's own exit status (negative: the signal that ended it), not serve's exit
+    case 'stopped': return [`emulator stopped: ${s(ev.reason, 'no reason given')}${ev.code === undefined || ev.code === null ? '' : ` (Hatari exit status ${s(ev.code)})`}`]
+    default: return [compact(ev)]
+  }
+}
+
 /** One event as zero or more lines. Progress ticks say nothing here: the pane follows them. */
 export function describe(ev: Ev): string[] {
   switch (ev.ev) {
@@ -226,6 +254,25 @@ export function describe(ev: Ev): string[] {
       return lines
     }
     case 'image_error': case 'write_error': case 'verify_error': return [`ERROR: ${s(ev.reason ?? ev.error)}`]
+
+    // ---- the emulator (emu.py)
+    case 'frame': return []
+    case 'emu': return emuLine(ev)
+    case 'emu_status': return [ev.running === true ? `emulator running: ${emuWhat(ev)}` +
+      `${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}${typeof ev.fps === 'number' ? `, ${ev.fps} pictures a second` : ''}` : 'no emulator is running']
+    case 'emu_key': return [ev.ok === false ? `keys refused: ${s(ev.error, 'unknown error')}` : `sent ${n(ev.sent)} key events`]
+    // REMOTE.ACC's ACK names a refused command as [index, word], as remoteAck reads it
+    case 'emu_mouse': return [ev.ok === true ? `mouse at ${s(ev.x)}, ${s(ev.y)} (rez ${s(ev.rez, '?')})`
+      : `mouse refused: ${Array.isArray(ev.error) ? `command ${s(ev.error[0])}: ${s(ev.error[1])}` : s(ev.error, 'unknown error')}`]
+    case 'emu_shot': return [ev.ok === true ? `screenshot PNG: ${s(ev.png)} (${s(ev.w)} x ${s(ev.h)}, rez ${s(ev.rez, '?')}); its pixels are click coordinates`
+      : `screenshot failed: ${s(ev.error, 'unknown error')}`]
+    case 'emu_insert': return [ev.ok === false ? `drive ${s(ev.drive, 'a').toUpperCase()}: refused: ${s(ev.error, 'unknown error')}`
+      : `drive ${s(ev.drive, 'a').toUpperCase()}: now holds ${s(ev.file)}${ev.copy === true ? ` (a working copy, writable: ${s(ev.mounted)})` : ev.copy === false ? ' (write-protected)' : ''}${keptWords(ev)}`]
+    case 'emu_eject': return [ev.ok === false ? `drive ${s(ev.drive, 'a').toUpperCase()}: refused: ${s(ev.error, 'unknown error')}`
+      : `drive ${s(ev.drive, 'a').toUpperCase()}: is empty${ev.file ? ` (took out ${s(ev.file)})` : ''}`]
+    case 'emu_reset': return [ev.ok === false ? `reset refused: ${s(ev.error, 'unknown error')}` : `${ev.cold === true ? 'cold' : 'warm'} reset sent to the emulated ST`]
+    case 'emu_view': return [ev.ok === false ? `cell grid refused: ${s(ev.error, 'unknown error')}` : `cell picture now ${s(ev.cols)} x ${s(ev.rows)}, ${s(ev.style)}`]
+    case 'emu_stop': return ['emulator stopped']
     default: return [compact(ev)]
   }
 }
