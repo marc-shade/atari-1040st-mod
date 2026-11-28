@@ -601,6 +601,48 @@ def wait_until(pred, seconds):
     return pred()
 
 
+class FrameFolderTest(unittest.TestCase):
+    """the picture folder sits in a shared directory (/dev/shm): never follow or reuse what someone else put there"""
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-frames-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_new_folder_is_private(self):
+        d = os.path.join(self.tmp, "frames")
+        emu.make_frames_dir(d)
+        st = os.lstat(d)
+        self.assertTrue(stat.S_ISDIR(st.st_mode))
+        self.assertEqual(st.st_mode & 0o777, 0o700)
+
+    def test_symlink_in_its_place_is_refused_and_target_untouched(self):
+        target = os.path.join(self.tmp, "elsewhere")
+        os.mkdir(target)
+        open(os.path.join(target, "keep.txt"), "w").close()
+        d = os.path.join(self.tmp, "frames")
+        os.symlink(target, d)
+        with self.assertRaises(OSError):
+            emu.make_frames_dir(d)
+        emu.remove_frames_dir(d)
+        self.assertTrue(os.path.exists(os.path.join(target, "keep.txt")))
+
+    def test_open_folder_is_refused(self):
+        d = os.path.join(self.tmp, "frames")
+        os.mkdir(d, 0o700)
+        os.chmod(d, 0o777)
+        with self.assertRaises(OSError):
+            emu.make_frames_dir(d)
+
+    def test_own_private_folder_is_reused_and_removed(self):
+        d = os.path.join(self.tmp, "frames")
+        os.mkdir(d, 0o700)
+        emu.make_frames_dir(d)
+        open(os.path.join(d, "x"), "w").close()
+        emu.remove_frames_dir(d)
+        self.assertFalse(os.path.lexists(d))
+
+
 class Serve:
     """emu.py serve as a child process, its stdout lines collected with arrival times"""
 

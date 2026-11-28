@@ -137,6 +137,32 @@ def frames_dir():
     return os.path.join(run_dir(), "frames")
 
 
+def make_frames_dir(path):
+    """Create the private picture folder, or reuse it only if it is a real folder of ours with no access for others.
+    It lives in a shared directory (/dev/shm), so a symlink or someone else's folder in its place is refused."""
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise PermissionError(errno.EPERM, "the picture folder is not a private folder of this user "
+                                  "(a symlink, another owner or open permissions); remove it or set ATARI_EMU_FRAMES", path)
+    os.chmod(path, 0o700)  # checked above: a real folder, not a symlink
+
+
+def remove_frames_dir(path):
+    """Remove the picture folder; a symlink in its place is unlinked, never followed."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+    elif st.st_uid == os.getuid():
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def hatari_bin():
     if os.environ.get("ATARI_HATARI"):
         return os.environ["ATARI_HATARI"]
@@ -906,11 +932,11 @@ class Serve:
             with contextlib.suppress(FileNotFoundError, IsADirectoryError):
                 os.unlink(os.path.join(self.run, n))
         remove_ro_mounts(self.run)
-        shutil.rmtree(self.frames, ignore_errors=True)
+        remove_frames_dir(self.frames)
 
     def open_channels(self):
-        os.makedirs(self.frames, mode=0o700, exist_ok=True)
-        os.chmod(self.frames, 0o700)
+        os.makedirs(os.path.dirname(self.frames) or ".", exist_ok=True)
+        make_frames_dir(self.frames)
         self.wake_r, self.wake_w = os.pipe()
         os.set_blocking(self.wake_r, False)
         os.set_blocking(self.wake_w, False)
@@ -998,7 +1024,7 @@ class Serve:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(self.run, n))
         remove_ro_mounts(self.run)
-        shutil.rmtree(self.frames, ignore_errors=True)
+        remove_frames_dir(self.frames)
         if self.out_file:
             self.out_file.close()
         return code
