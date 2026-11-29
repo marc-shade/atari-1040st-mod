@@ -228,8 +228,11 @@ export type RemoteState = { ack?: string; png?: string } | null
 /** How the Emulator view draws the screen: pixels (an Image, kitty or Ghostty), cells (a Raster, any terminal), or auto. */
 export type EmuDisplay = 'auto' | 'pixels' | 'cells'
 
-/** The cell picture's glyphs: braille (2 x 4 dots a cell, two colours) or half blocks (two colours a cell, upper and lower). */
-export type EmuStyle = 'braille' | 'half'
+/**
+ * The cell picture's glyphs, two colours a cell: quad (2 x 2 solid blocks, the default), braille (2 x 4 dots: finest,
+ * but dotted in most terminal fonts) or half (U+2580, upper and lower half: coarsest).
+ */
+export type EmuStyle = 'quad' | 'braille' | 'half'
 
 /**
  * The emulated ST (Hatari under scripts/emu.py serve), as its sparse events said it. Frames never pass through here:
@@ -272,6 +275,11 @@ export type EmulatorState = {
   accessory?: string
   display: EmuDisplay
   style: EmuStyle
+  /**
+   * true once `emu cells` chose `style`. A value stored before quad existed has none, and its braille was that
+   * version's default, so it reads as quad (cellStyle in hooks/emu.ts); its half was always chosen and holds.
+   */
+  styleSet?: boolean
   /** the newest screenshot PNG on this host */
   shot?: string
   at: number

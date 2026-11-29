@@ -18,7 +18,9 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
                           new --copy would replace is kept as <run>/a-copy-<UTC stamp>.<ext> (named in "kept")
     --fps N               1..15 pictures a second at most, default 10
     --tools DIR           where REMOTE.ACC is (default $ATARI_HOME/tools, then $ATARI_HOME/build/remote/tools)
-    --cols C --rows R --style braille|half    the first cell grid (default 80 x 30 braille)
+    --cols C --rows R --style quad|braille|half    the first cell grid (default 80 x 30 quad). quad: 2 x 2 solid
+                          blocks a cell (U+2580..U+259F); braille: 2 x 4 dots a cell, finer but dotted in most terminal
+                          fonts; half: U+2580, upper and lower half, coarsest
   Events: {"ev":"emu","state":"starting",...} once; {"ev":"emu","state":"running","pid","tos","rom","rom_crc",
   "monitor","mem","boot","a","b","copy","a_copy","b_copy","run","frames",...,"kept"?} once the first picture is
   decoded (a_copy / b_copy: true a writable working copy, false write-protected, null empty; kept: where earlier
@@ -47,7 +49,7 @@ Short verbs (one result event, then exit):
   insert PATH [--drive a|b] [--copy]    {"ev":"emu_insert","ok":true,"drive","file","mounted","copy","kept"}
   eject [--drive a|b]             {"ev":"emu_eject","ok":true,"drive","file"}
   reset [--cold]                  {"ev":"emu_reset","ok":true,"cold":bool}
-  view [--cols C] [--rows R] [--style braille|half]   the cell grid serve renders (C 20..256, R 8..128)
+  view [--cols C] [--rows R] [--style quad|braille|half]   the cell grid serve renders (C 20..256, R 8..128)
 Exit: 0 ok; 2 no emulator is running; 3 the emulator or the accessory refused or timed out; 4 bad arguments.
 
 Files: run folder $ATARI_HOME/emu/run (0700: lock, state.json, ctl.sock, fifo, trace, hd/C, hd/D/REMOTE, home,
@@ -237,6 +239,11 @@ def screen_rgb(s):
 
 # braille dot (column, row) for bits 0..7 of the cell's code point offset
 BRAILLE_DOTS = ((0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3))
+# quadrant (column, row) for mask bits 0..3 (UL 1, UR 2, LL 4, LR 8), and the block element drawing each mask
+QUADS = ((0, 0), (1, 0), (0, 1), (1, 1))
+QUAD_GLYPHS = (0x20, 0x2598, 0x259D, 0x2580, 0x2596, 0x258C, 0x259E, 0x259B,
+               0x2597, 0x259A, 0x2590, 0x259C, 0x2584, 0x2599, 0x259F, 0x2588)
+STYLES = ("quad", "braille", "half")
 PACK = struct.Struct("<III").pack
 _PLANS = {}
 
@@ -249,11 +256,21 @@ def _samples(n_px, n_units):
 
 
 def _plan(w, h, cols, rows, style):
-    """-> (itemgetter over the pixel offsets each cell samples, in cell order; samples per cell; per dot or half)"""
+    """-> (itemgetter over the pixel offsets each cell samples, in cell order; samples per cell; per dot, quadrant
+    or half)"""
     key = (w, h, cols, rows, style)
     if key not in _PLANS:
         offs = []
-        if style == "braille":
+        if style == "quad":
+            xs, sx = _samples(w, 2 * cols)
+            ys, sy = _samples(h, 2 * rows)
+            for r in range(rows):
+                for c in range(cols):
+                    for dx, dy in QUADS:
+                        offs.extend(y * w + x for y in ys[2 * r + dy] for x in xs[2 * c + dx])
+            sub = sx * sy
+            per = 4 * sub
+        elif style == "braille":
             xs, sx = _samples(w, 2 * cols)
             ys, sy = _samples(h, 4 * rows)
             for r in range(rows):
@@ -307,20 +324,28 @@ class _Ctx:
         return t
 
 
-def _braille_cell(chunk, sub, ctx):
-    """the cell's most common colour is the background, the second the dots; pixels of further colours go to the
-    nearer of the two (a tie to the dots); a dot is on when any of its samples is dot-coloured"""
+def _two(chunk):
+    """-> (background, foreground) palette indices: the most common and the second most common (equal counts: the
+    lower index first); None for a one-colour cell"""
     present = set(chunk)
     if len(present) == 1:
-        c = ctx.colors[chunk[0]]
-        return PACK(0x20, c, c)
+        return None
     if len(present) == 2:
         a, b = present
         na, nb = chunk.count(a), chunk.count(b)
-        bg, fg = (a, b) if na > nb or (na == nb and a < b) else (b, a)
-    else:
-        order = sorted(present, key=lambda v: (-chunk.count(v), v))
-        bg, fg = order[0], order[1]
+        return (a, b) if na > nb or (na == nb and a < b) else (b, a)
+    order = sorted(present, key=lambda v: (-chunk.count(v), v))
+    return order[0], order[1]
+
+
+def _braille_cell(chunk, sub, ctx):
+    """the cell's most common colour is the background, the second the dots; pixels of further colours go to the
+    nearer of the two (a tie to the dots); a dot is on when any of its samples is dot-coloured"""
+    pair = _two(chunk)
+    if pair is None:
+        c = ctx.colors[chunk[0]]
+        return PACK(0x20, c, c)
+    bg, fg = pair
     t = chunk.translate(ctx.ink(fg, bg))
     if sub == 1:
         mask = MASK8[t]
@@ -332,6 +357,26 @@ def _braille_cell(chunk, sub, ctx):
     return PACK(0x2800 | mask, ctx.colors[fg], ctx.colors[bg])
 
 
+def _quad_cell(chunk, sub, ctx):
+    """2 x 2 solid blocks in two colours chosen as for braille; a quadrant is foreground when at least half of its
+    samples are foreground-coloured. A cell drawn in one colour (one colour present, or no quadrant reaching half) is
+    a space on that colour"""
+    pair = _two(chunk)
+    if pair is None:
+        c = ctx.colors[chunk[0]]
+        return PACK(0x20, c, c)
+    bg, fg = pair
+    t = chunk.translate(ctx.ink(fg, bg))
+    mask = 0
+    for q in range(4):
+        if 2 * t.count(1, q * sub, (q + 1) * sub) >= sub:
+            mask |= 1 << q
+    if mask == 0:
+        c = ctx.colors[bg]
+        return PACK(0x20, c, c)
+    return PACK(QUAD_GLYPHS[mask], ctx.colors[fg], ctx.colors[bg])
+
+
 def _average(seg, ctx):
     n = len(seg)
     h = n // 2
@@ -341,6 +386,9 @@ def _average(seg, ctx):
 
 def _half_cell(chunk, sub, ctx):
     return PACK(0x2580, _average(chunk[:sub], ctx), _average(chunk[sub:], ctx))
+
+
+CELLS = {"quad": _quad_cell, "braille": _braille_cell, "half": _half_cell}
 
 
 # QUANT[levels][v]: channel value v put on a grid of that many levels
@@ -365,8 +413,9 @@ def _bound_pairs(out, max_pairs):
 
 def render_cells(s, cols, rows, style, cache, max_pairs=MAX_PAIRS):
     """The picture as cols x rows Raster cells: cols*rows little-endian u32 triplets (code point, fg 0xRRGGBB, bg),
-    row by row. braille: 2 x 4 dots a cell; half: U+2580, foreground the upper half, background the lower, colours
-    averaged over the samples. cache: a dict kept between frames (cells by their samples)."""
+    row by row. quad: 2 x 2 solid blocks a cell (the quadrant block elements); braille: 2 x 4 dots a cell; half:
+    U+2580, foreground the upper half, background the lower, colours averaged over the samples. cache: a dict kept
+    between frames (cells by their samples)."""
     getter, per, sub = _plan(s.w, s.h, cols, rows, style)
     canon = bytearray(range(256))                     # indices of one colour become the first such index
     first = {}
@@ -377,7 +426,7 @@ def render_cells(s, cols, rows, style, cache, max_pairs=MAX_PAIRS):
         cache.clear()
         cache["key"], cache["memo"], cache["ctx"] = ckey, {}, _Ctx(s.colors)
     memo, ctx = cache["memo"], cache["ctx"]
-    cell = _braille_cell if style == "braille" else _half_cell
+    cell = CELLS[style]
     samples = bytes(getter(s.idx)).translate(canon)
     out = []
     append = out.append
@@ -676,8 +725,8 @@ def _bounded(o, name, lo, hi, default):
 
 def _style(o, default):
     v = o.get("--style", default)
-    if v not in ("braille", "half"):
-        raise EmuError(BAD_ARGS, f"--style takes braille or half, not {v!r}")
+    if v not in STYLES:
+        raise EmuError(BAD_ARGS, f"--style takes quad, braille or half, not {v!r}")
     return v
 
 
@@ -692,7 +741,7 @@ def parse_serve(args):
     r = {"a": o.get("--image"), "b": o.get("--image-b"), "tos": o.get("--tos", "1.00"), "monitor": o.get("--monitor", "color"),
          "mem": o.get("--mem", 1), "boot": o.get("--boot", "hd"), "copy": bool(o.get("--copy")),
          "fps": _bounded(o, "--fps", 1, 15, 10), "tools": o.get("--tools"), "cols": _bounded(o, "--cols", 20, 256, 80),
-         "rows": _bounded(o, "--rows", 8, 128, 30), "style": _style(o, "braille")}
+         "rows": _bounded(o, "--rows", 8, 128, 30), "style": _style(o, "quad")}
     if r["monitor"] not in ("color", "mono"):
         raise EmuError(BAD_ARGS, f"--monitor takes color or mono, not {r['monitor']!r}")
     if r["mem"] not in (1, 2, 4):
@@ -1482,8 +1531,8 @@ class Serve:
         elif op == "view":
             cols, rows, style = req.get("cols", self.cols), req.get("rows", self.rows), req.get("style", self.style)
             if not (isinstance(cols, int) and 20 <= cols <= 256 and isinstance(rows, int) and 8 <= rows <= 128
-                    and style in ("braille", "half")):
-                raise EmuError(BAD_ARGS, "view takes cols 20..256, rows 8..128, style braille or half")
+                    and style in STYLES):
+                raise EmuError(BAD_ARGS, "view takes cols 20..256, rows 8..128, style quad, braille or half")
             self.cols, self.rows, self.style = cols, rows, style
             if self.last_neo is not None and self.running_sent:
                 self.take_frame(force=True)
@@ -1828,14 +1877,14 @@ def run_verb(verb, rest):
     if verb == "view":
         o, pos = parse_opts(rest, {"--cols": "int", "--rows": "int", "--style": "str"})
         if pos:
-            raise EmuError(BAD_ARGS, "usage: emu.py view [--cols C] [--rows R] [--style braille|half]")
+            raise EmuError(BAD_ARGS, "usage: emu.py view [--cols C] [--rows R] [--style quad|braille|half]")
         fields = {}
         if "--cols" in o:
             fields["cols"] = _bounded(o, "--cols", 20, 256, 80)
         if "--rows" in o:
             fields["rows"] = _bounded(o, "--rows", 8, 128, 30)
         if "--style" in o:
-            fields["style"] = _style(o, "braille")
+            fields["style"] = _style(o, "quad")
         res = request("view", **fields)
         emit("emu_view", ok=True, cols=res["cols"], rows=res["rows"], style=res["style"])
         return OK

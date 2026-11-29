@@ -118,6 +118,21 @@ export function gridFor(width: number, bodyRows: number, style: EmuStyle): Grid 
   return { cols, rows, style }
 }
 
+/**
+ * The cell style to draw with. A value stored before quad existed (no styleSet) holding braille holds that
+ * version's default, not a choice, so it draws quad; half was only ever chosen and holds.
+ */
+export function cellStyle(em: EmulatorState): EmuStyle {
+  if (em.style === 'half') return 'half'
+  return em.style === 'braille' && em.styleSet === true ? 'braille' : 'quad'
+}
+
+const CELL_WORDS: Record<EmuStyle, string> = {
+  quad: '2 x 2 solid blocks a cell in two colours: solid areas, the default',
+  braille: '2 x 4 dots a cell in two colours: the finest detail, but dotted in most terminal fonts',
+  half: 'two colours a cell, top and bottom: coarsest',
+}
+
 const sameGrid = (a: Grid | null, b: Grid | null): boolean => !!a && !!b && a.cols === b.cols && a.rows === b.rows && a.style === b.style
 const base64Length = (bytes: number): number => 4 * Math.ceil(bytes / 3)
 
@@ -372,7 +387,7 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
   const already = 'the emulator is already running (one at a time): /atari emu stop first, or /atari emu insert to change its disk'
   if (emuHeld()) return already
   // the grid the pane would want, when it has drawn once; serve's default otherwise
-  const { style } = await read($, emulator)
+  const style = cellStyle(await read($, emulator))
   const grid = emu.paneWidth ? gridFor(emu.paneWidth, emu.paneRows || 40, style) : { cols: 80, rows: 30, style }
   const args = startArgs(i, grid)
   if (typeof args === 'string') return args
@@ -464,10 +479,10 @@ export async function emuDisplay($: Dollar, mode: string): Promise<string> {
 
 export async function emuCells($: Dollar, style: string): Promise<string> {
   const want = style.trim().toLowerCase()
-  if (want !== 'braille' && want !== 'half') return '/atari emu cells: the style is braille or half'
+  if (want !== 'quad' && want !== 'braille' && want !== 'half') return '/atari emu cells: the style is quad, braille or half'
   const st: EmuStyle = want
-  await update($, emulator, (x): EmulatorState => ({ ...x, style: st }))
-  return `cell style: ${st} (${st === 'braille' ? '2 x 4 dots a cell in two colours: sharp lines' : 'two colours a cell, top and bottom: smoother areas'}); the Emulator view asks serve for it at its next draw`
+  await update($, emulator, (x): EmulatorState => ({ ...x, style: st, styleSet: true }))
+  return `cell style: ${st} (${CELL_WORDS[st]}); the Emulator view asks serve for it at its next draw`
 }
 
 /** The pane's Input: type its text into the ST. */

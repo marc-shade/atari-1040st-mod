@@ -440,7 +440,7 @@ export const SPECS: Spec[] = [
   { group: 'emu', verb: 'reset', usage: '[--cold]', help: 'reset the emulated ST (warm; --cold clears its memory as a power cycle does)', plan: i => emuPlan('reset', ...flag(i.cold, '--cold')) },
   { group: 'emu', verb: 'display', usage: 'auto|pixels|cells', help: 'how the Emulator view draws the screen: pixels (kitty, Ghostty), cells (any terminal), or auto (the terminal decides; the default)',
     pos: ['display'], need: ['display'] },
-  { group: 'emu', verb: 'cells', usage: 'braille|half', help: 'the cell picture\'s glyphs: braille (2 x 4 dots a cell: sharp lines, the default) or half blocks (smoother areas)',
+  { group: 'emu', verb: 'cells', usage: 'quad|braille|half', help: 'the cell picture\'s glyphs: quad (2 x 2 solid blocks a cell, the default), braille (2 x 4 dots: finest, but dotted in most terminal fonts) or half (top and bottom: coarsest)',
     pos: ['style'], need: ['style'] },
 
   // ---- USB floppy drive

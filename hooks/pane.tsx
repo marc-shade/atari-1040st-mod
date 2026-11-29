@@ -11,7 +11,7 @@ import {
   atariImage, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts, stopRunning, usbImage,
   usbProbe, usbWatch,
 } from './domain'
-import { emu, emuButton, emuHeld, emuStart, emuStop, emuType, gridFor, pictureMode, readCells, syncView, terminalPictures } from './emu'
+import { cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, gridFor, pictureMode, readCells, syncView, terminalPictures } from './emu'
 import { EMU_IDLE, IDLE, cfg, clock, failed, now, size, slot } from './state'
 import type { Dollar } from './state'
 
@@ -141,7 +141,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       let picture: unknown = null
       if (terminal) {
         const { Image, Raster } = $.ui.resolve({ ...e, surface: 'terminal' as const })
-        const grid = gridFor(width, e.props.scroll.bodyRows, em.style)
+        const grid = gridFor(width, e.props.scroll.bodyRows, cellStyle(em))
         const f = held?.frame
         emu.want = running && pick.mode === 'cells' ? grid : null
         if (!running) {

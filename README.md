@@ -194,7 +194,7 @@ its screen live. It needs no cartridge and runs beside any disk job. One emulato
 | `insert IMAGE [--drive a\|b] [--copy]`, `eject [--drive a\|b]` | Change a disk while it runs. |
 | `reset [--cold]` | Warm reset, or cold (memory cleared). |
 | `display auto\|pixels\|cells` | How the view draws the screen. |
-| `cells braille\|half` | The glyphs of the cell picture. |
+| `cells quad\|braille\|half` | The glyphs of the cell picture. |
 
 Two boot arrangements:
 
@@ -213,8 +213,10 @@ with `--copy`; it is used as it is. A `--copy` of another image into the same dr
 under a new name, `a-copy-<UTC time>.st`, and the reply says which. Nothing copies a working copy back to its
 original image; kept copies stay until you remove them. TOS ROM images are looked for in `roms/` in the data folder.
 
-Pictures: **pixels** (an Image) draw in kitty and Ghostty. **Cells** (a Raster of braille or half-block
-characters, two colours a cell) draw in any terminal. `auto` picks pixels when the environment names kitty or
+Pictures: **pixels** (an Image) draw in kitty and Ghostty. **Cells** (a Raster of block or braille characters,
+two colours a cell) draw in any terminal, in one of three styles: `quad` (the default) draws 2 x 2 solid blocks a
+cell; `braille` has the finest detail, 2 x 4 dots a cell, but most terminal fonts draw each dot as a small round dot,
+so solid areas look dotted; `half` (upper and lower half) is the coarsest. `auto` picks pixels when the environment names kitty or
 Ghostty, and cells under tmux and in iTerm2, whose Image shows a picture file as its text. When a pixel picture is
 refused because the terminal draws its text instead, `auto` falls back to cells until the mod reloads. The
 desktop app, VS Code and the mobile app show the status block and the newest screenshot path, not the live picture.

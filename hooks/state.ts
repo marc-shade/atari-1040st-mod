@@ -60,8 +60,8 @@ export const IDLE: AtariJob = {
   elapsed: 0, startedAt: 0,
 }
 
-/** The emulator atom's initial value: nothing started, pictures chosen by the terminal, braille cells. */
-export const EMU_IDLE: EmulatorState = { state: 'off', display: 'auto', style: 'braille', at: 0 }
+/** The emulator atom's initial value: nothing started, pictures chosen by the terminal, quad cells. */
+export const EMU_IDLE: EmulatorState = { state: 'off', display: 'auto', style: 'quad', at: 0 }
 
 // The engine's scan reads a state value only where its atom is named in the same file, so every module that reads
 // or writes one declares it again with the same key, initial value and shape. These two are the ones used here.

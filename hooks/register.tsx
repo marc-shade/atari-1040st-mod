@@ -59,7 +59,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   drive: { type: 'string', description: 'emu_insert / emu_eject: a (the default) or b' },
   cold: { type: 'boolean', description: 'emu_reset: a cold reset (memory cleared, as at power on) instead of warm' },
   display: { type: 'string', description: 'emu_display: auto (the default: the terminal decides), pixels (kitty, Ghostty) or cells (any terminal)' },
-  style: { type: 'string', description: 'emu_cells: braille (the default: sharp lines) or half (half blocks: smoother areas)' },
+  style: { type: 'string', description: 'emu_cells: quad (the default: 2 x 2 solid blocks a cell), braille (2 x 4 dots: finest, but dotted in most terminal fonts) or half (top and bottom halves: coarsest)' },
   inner: { type: 'string', description: 'a path inside an image' },
   other: { type: 'string', description: 'img_compare: the second image; probe_diff: the second report (default latest)' },
   folder: { type: 'string', description: 'fm_mkst / fm_fetch / fm_dbget: the folder on the card; img_shelf: a folder on this host' },

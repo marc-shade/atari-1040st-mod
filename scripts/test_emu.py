@@ -194,6 +194,59 @@ class CellsTest(unittest.TestCase):
         cells = triplets(emu.render_cells(s, 2, 1, "half", {}))
         self.assertEqual(cells, [(0x2580, 0xBFBFBF, BLACK), (0x2580, WHITE, BLACK)])
 
+    # the quadrant glyph for each mask (UL 1, UR 2, LL 4, LR 8), written out from the Unicode block elements
+    QUAD_GLYPHS = (0x20, 0x2598, 0x259D, 0x2580, 0x2596, 0x258C, 0x259E, 0x259B,
+                   0x2597, 0x259A, 0x2590, 0x259C, 0x2584, 0x2599, 0x259F, 0x2588)
+
+    def test_quad_every_mask(self):
+        """16 cells of 4 x 2 pixels, cell m showing mask m: a quadrant (2 x 1 pixels, both sampled) holds one black
+        pixel when its bit is set. White is the more common colour (a 4 to 4 tie goes to the lower index), so black is
+        the foreground, and a quadrant half black is drawn black"""
+        top, bottom = "", ""
+        for m in range(16):
+            top += ("10" if m & 1 else "00") + ("10" if m & 2 else "00")
+            bottom += ("10" if m & 4 else "00") + ("10" if m & 8 else "00")
+        s = tiny(64, 2, [WHITE, BLACK], [top, bottom])
+        cells = triplets(emu.render_cells(s, 16, 1, "quad", {}))
+        expected = [(0x20, WHITE, WHITE)] + [(self.QUAD_GLYPHS[m], BLACK, WHITE) for m in range(1, 16)]
+        self.assertEqual(cells, expected)
+        self.assertEqual([c[0] for c in cells], [0x20, 0x2598, 0x259D, 0x2580, 0x2596, 0x258C, 0x259E, 0x259B,
+                                                 0x2597, 0x259A, 0x2590, 0x259C, 0x2584, 0x2599, 0x259F, 0x2588])
+
+    def test_quad_two_colours(self):
+        """2 x 2 pixels a cell, one sample a quadrant: the most common colour is the background, the second the
+        foreground (equal counts: the lower palette index first), further colours go to the nearer of the two (a tie
+        to the foreground); a one-colour cell is a space on that colour"""
+        colors = [GREEN, BLACK, WHITE, RED]
+        s = tiny(8, 2, colors, ["00231233",
+                                "13202133"])
+        cells = triplets(emu.render_cells(s, 4, 1, "quad", {}))
+        self.assertEqual(cells, [
+            (0x2584, BLACK, GREEN),     # green 2, black 1, red 1: black before red by index; red is nearer black
+            (0x2590, GREEN, WHITE),     # white 2; green before red by index; red is as near white as green: green
+            (0x259E, WHITE, BLACK),     # black 2, white 2: black (index 1) is the background
+            (0x20, RED, RED),           # one colour
+        ])
+
+    def test_quad_at_least_half(self):
+        """4 x 4 pixels a cell, 2 x 2 samples a quadrant: a quadrant is foreground when at least half of its samples
+        are; a cell whose quadrants are all less than half foreground is a space on the background"""
+        s = tiny(8, 4, [WHITE, BLACK], ["11101010",
+                                        "00000000",
+                                        "00111010",
+                                        "00100000"])
+        cells = triplets(emu.render_cells(s, 2, 1, "quad", {}))
+        # cell 0: UL 2 of 4, UR 1 of 4, LL 0, LR 3 of 4 -> UL + LR; cell 1: every quadrant 1 of 4 -> none
+        self.assertEqual(cells, [(0x259A, BLACK, WHITE), (0x20, WHITE, WHITE)])
+
+    def test_quad_is_the_default(self):
+        self.assertEqual(emu.parse_serve([])["style"], "quad")
+        self.assertEqual(emu.parse_serve(["--style", "braille"])["style"], "braille")
+        self.assertEqual(emu.parse_serve(["--style", "half"])["style"], "half")
+        with self.assertRaises(emu.EmuError) as e:
+            emu.parse_serve(["--style", "sextant"])
+        self.assertIn("quad, braille or half", str(e.exception))
+
     def test_pairs_bounded(self):
         colors = [((i * 37) % 256) << 16 | ((i * 91) % 256) << 8 | ((i * 53) % 256) for i in range(256)]
         rnd = random.Random(3)
@@ -205,11 +258,17 @@ class CellsTest(unittest.TestCase):
         cells = triplets(emu.render_cells(s, 64, 32, "half", {}))
         self.assertEqual(len(cells), 64 * 32)
         self.assertLessEqual(len({c[1:] for c in cells}), 1024)
+        raw = triplets(emu.render_cells(s, 64, 32, "quad", {}, max_pairs=10 ** 9))
+        self.assertGreater(len({c[1:] for c in raw}), 1024)          # quad needs bounding here too
+        cells = triplets(emu.render_cells(s, 64, 32, "quad", {}))
+        self.assertEqual(len(cells), 64 * 32)
+        self.assertLessEqual(len({c[1:] for c in cells}), 1024)
+        self.assertEqual([c[0] for c in cells], [c[0] for c in raw])  # bounding changes colours, never glyphs
 
     def test_sizes_for_every_resolution(self):
         for rez in (0, 1, 2):
             s = emu.decode_neo(neo(rez, [0x777] + [0x123] * 15, bytes(range(256)) * 125))
-            for style in ("braille", "half"):
+            for style in ("quad", "braille", "half"):
                 data = emu.render_cells(s, 80, 30, style, {})
                 self.assertEqual(len(data), 80 * 30 * 12)
 
@@ -735,7 +794,7 @@ class ServeTest(unittest.TestCase):
         first = s.wait("frame")
         self.assertTrue(first)
         self.assertEqual((first["n"], first["w"], first["h"], first["rez"], first["cols"], first["rows"],
-                          first["style"]), (1, 320, 200, 0, 80, 30, "braille"))
+                          first["style"]), (1, 320, 200, 0, 80, 30, "quad"))
         running = s.events("emu", "running")[0]
         self.assertEqual((running["a"], running["a_blank"]), (None, True))
         self.assertEqual(running["tos"], "1.00")
@@ -858,6 +917,16 @@ class ServeTest(unittest.TestCase):
         ev = s.wait("frame", n=n + 1)                 # the same picture, re-rendered for the new grid
         self.assertEqual((ev["cols"], ev["rows"], ev["style"]), (100, 37, "braille"))
         self.assertEqual(os.path.getsize(ev["cells"]), 100 * 37 * 12)
+        # the socket op takes quad too, and the quad file holds only spaces and quadrant block elements
+        n = len(s.events("frame"))
+        code, out = self.short("view", "--style", "quad")
+        self.assertEqual((code, out[-1]["style"], out[-1]["cols"], out[-1]["rows"]), (0, "quad", 100, 37))
+        ev = s.wait("frame", n=n + 1)
+        self.assertEqual((ev["cols"], ev["rows"], ev["style"]), (100, 37, "quad"))
+        self.assertTrue(ev["cells"].endswith("cells-100x37-quad.bin"), ev["cells"])
+        quad = triplets(open(ev["cells"], "rb").read())
+        self.assertEqual(len(quad), 100 * 37)
+        self.assertLessEqual({c[0] for c in quad}, set(CellsTest.QUAD_GLYPHS))
         out_png = os.path.join(self.tmp, "shot.png")
         code, out = self.short("shot", "--out", out_png)
         self.assertEqual((code, out[-1]["ev"], out[-1]["w"], out[-1]["h"], out[-1]["rez"], out[-1]["png"]),

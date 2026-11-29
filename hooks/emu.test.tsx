@@ -30,10 +30,11 @@ const HOME = '/home/user/atari-st'
 const FRAMES = '/dev/shm/atari-emu-1000'
 const GAME = `${HOME}/floppies/GAME.ST`
 
-const STARTING = "{\"state\": \"starting\", \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"copy\": false, \"fps\": 10, \"cols\": 80, \"rows\": 30, \"style\": \"braille\", \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"tools\": \"/home/user/atari-st/tools\", \"ev\": \"emu\", \"t\": 1795843178.881}"
+/** quad is serve's default cell style: recaptured 2026-11-29 (serve with no --style; /data/retro/build/emu/quad/cap/capture.py) */
+const STARTING = "{\"state\": \"starting\", \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"copy\": false, \"fps\": 10, \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"tools\": \"/home/user/atari-st/tools\", \"ev\": \"emu\", \"t\": 1795955831.449}"
 const RUNNING = "{\"state\": \"running\", \"pid\": 12, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 10, \"a_mounted\": \"/home/user/atari-st/emu/run/a-ro.st\", \"b_mounted\": null, \"a_blank\": false, \"ev\": \"emu\", \"t\": 1795843178.984}"
 /** serve's first frame and first status: printed with running, the accessory not polling yet */
-const FRAME_1 = "{\"n\": 1, \"w\": 320, \"h\": 200, \"rez\": 0, \"rgb\": \"/dev/shm/atari-emu-1000/screen-320x200.rgb\", \"cols\": 80, \"rows\": 30, \"style\": \"braille\", \"cells\": \"/dev/shm/atari-emu-1000/cells-80x30-braille.bin\", \"ev\": \"frame\", \"t\": 1795843178.984}"
+const FRAME_1 = "{\"n\": 1, \"w\": 320, \"h\": 200, \"rez\": 0, \"rgb\": \"/dev/shm/atari-emu-1000/screen-320x200.rgb\", \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"cells\": \"/dev/shm/atari-emu-1000/cells-80x30-quad.bin\", \"ev\": \"frame\", \"t\": 1795955831.567}"  // recaptured 2026-11-29 with the quad default, as STARTING
 const STATUS_FIRST = "{\"state\": \"status\", \"fps\": 0.5, \"accessory\": \"silent\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"ev\": \"emu\", \"t\": 1795843178.984}"
 const STATUS = "{\"state\": \"status\", \"fps\": 2.5, \"accessory\": \"answering\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"speed\": 0.99, \"ev\": \"emu\", \"t\": 1795843187.037}"
 const STOPPED = "{\"state\": \"stopped\", \"reason\": \"stop\", \"code\": 0, \"ev\": \"emu\", \"t\": 1795843198.877}"
@@ -68,6 +69,7 @@ const VERBS = {
   reset: { code: 0, line: "{\"ok\": true, \"cold\": false, \"ev\": \"emu_reset\", \"t\": 1795843196.453}" },  // emu.py reset
   reset_cold: { code: 0, line: "{\"ok\": true, \"cold\": true, \"ev\": \"emu_reset\", \"t\": 1795843196.341}" },  // emu.py reset --cold
   view_108_40_braille: { code: 0, line: "{\"ok\": true, \"cols\": 108, \"rows\": 40, \"style\": \"braille\", \"ev\": \"emu_view\", \"t\": 1795843197.606}" },  // emu.py view --cols 108 --rows 40 --style braille
+  view_108_40_quad: { code: 0, line: "{\"ok\": true, \"cols\": 108, \"rows\": 40, \"style\": \"quad\", \"ev\": \"emu_view\", \"t\": 1795955831.789}" },  // emu.py view --cols 108 --rows 40 --style quad (captured 2026-11-29)
   view_108_40_half: { code: 0, line: "{\"ok\": true, \"cols\": 108, \"rows\": 40, \"style\": \"half\", \"ev\": \"emu_view\", \"t\": 1795843198.228}" },  // emu.py view --cols 108 --rows 40 --style half
   stop: { code: 0, line: "{\"ok\": true, \"ev\": \"emu_stop\", \"t\": 1795843198.897}" },  // emu.py stop
   stop_none: { code: 2, line: "{\"error\": \"no emulator is running (start one with: emu.py serve, or /atari emu start)\", \"ev\": \"error\", \"t\": 1795843178.66}" },  // emu.py stop
@@ -90,7 +92,7 @@ const RUNNING_KEPT = "{\"state\": \"running\", \"pid\": 23, \"tos\": \"1.00\", \
 const PID = JSON.parse(RUNNING).pid as number
 const SHOT = JSON.parse(VERBS.shot.line).png as string
 /** a frame line as serve prints it, at another number or cell grid */
-const frame = (n: number, cols = 80, rows = 30, style = 'braille') => JSON.stringify({
+const frame = (n: number, cols = 80, rows = 30, style = 'quad') => JSON.stringify({
   ...JSON.parse(FRAME_1), n, cols, rows, style, cells: `${FRAMES}/cells-${cols}x${rows}-${style}.bin`,
 })
 
@@ -172,7 +174,7 @@ function verbLine(args: string[]): { code: number; line: string } {
     case 'insert': return has('b') ? VERBS.insert_b : VERBS.insert_a
     case 'eject': return has('b') ? VERBS.eject_b : VERBS.eject_a
     case 'reset': return has('--cold') ? VERBS.reset_cold : VERBS.reset
-    case 'view': return has('half') ? VERBS.view_108_40_half : VERBS.view_108_40_braille
+    case 'view': return has('half') ? VERBS.view_108_40_half : has('braille') ? VERBS.view_108_40_braille : VERBS.view_108_40_quad
     default: return { code: 4, line: JSON.stringify({ ev: 'error', error: `no captured line for emu.py ${args.join(' ')}` }) }
   }
 }
@@ -287,7 +289,7 @@ test('emu start spawns emu.py serve, replies once serve says running, and switch
   expect(argv.slice(0, 3)).toEqual(['/usr/bin/python3', '-I', expect.stringMatching(/\/scripts\/emu\.py$/)])
   // a bare image name is looked for under floppies/; emu.py takes no --host
   expect(argv.slice(3)).toEqual(['serve', '--image', GAME, '--image-b', '/tmp/DATA.MSA', '--tos', '1.04', '--monitor', 'mono', '--mem', '4',
-    '--boot', 'floppy', '--copy', '--fps', '5', '--cols', '80', '--rows', '30', '--style', 'braille'])
+    '--boot', 'floppy', '--copy', '--fps', '5', '--cols', '80', '--rows', '30', '--style', 'quad'])
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   expect((await ui.find({ type: 'Text', text: /^Emulator$/ }))?.text).toBe('Emulator')
   expect((await ui.find({ type: 'Text', text: /Hatari/ }))?.text).toMatch(/running/)
@@ -302,7 +304,7 @@ test('the tool starts it with no disk and the same switches', async ($, on) => {
   serve.send(STARTING, RUNNING)
   expect(await tool($, { action: 'emu_start', tos: '/home/user/atari-st/roms/tos104.img', mono: false, mem: 2 })).toMatch(/emulator running/)
   const argv = seen.spawned.find(a => a.some(x => x.endsWith('/emu.py'))) ?? []
-  expect(argv.slice(3)).toEqual(['serve', '--tos', '/home/user/atari-st/roms/tos104.img', '--mem', '2', '--cols', '80', '--rows', '30', '--style', 'braille'])
+  expect(argv.slice(3)).toEqual(['serve', '--tos', '/home/user/atari-st/roms/tos104.img', '--mem', '2', '--cols', '80', '--rows', '30', '--style', 'quad'])
 })
 
 test('start refuses bad switches before any process starts', async ($, on) => {
@@ -498,7 +500,7 @@ test('cells: the Raster shows the newest cell file, the wanted grid is sent once
   expect(raster?.props.rows).toBe(30)
   expect(raster?.props.cells).toBe(cellsFile(80, 30))
   await clock.settle()
-  expect(emuCalls(seen).filter(a => a[0] === 'view')).toEqual([['view', '--cols', '108', '--rows', '40', '--style', 'braille']])
+  expect(emuCalls(seen).filter(a => a[0] === 'view')).toEqual([['view', '--cols', '108', '--rows', '40', '--style', 'quad']])
   // a redraw that wants the same grid sends nothing more
   await ui.unmount()
   const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
@@ -515,24 +517,65 @@ test('cells: the Raster shows the newest cell file, the wanted grid is sent once
   await serve.feed(frame(3, 108, 40))
   expect(seen.sets.length).toBe(sets)
   expect(seen.blits.slice(blits)).toEqual([{ requestId: 'atari-1040st', key: 'emu-cells', cells: cellsFile(108, 40) }])
-  expect(seen.reads).toContain(`${FRAMES}/cells-108x40-braille.bin`)
+  expect(seen.reads).toContain(`${FRAMES}/cells-108x40-quad.bin`)
   await again.unmount()
 })
 
-test('emu cells half changes the style the pane asks serve for', LIVE, async ($, on) => {
+test('quad is the default cell style; emu cells quad, braille and half change what the pane asks serve for; a wrong word is refused', LIVE, async ($, on) => {
   const clock = mock.clock(on)
   const serve = fakeServe()
   const seen = engine(on, { serve })
   await $.session.start(START)
   await started($, serve)
   await serve.feed(frame(1))
-  expect(await cmd($, 'emu cells half')).toMatch(/cell style: half/)
   const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
   await clock.settle()
-  expect(lastEmu(seen)).toEqual(['view', '--cols', '108', '--rows', '40', '--style', 'half'])
+  expect(lastEmu(seen)).toEqual(['view', '--cols', '108', '--rows', '40', '--style', 'quad'])
   await ui.unmount()
-  expect(await cmd($, 'emu cells round')).toMatch(/braille or half/)
+  for (const [word, says] of [['braille', /cell style: braille \(2 x 4 dots a cell.*dotted/], ['QUAD', /cell style: quad \(2 x 2 solid blocks a cell/], ['half', /cell style: half \(.*coarsest/]] as const) {
+    expect(await cmd($, `emu cells ${word}`)).toMatch(says)
+    expect(seen.emulator?.style).toBe(word.toLowerCase())
+    expect(seen.emulator?.styleSet).toBe(true)
+  }
+  // the pane asks serve for the style chosen last
+  const again = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await clock.settle()
+  expect(lastEmu(seen)).toEqual(['view', '--cols', '108', '--rows', '40', '--style', 'half'])
+  await again.unmount()
+  expect(await cmd($, 'emu cells quad')).toMatch(/cell style: quad/)
+  const calls = emuCalls(seen).length
+  for (const bad of ['round', 'sextant']) {
+    expect(await cmd($, `emu cells ${bad}`)).toMatch(/the style is quad, braille or half/)
+  }
+  expect(await cmd($, 'emu cells')).toMatch(/needs style\. Usage: \/atari emu cells quad\|braille\|half/)
+  expect(await tool($, { action: 'emu_cells', style: 'octant' })).toMatch(/the style is quad, braille or half/)
+  expect(seen.emulator?.style).toBe('quad')
+  expect(emuCalls(seen).length).toBe(calls)
 })
+
+// an emulator value an earlier copy of the mod left in the store: before quad, braille was the default it stored
+for (const [stale, want, what] of [
+  [{ state: 'stopped', display: 'auto', style: 'half', at: 1 }, 'half', 'half (only ever chosen) still holds'],
+  [{ state: 'stopped', display: 'auto', style: 'braille', at: 1 }, 'quad', 'braille never chosen with emu cells becomes quad'],
+  [{ state: 'stopped', display: 'auto', style: 'braille', styleSet: true, at: 1 }, 'braille', 'braille chosen with emu cells holds'],
+] as const) {
+  test(`an emulator value from before quad: ${what}`, LIVE, async ($, on) => {
+    const clock = mock.clock(on)
+    const serve = fakeServe()
+    const seen = engine(on, { serve, stale })
+    await $.session.start(START)
+    serve.send(STARTING, RUNNING)
+    expect(await tool($, { action: 'emu_start' })).toMatch(/emulator running/)
+    const argv = seen.spawned.find(x => x.some(y => y.endsWith('/emu.py'))) ?? []
+    expect(argv.slice(-2)).toEqual(['--style', want])
+    // the pane asks serve for the same style it was started with
+    await serve.feed(frame(1))
+    const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+    await clock.settle()
+    expect(lastEmu(seen)).toEqual(['view', '--cols', '108', '--rows', '40', '--style', want])
+    await ui.unmount()
+  })
+}
 
 test('a blit the Image draws as its alt demotes auto to cells for the session; a blit to nothing mounted changes nothing', LIVE, async ($, on) => {
   const clock = mock.clock(on)
@@ -647,7 +690,7 @@ test('a failed emu.py view and a refused cells blit are shown in the status bloc
   await clock.settle()
   await serve.feed(frame(2))
   const texts = (await ui.findAll({ type: 'Text' })).map(t => t.text ?? '')
-  expect(texts.find(t => /did not answer view/.test(t))).toMatch(/emu\.py view 108 x 40 braille.*did not answer view within 10 s/)
+  expect(texts.find(t => /did not answer view/.test(t))).toMatch(/emu\.py view 108 x 40 quad.*did not answer view within 10 s/)
   expect(texts.find(t => /not the mounted size/.test(t))).toMatch(/picture not updated: the cells are not the mounted size/)
   deny = undefined
   await serve.feed(frame(3))
