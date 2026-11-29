@@ -503,7 +503,8 @@ def check_upload(host, tool):
     t.write_batch("CHECKIN.TMP", "CHECK.IN", CHECK_PATTERN)
     emit("uploaded", host=host, mode=c.mode, tool=os.path.abspath(tool), bytes=len(prog),
          remote=[t.path("RCCHECK.TOS"), t.path("CHECK.IN")],
-         next="on the ST in [G] mode: double-click D:\\REMOTE\\RCCHECK.TOS, then run: remote.py check")
+         next="on the ST in [G] mode: copy RCCHECK.TOS from D:\\REMOTE\\ to the floppy in A: and double-click it "
+              "there (DevOps v1.1.0 cannot start a program from D: on TOS 1.00), then run: remote.py check")
     return 0
 
 
@@ -513,7 +514,7 @@ def check_read(host, wait_s):
     if data is None:
         there = t.read("CHECK.OUT")
         emit("error", error=(f"{t.path('CHECK.OUT')} is not RCCHECK's answer: {there[:80]!r}" if there is not None else
-                             f"no {t.path('CHECK.OUT')} after {wait_s} s: run D:\\REMOTE\\RCCHECK.TOS on the ST first"))
+                             f"no {t.path('CHECK.OUT')} after {wait_s} s: run RCCHECK.TOS on the ST first, from the floppy in A:, not from D:"))
         return 3
     d = parse_check_out(data)
     emit("check", seen=d["seen"], write_ms=d["write_ms"], read_ms=d["read_ms"], api_ms=t.last_ms, big=d["big"])

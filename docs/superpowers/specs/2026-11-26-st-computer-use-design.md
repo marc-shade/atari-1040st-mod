@@ -136,6 +136,11 @@ tracked; at the end of each batch, and on any error, anything still held is rele
 [G] mode, and copies `REMOTE.ACC` and `DESKTOP.INF` from `D:\REMOTE\` to A:\. TOS 1.00 loads accessories
 only from the boot drive root, which is A:.
 
+Correction, 2026-11-29: `RCCHECK.TOS` goes on the floppy too and is started from A:. DevOps v1.1.0's GEMDRIVE
+cannot start a program from D: on TOS 1.00 (firmware review,
+`/data/retro/build/devops-debug/firmware-review-20261129.md` section 4.6), so the plan's "double-click
+`D:\REMOTE\RCCHECK.TOS`" step is wrong for this machine.
+
 **Host side.** `scripts/remote.py` (Python, clean-room, uses `card.py` for the cartridge API):
 `send`, `shot` (returns a PNG path), `status`, `type`, `click` ... each one batch, waiting for the
 matching ACK with a timeout, then reporting the ACK line. Mod: tool actions `rc_status`, `rc_shot`,

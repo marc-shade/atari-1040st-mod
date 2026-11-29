@@ -86,7 +86,7 @@ Proves the spec's first risk before anything else: the ST in [G] mode sees a fil
 - [ ] **Step 3:** Write `rccheck.c`; add the `rccheck` case to `build.sh`. Run `atari/build.sh ~/atari-st/tools rccheck`; expect `ok: ... RCCHECK.TOS ... position independent, no GOT`.
 - [ ] **Step 4:** Hatari check: `atari/test_remote_hatari.py check` runs RCCHECK.TOS under GDBUGS.TOS (EmuTOS, `--harddrive`, pattern from `test_studio_hatari.py:60-95`) with `CHECK.IN` pre-written, expects `CHECK.OUT` with `seen=1`. Run it; expect `PASS check`.
 - [ ] **Step 5:** Commit (`feat(remote): RCCHECK transport check and remote.py transport`).
-- [ ] **Step 6 (needs Marc at the ST):** `remote.py check --upload` puts RCCHECK.TOS and CHECK.IN in `/REMOTE/`. Marc boots [G] mode and double-clicks `D:\REMOTE\RCCHECK.TOS`. `remote.py check` reads `CHECK.OUT`. Expected: `seen=1`, `write_ms` + `read_ms` under 5,000. On `seen=0` or no API answer: stop the plan and report to Marc (spec: no fallback to [U]). Record the numbers in the ledger and the spec's Gaps.
+- [ ] **Step 6 (needs Marc at the ST):** `remote.py check --upload` puts RCCHECK.TOS and CHECK.IN in `/REMOTE/`. Marc boots [G] mode, copies `RCCHECK.TOS` to the floppy in A: and double-clicks it there (corrected 2026-11-29: DevOps v1.1.0 cannot start a program from D: on TOS 1.00, see the spec's Boot floppy note). `remote.py check` reads `CHECK.OUT`. Expected: `seen=1`, `write_ms` + `read_ms` under 5,000. On `seen=0` or no API answer: stop the plan and report to Marc (spec: no fallback to [U]). Record the numbers in the ledger and the spec's Gaps.
 
 Tasks 2 to 9 touch only this host and Hatari, so they may proceed while Step 6 waits for Marc; if Step 6 fails, they stop.
 

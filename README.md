@@ -158,8 +158,14 @@ A later install replaces the three kit files, reuses their temporary names, and 
 
 1. Format a double-sided 720 KB floppy on the ST.
 2. Boot the cartridge's DevOps app in `[G]` GEMDRIVE-only mode with GEMDRIVE as D:.
-3. Copy `REMOTE.ACC` and `DESKTOP.INF` from `D:\REMOTE\` to the root of `A:\`.
+3. Copy `REMOTE.ACC`, `DESKTOP.INF` and `RCCHECK.TOS` from `D:\REMOTE\` to the root of `A:\`.
 4. Reboot with the floppy in drive A: so TOS loads the accessory.
+
+Start programs from A:, never from D:. On TOS 1.00 the DevOps v1.1.0 GEMDRIVE cannot start a program from D:
+(it asks TOS for a Pexec mode that TOS 1.04 introduced): the first try does nothing and keeps all free memory,
+the second can bomb. This is read from the firmware's source and matches the -32 measured on a real 1040ST for
+the runner's `run`; the desktop case itself has not been reproduced. The transport check `RCCHECK.TOS` is
+therefore run from the floppy.
 
 Use `/atari help rc` for the arguments. The `atari` tool exposes the same verbs as `rc_*` actions.
 
