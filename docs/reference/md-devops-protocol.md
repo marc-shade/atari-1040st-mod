@@ -976,6 +976,31 @@ Things the ST depends on that the RP does without being asked:
 7. **Booster (X):** sentinel 1, then the RP resets or restarts into Booster [READ EM:2327-2343]. An emulator should write sentinel 1 and then end the session [INFERRED].
 8. **Duplicate frames:** a second frame arriving before the first is answered is dropped [READ CH:159-167]. The ST simply retries.
 
+## 10. Observed in Hatari 2.6.1 (added 2026-11-29)
+
+Sections 0 to 9 were written by reading; this section records what running the ROM image in Hatari with the
+emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_cart_hatari.py`, TOS 1.00 and 1.04,
+1 MB, colour monitor). Tag: [RUN].
+
+- **1.6 framebuffer byte order holds** [RUN]: written without the pair swap, the title reads pair-swapped on the
+  ST; with it, rows 0, 22 and 23 match their texts pixel for pixel.
+- **3.4 HELLO slots are required** [RUN]: with HELLO acknowledged but the slots left zero, the ST copies GEMDRIVE
+  to address 0 and halts. HELLO on a 1 MB ST carries d3 = $F8000, d4 = $100000, d5 = $400 under both TOS;
+  reloc = memtop = $F4000.
+- **8.2 site addresses for 1 MB** [RUN]: the cartridge main ($FA03C2), main RAM ($F7378), cartridge GEMDRIVE
+  ($FA199C) and GEMDRIVE RAM ($F519C) send sites are all hit. The Runner's copies have not been reached yet.
+- **Traffic from power-on to the idle desktop after G** [RUN]: 30 frames, none a write frame: HELLO, KEYSTROKE,
+  SAVE_VECTORS, VERIFY_MEMTOP, then 13 REENTRY_LOCK / UNLOCK pairs. First HELLO token: $C48682A2 (2.4).
+- **4.1 slot 14** [RUN]: leaving slot 14 unset on LOCK / UNLOCK made no visible difference up to the idle desktop,
+  so the recursion 4.1 warns of is neither confirmed nor refuted.
+- **Hatari and resets** [RUN]: a warm reset keeps the cartridge window's memory; a cold reset reloads the
+  cartridge image from its file. Debugger `w b`, `w w`, `w l`, `loadbin` and `savebin` with an expression length
+  all work on the cartridge window.
+- **Still silent**, with the emulator's choice: menu keys are accepted in both cases; V only records the choice
+  and the next HELLO writes slot 16; the countdown runs from the cartridge's start; the sentinel stays 4 or 5
+  across an ST reset because nothing in sections 3 or 9 clears it (whether a real cartridge shows the setup
+  screen again after a reset has not been observed).
+
 ## Gaps / not covered
 
 1. **Nothing was run.**
