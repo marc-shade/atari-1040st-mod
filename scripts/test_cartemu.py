@@ -4,6 +4,7 @@ $ATARI_HOME/cart/devops.rom exists and skip, with a reason, where it does not. T
 import contextlib
 import hashlib
 import io
+import itertools
 import json
 import os
 import struct
@@ -75,17 +76,21 @@ def screen_text(img):
     return [text_row(img, r)[0] for r in range(25)]
 
 
-def key(ascii_code, scan=0, shift=0):
-    """a KEYSTROKE command (P 3.1 step 6): d3 = the Cnecin long, ASCII in bits 0-7, scan code 16-23, shift 24-31"""
+TOKENS = itertools.count(0x11110000)
+
+
+def key(ascii_code, scan=0, shift=0, token=None):
+    """a KEYSTROKE command (P 3.1 step 6): d3 = the Cnecin long, ASCII in bits 0-7, scan code 16-23, shift 24-31.
+    Each call is a new request with its own token (the seed the last answer left), unless token is given."""
     d3 = (shift << 24) | (scan << 16) | ascii_code
     return cartemu.Command("main-ram", False, 0x0001, 4, {"d0": 1, "d1": 4, "d3": d3, "d4": 0, "d5": 0, "d6": 0,
-                                                         "a4": 0}, None, 0x11110000 + ascii_code)
+                                                         "a4": 0}, None, next(TOKENS) if token is None else token)
 
 
-def hello(phystop=0x100000, kb=1024, screen=0xF8000):
+def hello(phystop=0x100000, kb=1024, screen=0xF8000, token=0xC48682A2):
     """GEMDRIVE HELLO (P 3.1 step 2): d3 Physbase, d4 phystop, d5 RAM in KB"""
     return cartemu.Command("cart-main", False, 0x0450, 12, {"d0": 0x450, "d1": 12, "d3": screen, "d4": phystop,
-                                                            "d5": kb, "d6": 0, "a4": 0}, None, 0xC48682A2)
+                                                            "d5": kb, "d6": 0, "a4": 0}, None, token)
 
 
 def sentinel_writes(writes):
@@ -355,21 +360,94 @@ class SetupScreenTests(unittest.TestCase):
         self.assertEqual(writes[-1][0], 0xFA2804)
         self.assertEqual(cart.mode, "runner")
 
+    def hook_row(self, img):
+        return next(r for r in screen_text(img) if r.startswith("Hook:"))
+
     def test_key_v_toggles_hook_vector(self):
+        """P 3.3: v toggles the setting (the menu shows it at once); P 3.4 / 1.2: only HELLO writes slot 16"""
         cart, img = self.booted()
+        self.assertEqual(long_at(img, SLOT(16)), 0x70)
         writes = cart.command(key(ord("v"), 0x2F))
+        self.assertNotIn(SLOT(16), [a for a, _ in writes])
         img = apply(img, writes)
-        self.assertEqual(long_at(img, SLOT(16)), 0x400)
-        self.assertTrue(any("etv_timer" in r for r in screen_text(img)))
+        self.assertEqual(long_at(img, SLOT(16)), 0x70)
+        self.assertIn("etv_timer ($400)", self.hook_row(img))
+        self.assertEqual(self.message(img), "Hook: etv_timer from the next reset")
         self.assertEqual(sentinel_writes(writes), [])
         self.assertEqual(cart.mode, "setup")
         img = apply(img, cart.command(key(ord("V"), 0x2F, shift=2)))
+        self.assertIn("vbl ($70)", self.hook_row(img))
         self.assertEqual(long_at(img, SLOT(16)), 0x70)
-        self.assertTrue(any("vbl" in r for r in screen_text(img)))
-        # the setting holds for the next HELLO (an ST reset)
+        # the next HELLO (an ST reset) writes the setting
         img = apply(img, cart.command(key(ord("v"), 0x2F)))
-        img = apply(img, cart.command(hello()))
+        self.assertEqual(long_at(img, SLOT(16)), 0x70)
+        img = apply(img, cart.command(hello(token=0x22220000)))
         self.assertEqual(long_at(img, SLOT(16)), 0x400)
+
+    def test_v_repeated_with_the_same_token_toggles_once(self):
+        """P 2.5 / P 9 item 8: retries of an unanswered frame carry its token and are dropped, not applied again"""
+        cart, img = self.booted()
+        v = key(ord("v"), 0x2F, token=0x33330000)
+        first = cart.command(v)
+        self.assertEqual(first[-1], (0xFA2804, struct.pack(">I", 0x33330000)))   # one acknowledgement, token last
+        self.assertTrue(cart.repeat(v))
+        self.assertIsNone(cart.command(v))
+        self.assertIsNone(cart.command(key(ord("v"), 0x2F, token=0x33330000)))
+        img = apply(img, first)
+        self.assertIn("etv_timer", self.hook_row(img))
+        # a new press carries a new token (the seed the answer left): it toggles back
+        img = apply(img, cart.command(key(ord("v"), 0x2F, token=struct.unpack(">I", first[-2][1])[0])))
+        self.assertIn("vbl", self.hook_row(img))
+        # the same token with another payload, or from another code copy, is another request
+        self.assertFalse(cart.repeat(key(ord("o"), 0x18, token=0x33330000)))
+        other = cartemu.Command("gemdrive-ram", False, 0x0001, 4, dict(v.regs), None, 0x33330000)
+        self.assertFalse(cart.repeat(other))
+
+    def power_on_image(self):
+        """the cartridge memory as Hatari reloads it from the power-on image file on a cold reset"""
+        return self.cart().image()
+
+    def assert_full_menu(self, writes, img, cart):
+        blocks = [d for a, d in writes if a == FB]
+        self.assertEqual([len(d) for d in blocks], [8000], "HELLO redraws the whole framebuffer (P 3.4 step 7)")
+        rows = screen_text(img)
+        self.assertIn("$F4000", next(r for r in rows if r.startswith("Reloc:")))
+        self.assertEqual(rows[22].rstrip(), "[G]EMDRIVE r[U]nner [X] Booster")
+
+    def test_second_hello_in_setup_redraws_the_menu_and_keys_still_launch(self):
+        cart, img = self.booted()
+        cart.command(key(ord("o"), 0x18))                       # stops the countdown, says o is not emulated
+        writes = cart.command(hello(token=0x44440000))           # a cold reset: memory back to the power-on image
+        img = apply(self.power_on_image(), writes)
+        self.assert_full_menu(writes, img, cart)
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(screen_text(img)[24].strip(), "Countdown stopped")
+        self.assertEqual(cart.mode, "setup")
+        self.assertEqual(sentinel_writes(cart.command(key(ord("g"), 0x22))), [4])
+        self.assertEqual(cart.mode, "gemdrive")
+
+    def test_second_hello_after_g_keeps_gemdrive(self):
+        """the RP keeps sentinel 4 in its memory across an ST reset (nothing in P 3.4 or 9 clears it), so the ST
+        installs GEMDRIVE again at check_commands (P 3.1 step 5); HELLO writes the slots and redraws the menu"""
+        cart, img = self.booted()
+        img = apply(img, cart.command(key(ord("g"), 0x22)))
+        writes = cart.command(hello(token=0x55550000))
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(long_at(apply(img, writes), 0xFA2800), 4)          # a warm reset keeps the memory
+        img = apply(self.power_on_image(), writes)
+        self.assert_full_menu(writes, img, cart)
+        self.assertEqual(long_at(img, SLOT(10)), 0xF4000)
+        self.assertEqual(cart.mode, "gemdrive")
+        self.assertEqual(sentinel_writes(cart.command(key(ord("u"), 0x16))), [])  # the menu is over
+
+    def test_second_hello_in_runner_mode_keeps_runner(self):
+        cart, img = self.booted()
+        img = apply(img, cart.command(key(ord("u"), 0x16)))
+        writes = cart.command(hello(token=0x66660000))
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(long_at(apply(img, writes), 0xFA2800), 5)
+        self.assert_full_menu(writes, apply(self.power_on_image(), writes), cart)
+        self.assertEqual(cart.mode, "runner")
 
     def test_key_x_says_not_emulated(self):
         cart, img = self.booted()

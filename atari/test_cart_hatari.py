@@ -7,8 +7,10 @@ the repository) and Marc's TOS dumps. Each case gets its own ATARI_HOME under --
 the real files) and its own picture folder, so a case never touches Marc's running emulator. Every serve and Hatari
 started is recorded; the run ends with a check that none is left.
 
-Cases (default: all), each test_setup_then_g_reaches_desktop for one TOS:
-  tos100     TOS 1.00 (CRC-32 d331af30)       tos104     TOS 1.04 (CRC-32 90f4fbff)
+Cases (default: all):
+  tos100, tos104       test_setup_then_g_reaches_desktop under TOS 1.00 (CRC-32 d331af30) or 1.04 (CRC-32 90f4fbff)
+  reset100, reset104   test_resets under TOS 1.00 or 1.04
+test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
   least 2,000 pixels away from the plain boot's picture, and the title row and P 3.2's two prompt rows are pixel for
@@ -18,6 +20,12 @@ Cases (default: all), each test_setup_then_g_reaches_desktop for one TOS:
   "gemdrive" and the desktop appears: its menu bar (y 10 one black line across the screen, white rows above it with
   the menu titles in black), its background painted to the bottom right, and two shots 2 s apart equal (the icons
   drawn). Both setup shots and the desktop are kept in --work.
+test_resets: serve --cart devops; after the HELLO the o key stops the countdown (o is not emulated: one line, nothing
+  else). Warm reset at the setup screen: a new HELLO, the setup screen again (title and prompt rows equal to their
+  texts in the TOS font), cart.mode "setup", and G still launches: mode "gemdrive" and the desktop. Warm reset after
+  G: a new HELLO, the desktop again with no key, mode "gemdrive". Cold reset after G (Hatari reloads cart.img, which
+  serve keeps in step with the cartridge's writes): a new HELLO, the desktop again with no key, mode "gemdrive". No
+  cart error event. Each screen is kept in --work.
 
 --work defaults to $ATARI_HOME/build/cart-test. Needs hatari. A case whose TOS image or the cartridge image is absent
 is SKIPPED with the reason.
@@ -270,7 +278,94 @@ def test_setup_then_g_reaches_desktop(work, check, tos):
 
 test_setup_then_g_reaches_desktop.__test__ = False      # a script case (takes work, check, tos), not a pytest test
 
-CASES = {"tos100": "1.00", "tos104": "1.04"}
+
+def hellos(s):
+    """the GEMDRIVE HELLOs the cartridge took (cart.log: repeats of a frame are logged with dup true)"""
+    try:
+        with open(os.path.join(s.run, "cart.log")) as f:
+            return sum(1 for line in f if (e := json.loads(line))["cmd"] == "0x0450" and not e.get("dup"))
+    except FileNotFoundError:
+        return 0
+
+
+def settled_desktop(s, name, seconds=60):
+    shots = [None]
+
+    def settled():
+        img = s.shot(name)[0]
+        shots.append(img)
+        return desktop(img, shots[-2])
+    return wait_until(settled, seconds, step=2.0)
+
+
+def test_resets(work, check, tos):
+    """one TOS: warm reset at the setup screen, warm reset after G, cold reset after G (see the module docstring)"""
+    name = f"reset{tos.replace('.', '')}"
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    want_crc = TOS100_CRC if tos == "1.00" else TOS104_CRC
+    if rom_crc(rom) != want_crc:
+        print(f"SKIP {name}: no TOS {tos} image with CRC-32 {want_crc:08x} at {rom}", flush=True)
+        return None
+    if not os.path.isfile(cart_rom()):
+        print(f"SKIP {name}: the cartridge image {cart_rom()} is absent (cartemu.py rom --from FILE)", flush=True)
+        return None
+    os.makedirs(work, exist_ok=True)
+    problems, seen = [], []
+    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos)
+
+    def mode():
+        return (s.short("status")[1].get("cart") or {}).get("mode")
+
+    def after_reset(cold, n):
+        code, ev = s.short("reset", *(["--cold"] if cold else []))
+        if code:
+            problems.append(f"reset{' --cold' if cold else ''}: {code} {ev}")
+        if not wait_until(lambda: hellos(s) >= n, 60, step=0.5):
+            problems.append(f"no HELLO {n} within 60 s of the {'cold' if cold else 'warm'} reset")
+            return False
+        return True
+    try:
+        if not s.running():
+            return check(name, False, f"serve --cart never reached running: {s.events()[-3:]}")
+        if not wait_until(lambda: hellos(s) >= 1, 20, step=0.5):
+            return check(name, False, "the cartridge saw no HELLO within 20 s")
+        time.sleep(1.0)
+        s.short("tap", "18")                                   # o: stops the countdown
+        time.sleep(1.0)
+        if after_reset(False, 2):                              # warm reset at the setup screen
+            time.sleep(1.5)
+            img, _ = s.shot("warm-setup")
+            bad = row_mismatch(img, expected_rows(rom))
+            m = mode()
+            seen.append(f"warm reset at setup: setup screen ({bad} pixels off its rows), mode {m}")
+            if bad or m != "setup":
+                problems.append(f"after a warm reset at the setup screen: {bad} pixels of the title and prompt rows "
+                                f"differ, mode {m}")
+        s.short("tap", G_SCANCODE)
+        if not s.cart(lambda c: c["mode"] == "gemdrive", 15) or not settled_desktop(s, "after-g"):
+            problems.append("G after the warm reset did not give mode gemdrive and the desktop")
+        for cold, n, shot in ((False, 3, "warm-after-g"), (True, 4, "cold-after-g")):
+            if not after_reset(cold, n):
+                continue
+            desk = settled_desktop(s, shot)
+            m = mode()
+            seen.append(f"{'cold' if cold else 'warm'} reset after G: {'desktop' if desk else 'no desktop'}, mode {m}")
+            if not desk or m != "gemdrive":
+                problems.append(f"after a {'cold' if cold else 'warm'} reset after G: desktop {bool(desk)}, mode {m}")
+        errors = s.events("cart", "error")
+        if errors:
+            problems.append(f"cart error events: {errors[:3]}")
+    finally:
+        stop = s.stop()
+    if stop[1] != 0:
+        problems.append(f"serve exit {stop}")
+    return check(name, not problems, "; ".join(problems) or "; ".join(seen) + f"; shots in {s.work}")
+
+
+test_resets.__test__ = False
+
+CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_setup_then_g_reaches_desktop, "1.04"),
+         "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04")}
 
 
 def main(argv):
@@ -301,7 +396,8 @@ def main(argv):
         w = os.path.join(work, n)
         shutil.rmtree(w, ignore_errors=True)
         try:
-            if test_setup_then_g_reaches_desktop(w, check, CASES[n]) is None:
+            case, tos = CASES[n]
+            if case(w, check, tos) is None:
                 skipped += 1
         except Exception as e:                    # a case that raises fails; the suite goes on
             check(n, False, f"the case raised {type(e).__name__}: {e}")

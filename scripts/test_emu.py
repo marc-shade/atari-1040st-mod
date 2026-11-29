@@ -22,8 +22,10 @@ import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import cartemu  # noqa: E402
 import emu  # noqa: E402
 import stprobe  # noqa: E402
+from test_cartemu import FONT, hello, key, synthetic  # noqa: E402
 
 GREEN, BLACK, WHITE, RED = 0x00FF00, 0x000000, 0xFFFFFF, 0xFF0000
 REAL_TOS100 = "/data/retro/roms/tos100-own-1040st-20261025.img"
@@ -346,6 +348,126 @@ class CartQueueTest(unittest.TestCase):
         self.assertEqual(written, [])
         s.flush(5.0)
         self.assertEqual(written, ["hatari-debug parse /x/cart-ans-1.ini"])
+
+
+class CartAnswerTest(unittest.TestCase):
+    """Serve's side of the emulated cartridge without Hatari: frames are handed to on_cart_line as the link would
+    return them, the fifo is a list. Guarantee tested here: cartridge writes reach Hatari in the order the cartridge
+    made them (answers and the countdown's redraws alike), each once due, so a later write never overtakes an earlier
+    answer and only answers touch the token and seed cells."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-cart-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def serve(self, latency_ms=0, mute=None):
+        args = ["--cart", "devops", "--cart-latency", str(latency_ms)] + (["--cart-mute", str(mute)] if mute else [])
+        o = emu.parse_serve(args)
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", card=os.path.join(self.tmp, "card"),
+                 cart_rom=synthetic(), font=FONT)
+        s = emu.Serve(o, None)
+        s.run = self.tmp
+        s.start_cart()
+        self.addCleanup(s.cart_img.close)
+        self.addCleanup(s.cart_log.close)
+        self.frames = []
+        s.link.feed = lambda line: self.frames.pop(0) if line == "frame" else None
+        self.written = []
+        s.fifo_write = lambda data: self.written.append(data) or True
+        return s
+
+    def give(self, s, *commands):
+        for c in commands:
+            self.frames.append(c)
+            s.on_cart_line("frame")
+
+    def answers(self):
+        """[(ini path, its lines)] for every parse line written to the fifo, in order"""
+        out = []
+        for data in self.written:
+            for line in data.split("\n"):
+                path = line.split("hatari-debug parse ", 1)[1]
+                with open(path) as f:
+                    out.append((path, f.read().split("\n")[:-1]))
+        return out
+
+    @staticmethod
+    def lock(token):
+        return cartemu.Command("gemdrive-ram", False, 0x0403, 0, {"d0": 0x403, "d1": 0, "d3": 0, "d4": 0, "d5": 0,
+                                                                  "d6": 0, "a4": 0}, None, token)
+
+    def image(self):
+        with open(os.path.join(self.tmp, "cart.img"), "rb") as f:
+            return f.read()
+
+    def test_two_answers_from_two_code_copies_keep_order_and_tokens(self):
+        s = self.serve(latency_ms=500)
+        t0 = time.monotonic()
+        self.give(s, hello(token=0xA1A1A1A1), self.lock(0xB2B2B2B2))
+        s.flush(t0 + 0.2)
+        self.assertEqual(self.written, [], "nothing before the latency has passed")
+        s.flush(time.monotonic() + 0.6)
+        got = self.answers()
+        self.assertEqual(len(got), 2)
+        self.assertLess(int(got[0][0].rsplit("-", 1)[1].split(".")[0]), int(got[1][0].rsplit("-", 1)[1].split(".")[0]))
+        self.assertEqual(got[0][1][-1], "w l $fa2804 $a1a1a1a1")       # each ends with its own token, last (P 2.4)
+        self.assertEqual(got[1][1][-1], "w l $fa2804 $b2b2b2b2")
+        self.assertIn("w l $fa2848 $1", got[1][1])                     # the lock, slot 14
+        self.assertEqual(s.cart_info()["commands"], 2)
+
+    def test_a_countdown_redraw_waits_behind_an_answer_not_yet_due(self):
+        s = self.serve(latency_ms=500)
+        t0 = time.monotonic()
+        s.cart._start = t0 - 1.5                                       # the countdown is at 19 s
+        self.give(s, hello(token=0xC3C3C3C3))
+        s.cart_poll(t0 + 0.1)                                          # 18 s: a redraw of the strip
+        s.flush(t0 + 0.2)
+        self.assertEqual(self.written, [], "the redraw does not go ahead of the answer")
+        s.flush(time.monotonic() + 0.6)
+        got = self.answers()
+        self.assertEqual(len(self.written), 1, "both in one fifo write")
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[0][1][-1], "w l $fa2804 $c3c3c3c3")
+        redraw = got[1][1]
+        self.assertTrue(redraw and all(line.startswith("loadbin ") for line in redraw), redraw)
+        self.assertFalse([l for l in redraw if "$fa2804" in l or "$fa2808" in l], "a redraw never acknowledges")
+        self.assertEqual(s.cartq, [])
+
+    def test_a_repeated_frame_is_applied_counted_and_answered_once(self):
+        s = self.serve(latency_ms=500)
+        self.give(s, hello(token=0xD4D4D4D4))
+        v = key(ord("v"), 0x2F, token=0xE5E5E5E5)
+        self.give(s, v, v, v)
+        self.assertEqual(s.cart_info()["commands"], 2)
+        s.flush(time.monotonic() + 0.6)
+        got = self.answers()
+        self.assertEqual(len(got), 2)
+        self.assertEqual(got[1][1][-1], "w l $fa2804 $e5e5e5e5")
+        self.assertEqual(s.cart._hook, 1, "toggled once")
+        log = [json.loads(l) for l in open(os.path.join(self.tmp, "cart.log"))]
+        self.assertEqual([(e["n"], e["dup"]) for e in log], [(1, False), (2, False), (2, True), (2, True)])
+
+    def test_a_muted_frame_is_not_a_repeat_so_its_retry_is_answered(self):
+        s = self.serve(mute=1)
+        h = hello(token=0xF6F6F6F6)
+        self.give(s, h, h)
+        s.flush(time.monotonic() + 0.1)
+        got = self.answers()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1][-1], "w l $fa2804 $f6f6f6f6")
+        self.assertEqual(s.cart_info()["commands"], 2)
+
+    def test_cart_img_follows_every_write(self):
+        """Hatari reloads cart.img on a cold reset (observed): the file holds what the RP holds"""
+        s = self.serve(latency_ms=500)
+        self.assertEqual(struct.unpack_from(">I", self.image(), 0x2800)[0], 0)
+        self.give(s, hello(token=0x17171717), key(ord("g"), 0x22, token=0x28282828))
+        img = self.image()                                             # at once, before the answers are due
+        self.assertEqual(struct.unpack_from(">I", img, 0x2800)[0], 4)
+        self.assertEqual(struct.unpack_from(">I", img, 0x2838)[0], 0xF4000)
+        self.assertEqual(struct.unpack_from(">I", img, 0x2804)[0], 0x28282828)
+        self.assertEqual(img[0xE0C0:0xE0C0 + 8000], cartemu.Cartridge._swapped(s.cart._fb))
+        self.assertEqual(len(img), cartemu.IMAGE_SIZE)
 
 
 class ArgsTest(unittest.TestCase):

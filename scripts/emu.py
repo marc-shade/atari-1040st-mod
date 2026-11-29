@@ -27,9 +27,13 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
                           together; with no --image A: gets the blank disk), 1 MB only (--mem 2|4 refused: the
                           breakpoint sites of the cartridge code's RAM copies are known for 1 MB). Hatari gets
                           --cartridge <run>/cart.img --parse <run>/cart-bp.ini; every output line goes through
-                          cartlink.Link, each command (logged to <run>/cart.log) is answered by cartemu.Cartridge with
-                          one debugger file sent through the fifo ahead of any queued screenshot request. The setup
-                          screen's glyphs are the TOS image's own 8x8 system font. Fast-forward stays off.
+                          cartlink.Link, each command (logged to <run>/cart.log; a retry of the last command from its
+                          code copy is logged with dup true, not counted and not answered again) is answered by
+                          cartemu.Cartridge with one debugger file sent through the fifo ahead of any queued
+                          screenshot request, answers and the countdown's redraws in the order they were made. Every
+                          cartridge write also goes into <run>/cart.img at once: Hatari reloads that file on a cold
+                          reset, and the cartridge keeps what it wrote across any ST reset. The setup screen's glyphs
+                          are the TOS image's own 8x8 system font. Fast-forward stays off.
     --cart-latency MS     0..10000: each answer is sent this long after its command (default 0)
     --cart-mute N         the Nth command (counted from 1) gets no answer, so the ST's timeout path runs
   Events: {"ev":"emu","state":"starting",...} once; {"ev":"emu","state":"running","pid","tos","rom","rom_crc",
@@ -79,7 +83,8 @@ Gaps / not covered: one emulator per ATARI_HOME, and the picture folder is per u
 once must set ATARI_EMU_FRAMES apart. Kept working copies stay in the run folder until removed by hand, and a
 working copy is never written back to the image it came from. Hatari's stdout is assumed to stay line-flushed (measured with Hatari 2.6.1 only).
 With --cart: answers reach the ST at fifo granularity (one write every FIFO_GAP_S, then Hatari's next frame); a command
-the ST sends again after a timeout is answered again (no duplicate detection yet); cart.log grows for the whole run;
+the ST sends after an answer landed between two of its attempts carries the new token and is applied again;
+cart.log grows for the whole run; restarting serve restarts the cartridge (the setup screen and its countdown);
 the GEMDRIVE file commands, the runner and the HTTP interface are not emulated yet (only the acknowledgement).
 """
 import base64
@@ -987,6 +992,7 @@ class Serve:
         self.cartq = []                   # [(due, fifo line)]: answers, sent first in a fifo write once due
         self.cart_n = 0                   # commands seen, the muted ones included
         self.cart_log = None
+        self.cart_img = None              # cart.img, open for writing: kept in step with every cartridge write
 
     # ---- lifecycle
 
@@ -1151,6 +1157,8 @@ class Serve:
             self.out_file.close()
         if self.cart_log:
             self.cart_log.close()
+        if self.cart_img:
+            self.cart_img.close()
         return code
 
     # ---- the emulated cartridge
@@ -1165,6 +1173,7 @@ class Serve:
                 os.unlink(os.path.join(self.run, n))
         self.cart = cartemu.Cartridge(rom, info, o["card"], mem_kb=1024, font=o["font"])
         publish(os.path.join(self.run, CART_IMG), self.cart.image())
+        self.cart_img = open(os.path.join(self.run, CART_IMG), "r+b", buffering=0)
         self.link = cartlink.Link(info, self.run)
         publish(os.path.join(self.run, CART_BP), cartlink.debugger_script(info, self.run).encode())
         self.cart_log = open(os.path.join(self.run, CART_LOG), "w", buffering=1)
@@ -1181,33 +1190,44 @@ class Serve:
     def on_cart_line(self, line):
         """One line of Hatari's output through the link. A complete command is logged and answered after
         --cart-latency, unless it is the one --cart-mute withholds (then the cartridge never sees it, as a frame the RP
-        dropped). A dump the link cannot pair is reported and serve goes on."""
+        dropped) or a retry of the command the cartridge last took from that code copy (Cartridge.repeat: logged with
+        the number of the first, not counted, not answered again). A dump the link cannot pair is reported and serve
+        goes on."""
         try:
             c = self.link.feed(line)
             if c is None:
                 return
-            self.cart_n += 1
-            muted = self.cart_n in self.o["cart_mute"]
+            dup = self.cart.repeat(c)
+            if not dup:
+                self.cart_n += 1
+            muted = not dup and self.cart_n in self.o["cart_mute"]
             self.cart_log.write(json.dumps({
                 "n": self.cart_n, "t": round(time.time(), 3), "site": c.site, "cmd": f"0x{c.cmd:04x}", "write": c.write,
                 "size": c.size, "token": f"0x{c.token:08x}", "d3": f"0x{c.regs.get('d3', 0):08x}",
                 "d4": f"0x{c.regs.get('d4', 0):08x}", "d5": f"0x{c.regs.get('d5', 0):08x}", "muted": muted,
-                "mode": self.cart.mode}) + "\n")
-            if muted:
+                "dup": dup, "mode": self.cart.mode}) + "\n")
+            if muted or dup:
                 return
-            fifo_line = self.link.answer(self.cart.command(c))
+            self.cart_answer(self.cart.command(c), time.monotonic() + self.o["cart_latency"] / 1000.0)
         except cartemu.CartError as e:
             self.say("cart", state="error", error=str(e))
-            return
-        self.cart_send(fifo_line, time.monotonic() + self.o["cart_latency"] / 1000.0)
-        self.prune_answers(fifo_line)
 
     def cart_poll(self, now):
         writes = self.cart.poll(now)
         if writes:
-            line = self.link.answer(writes)
-            self.cart_send(line, now)
-            self.prune_answers(line)
+            self.cart_answer(writes, now)
+
+    def cart_answer(self, writes, due):
+        """writes into cart.img at once (Hatari reloads that file on a cold reset, and the RP keeps what it wrote
+        across any ST reset) and into the ST's memory through the fifo once due, after every earlier answer"""
+        for addr, data in writes:
+            if not cartemu.CART_BASE <= addr <= cartemu.CART_BASE + cartemu.IMAGE_SIZE - len(data):
+                raise cartemu.CartError(f"a cartridge write at ${addr:X} ({len(data)} bytes) lies outside its window")
+            self.cart_img.seek(addr - cartemu.CART_BASE)
+            self.cart_img.write(data)
+        line = self.link.answer(writes)
+        self.cart_send(line, due)
+        self.prune_answers(line)
 
     def prune_answers(self, line):
         m = re.search(r"cart-ans-(\d+)\.ini$", line)

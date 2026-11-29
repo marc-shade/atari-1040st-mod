@@ -17,15 +17,19 @@ register dumps, the debugger files that answer) is cartlink.py.
 
 The setup screen (P 3): the RP's menu drawn into the framebuffer with the TOS image's own 8x8 system font (tos_font;
 the wording is this emulator's, the two prompt rows are P 3.2's), the 20 s countdown to the runner (poll), and the
-keys: G (sentinel 4) and U (sentinel 5) once a HELLO has arrived, V toggles the hook vector (slot 16), X and o, d, r,
-t say they are not emulated (Cartridge.not_emulated), any key stops the countdown. Commands acted on: HELLO (slots 10
-to 16, P 3.4), KEYSTROKE, TERMINAL_START (a line saying the terminal is not emulated), REENTRY_LOCK / UNLOCK (slot
-14, P 4.1); every other command gets the acknowledgement alone.
+keys: G (sentinel 4) and U (sentinel 5) once a HELLO has arrived, V toggles the hook vector setting (shown at once,
+written to slot 16 by the next HELLO, as P 3.4 has it), X and o, d, r, t say they are not emulated
+(Cartridge.not_emulated), any key stops the countdown. Commands acted on: HELLO (slots 10 to 16 and the whole menu
+redrawn, P 3.4; the mode and the sentinel the RP holds are kept, so after an ST reset following G the ST goes on to
+GEMDRIVE again), KEYSTROKE, TERMINAL_START (a line saying the terminal is not emulated), REENTRY_LOCK / UNLOCK (slot
+14, P 4.1); every other command gets the acknowledgement alone. A frame that repeats the last command taken from its
+code copy, token included, is a retry and is dropped (Cartridge.repeat; P 2.5, P 9 item 8).
 
 Gaps / not covered: the image's contents past the ROM and the preset cells are the protocol reference's, never compared
 with a real cartridge; the GEMDRIVE file commands, the runner and its relaunch ticker are later tasks; the menu keys
-are taken whatever their case (P 3.3 does not say how the RP compares them); V also writes slot 16 at once, which P
-does not say the firmware does (it names only HELLO as the writer); the site addresses of the RAM copies assume a 1 MB
+are taken whatever their case (P 3.3 does not say how the RP compares them); a retry that reaches the ST after an
+answer landed between two of its attempts carries the new token and is taken as a new request (frames alone cannot
+tell it from the same key pressed again); the site addresses of the RAM copies assume a 1 MB
 ST with Physbase $F8000 and automatic relocation (P 8.2; observed in Hatari under TOS 1.00 and 1.04 for the main and
 GEMDRIVE copies, not yet for the runner's).
 """
@@ -234,6 +238,7 @@ class Cartridge:
         self._strip = None                # the information strip's words when the countdown is not running
         self._message = ""
         self._fb = bytes(FB_BYTES)        # what the framebuffer holds now, in the order the ST shows it
+        self._applied = {}                # code copy -> identity of the last command applied from it (see repeat)
 
     @property
     def mode(self):
@@ -290,13 +295,14 @@ class Cartridge:
         """P 1.6: the RP writes the framebuffer raw, so the ST sees each byte pair swapped and rotates it back"""
         return bytes(block[i ^ 1] for i in range(len(block)))
 
-    def _screen_writes(self):
-        """the framebuffer's changed character rows, as blocks of whole rows (320 bytes each)"""
+    def _screen_writes(self, full=False):
+        """the framebuffer's changed character rows, as blocks of whole rows (320 bytes each); full: every row"""
         if self.font is None:
             return []
         new = self._render()
         size = 8 * COLS
-        changed = [r for r in range(TEXT_ROWS) if new[r * size:(r + 1) * size] != self._fb[r * size:(r + 1) * size]]
+        changed = [r for r in range(TEXT_ROWS)
+                   if full or new[r * size:(r + 1) * size] != self._fb[r * size:(r + 1) * size]]
         out, i = [], 0
         while i < len(changed):
             j = i
@@ -349,19 +355,35 @@ class Cartridge:
             return self._launch(SENT_START_RUNNER, "runner", "Runner")
         if ch == "x":
             self._say("Booster is not emulated")
-        elif ch == "v":
+        elif ch == "v":                             # P 3.3 / 3.4: a setting; only HELLO writes slot 16
             self._hook ^= 1
-            name, vec = HOOKS[self._hook]
-            self._say(f"Hook vector: {name}")
-            return [(slot(16), _long(vec))]
+            self._say(f"Hook: {HOOKS[self._hook][0]} from the next reset")
         elif ch and ch in "odrt":
             self._say({"o": "Key o (folder) is not emulated", "d": "Key d (drive) is not emulated: D: fixed",
                        "r": "Key r (reloc) is not emulated: auto", "t": "Key t (memtop) is not emulated: auto"}[ch])
         return []
 
+    @staticmethod
+    def identity(c):
+        """What makes two frames the same request: the code copy, the command and its payload (the registers P 2.6
+        names, and the bytes of a write variant) and the token. The ST reads its token from the seed cell at each
+        attempt (P 2.4, 2.5), and that cell changes only when an answer lands, so every retry of an unanswered frame
+        carries the token of the first, while a new request, even an identical one, carries the fresh seed."""
+        return (c.site, c.write, c.cmd, c.size, tuple(c.regs.get(k, 0) for k in ("d3", "d4", "d5", "d6")),
+                None if c.buffer is None else bytes(c.buffer), c.token)
+
+    def repeat(self, c):
+        """True for a frame that repeats the last command applied from its code copy (P 2.5, P 9 item 8)"""
+        return self._applied.get(c.site) == self.identity(c)
+
     def command(self, c):
         """The answer to one command: its results, any sentinel change, then the acknowledgement (P 2.4 emulator rule):
-        a fresh seed N different from the token S, then S in the token cell, last."""
+        a fresh seed N different from the token S, then S in the token cell, last. None for a repeat (see repeat):
+        it is dropped, as the RP drops a frame arriving before the first is answered (P 9 item 8); the answer to the
+        first carries the token both wait on."""
+        if self.repeat(c):
+            return None
+        self._applied[c.site] = self.identity(c)
         writes = []
         if c.cmd == HELLO:
             writes += self._on_hello(c)
@@ -374,7 +396,9 @@ class Cartridge:
             writes.append((slot(14), _long(1)))
         elif c.cmd == REENTRY_UNLOCK:
             writes.append((slot(14), _long(0)))
-        if self._mode == "setup" or c.cmd == HELLO:
+        if c.cmd == HELLO:                          # P 3.4 step 7, P 9 item 3: the whole menu redrawn
+            writes += self._screen_writes(full=True)
+        elif self._mode == "setup":
             writes += self._screen_writes()
         return writes + self._ack(c.token)
 
