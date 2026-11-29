@@ -11,8 +11,9 @@ import {
   atariImage, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts, stopRunning, usbImage,
   usbProbe, usbWatch,
 } from './domain'
+import { emuInsertUsb } from './emuusb'
 import { cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, gridFor, pictureMode, readCells, syncView, terminalPictures } from './emu'
-import { EMU_IDLE, IDLE, cfg, clock, failed, now, size, slot } from './state'
+import { EMU_IDLE, IDLE, cfg, clock, failed, note, now, size, slot } from './state'
 import type { Dollar } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
@@ -163,6 +164,9 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
         if (emu.want) void syncView($).catch(err => failed($, 'emulator view', err))
       }
       const boot = em.boot === 'floppy' ? 'boots from A: like a real ST (AUTO runs; no mouse verbs)' : 'boots from C: with REMOTE.ACC (mouse verbs; A:\\AUTO does not run)'
+      const dr = await read($, drive)
+      const md = await read($, media)
+      const usbLine = `USB drive: ${md ? `${md.label}${md.media !== 'none' && md.writeProtect === true ? ', write protected' : ''}${md.media === 'none' ? ' (no disk)' : ''}` : dr ? `${dr.model}, media not probed yet` : 'not probed yet (/atari usb probe)'}`
       const disk = (x: string | null | undefined, copy: boolean | null | undefined) =>
         x ? `${x}${copy === true ? ' (working copy)' : copy === false ? ' (write-protected)' : ''}` : 'empty'
       return (
@@ -171,6 +175,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Text wrap="wrap" color={running ? 'success' : live ? 'suggestion' : em.error ? 'error' : 'inactive'}>{head}</Text>
             {running && <Text wrap="truncate-end">TOS {em.tos ?? '?'}, {em.monitor === 'mono' ? 'mono' : 'colour'} monitor, {em.mem ?? '?'} MB, {boot}</Text>}
             {running && <Text wrap="truncate-end">A: {disk(em.a, em.aCopy)}   B: {disk(em.b, em.bCopy)}</Text>}
+            <Text wrap="truncate-end" dimColor>{usbLine}</Text>
             {running && <Text wrap="truncate-end">accessory {em.accessory ?? 'not reported yet'}{typeof em.fps === 'number' ? `, ${em.fps} pictures a second` : ''}{typeof em.speed === 'number' ? `, speed ${em.speed}` : ''}</Text>}
             {live && em.error && <Text wrap="wrap" color="error">last error: {em.error}</Text>}
             {live && emu.viewError && <Text wrap="wrap" color="warning">cell grid not changed: {emu.viewError}</Text>}
@@ -190,6 +195,10 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Button key="emu-stop" hotkey="x" dimColor={!live} onPress={press('emulator stop', () => emuStop($))}>Stop</Button>
             <Button key="emu-reset" hotkey="r" dimColor={!running} onPress={press('emulator reset', () => emuButton($, ['reset']))}>Reset</Button>
             <Button key="emu-shot" hotkey="o" dimColor={!running} onPress={press('emulator shot', () => emuButton($, ['shot']))}>Shot</Button>
+            <Button key="emu-usb" hotkey="y" dimColor={!running} onPress={press('emulator usb disk', async () => {
+              const reply = await emuInsertUsb($, ['--drive', 'a'])
+              await note($, `emu insert usb: ${reply}`, /^usb image started/.test(reply) ? 'info' : 'warn')
+            })}>Disk from USB</Button>
           </Box>
         </Box>
       )

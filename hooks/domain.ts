@@ -241,7 +241,9 @@ export async function usbWatch($: Dollar, seconds: number): Promise<string> {
 
 // ---------------------------------------------------------------- disk jobs: one track map for reads, writes and compares
 
-type DiskJob = { kind: string; op: DiskOp; source: DiskSource; device: Device; argv: string[] }
+/** How a disk job ended, as the caller that asked to be told sees it: the result the job recorded (null when it recorded none or was replaced). */
+export type DiskEnd = { result: DiskResult | null; code: number | null; stopped: boolean; error?: string }
+type DiskJob = { kind: string; op: DiskOp; source: DiskSource; device: Device; argv: string[]; done?: (end: DiskEnd) => Promise<void> }
 
 const OP_WORD: Record<DiskOp, string> = { read: 'reading', write: 'writing', verify: 'comparing' }
 
@@ -349,11 +351,18 @@ async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): 
   void (async () => {
     const { code } = await stream($, r, d.argv, ev => diskEvent($, ev, d))
     const mine = () => slot.running === r || slot.running === null
-    if (!mine()) return   // released by a second stop and replaced: the pane is the new job's
+    if (!mine()) {   // released by a second stop and replaced: the pane is the new job's
+      await d.done?.({ result: null, code, stopped: true })
+      return
+    }
+    const end: DiskEnd = { result: await read($, result), code, stopped: r.stopping, error: (await read($, job)).error }
     // a job of the ST's own drive that failed: which app answers, and what has to run when it is not DevOps
     const hint = d.source === 'atari' && code !== 0 && !r.stopping ? await wrongAppHint($, 'sidecart.py', ['image']).catch(() => undefined) : undefined
     if (hint) await note($, hint, 'warn')
-    if (!mine()) return
+    if (!mine()) {
+      await d.done?.({ ...end, result: null })
+      return
+    }
     if (r.stopping && r.onSt) {
       await holdUntilRunnerIdle($, r)
     } else {
@@ -366,11 +375,12 @@ async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): 
       if (d.source === 'atari' && !hint) await run($, 'sidecart.py', ['status'], 40000).catch(() => undefined)
     }
     await run($, 'stdisk.py', ['shelf', imagesDir()], 30000).catch(() => undefined)
+    await d.done?.(end)
   })().catch(err => failed($, d.kind, err, r))
   return `${d.kind} started: ${begin}. The Floppies view of the pane follows it; /atari status reports how it ended.`
 }
 
-async function usbJob($: Dollar, kind: string, op: DiskOp, args: string[], begin: string): Promise<string> {
+async function usbJob($: Dollar, kind: string, op: DiskOp, args: string[], begin: string, done?: (end: DiskEnd) => Promise<void>): Promise<string> {
   // the slot is taken before the runner is looked for, which takes several process runs
   const r = claim(kind, 'usb')
   if (!r) return busyText()
@@ -385,7 +395,7 @@ async function usbJob($: Dollar, kind: string, op: DiskOp, args: string[], begin
     release(r)
     return r.stopping ? `${kind} stopped before it started` : op === 'write' ? NO_WRITE_RUNNER : NO_RUNNER
   }
-  return startDisk($, { kind, op, source: 'usb', device: 'usb', argv: floppyArgv(how, args) }, begin, r)
+  return startDisk($, { kind, op, source: 'usb', device: 'usb', argv: floppyArgv(how, args), done }, begin, r)
 }
 
 /** The image file a USB read writes: a bare or relative name lands in floppies/ under the data folder. */
@@ -395,9 +405,10 @@ function usbOut(outArg?: string): string {
   return out.startsWith('/') ? out : `${imagesDir()}/${out}`
 }
 
-export function usbImage($: Dollar, outArg?: string): Promise<string> {
+/** `done`, when given, is told how the read ended (after the slot is free), so a caller can go on with the file. */
+export function usbImage($: Dollar, outArg?: string, done?: (end: DiskEnd) => Promise<void>): Promise<string> {
   const out = usbOut(outArg)
-  return usbJob($, 'usb image', 'read', ['image', out, '--track-tries', '2', '--sector-tries', '1'], `reading the disk in the USB drive to ${out}`)
+  return usbJob($, 'usb image', 'read', ['image', out, '--track-tries', '2', '--sector-tries', '1'], `reading the disk in the USB drive to ${out}`, done)
 }
 
 export function usbVerify($: Dollar, image: string): Promise<string> {

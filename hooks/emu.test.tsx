@@ -89,6 +89,25 @@ const INSERT_KEPT = { code: 0, line: "{\"ok\": true, \"drive\": \"a\", \"file\":
 /** a start with --copy while an earlier working copy of A: was in the run folder */
 const RUNNING_KEPT = "{\"state\": \"running\", \"pid\": 23, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/GAME.ST\", \"b\": null, \"copy\": true, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 10, \"a_mounted\": \"/home/user/atari-st/emu/run/a-copy.st\", \"b_mounted\": null, \"a_blank\": false, \"a_copy\": true, \"b_copy\": null, \"kept\": [\"/home/user/atari-st/emu/run/a-copy-20261128T060612Z-2.st\"], \"ev\": \"emu\", \"t\": 1795845972.578}"
 
+// The USB floppy forms. The job lines are floppylab.py's own fields (image_start / image_done / write_done as it
+// emits them); the status line is STATUS_MIXED with A: made a working copy (the eject answer names no mounted file).
+const RUN = `${HOME}/emu/run`
+/** `emu.py status` with A: a working copy: STATUS_MIXED's fields, a_copy true and the run folder's a-copy.st mounted */
+const STATUS_COPY = STATUS_MIXED.line.replace('"a_mounted": "/home/user/atari-st/emu/run/a-ro.st", "a_copy": false', `"a_mounted": "${RUN}/a-copy.st", "a_copy": true`)
+const imageJob = (out: string, unread: number) => [
+  JSON.stringify({ ev: 'image_start', dev: '/dev/sdc', out, cylinders: 80, heads: 2, spt: 18, bps: 512, total_sectors: 2880 }),
+  JSON.stringify({ ev: 'image_done', out, bytes: 1474560, total_sectors: 2880, ok_sectors: 2880 - unread, unread_sectors: unread, elapsed: 91.2,
+    sniff: { kind: 'fat12', detail: 'a FAT12 disk' }, listing: [], verdict: unread === 0 ? 'complete' : 'partial' }),
+]
+const writeJob = (image: string) => [
+  JSON.stringify({ ev: 'write_start', dev: '/dev/sdc', image, cylinders: 80, heads: 2, spt: 9, bps: 512, total_sectors: 1440, verify: true, format: false, source: 'usb' }),
+  JSON.stringify({ ev: 'write_done', dev: '/dev/sdc', image, bytes: 737280, ok_sectors: 1440, total_sectors: 1440, bad_tracks: [], verify: true, format: false, verdict: 'complete', elapsed: 70.1, source: 'usb', cache_flush_error: null }),
+]
+/** the file a `floppylab.py image OUT` argv reads to */
+const imageOut = (argv: string[]): string => argv[argv.indexOf('image') + 1] ?? ''
+const floppyJobs = (seen: Seen) => seen.spawned.filter(a => a.some(x => x.endsWith('/floppylab.py')))
+const noteTexts = (seen: Seen) => seen.log.map(l => l.text)
+
 const PID = JSON.parse(RUNNING).pid as number
 const SHOT = JSON.parse(VERBS.shot.line).png as string
 /** a frame line as serve prints it, at another number or cell grid */
@@ -155,8 +174,18 @@ type Rig = {
   stale?: Record<string, unknown>
   /** what $.ui.open answers (the engine seats the pane, or says why it waits); seated when left out */
   open?: () => { isPlaced: true } | { isPlaced: false; reason: string }
+  /** a USB disk job (floppylab.py) the test lets end: its lines and exit code; left out, the job never ends */
+  job?: (argv: string[]) => { lines: string[]; code: number; hold?: Promise<void> } | undefined
+  /** the USB probe at session start finds no drive: the view has nothing to report */
+  noProbe?: boolean
 }
-type Seen = { ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; opens: number; emulator?: Record<string, unknown> }
+type Seen = {
+  ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; opens: number; emulator?: Record<string, unknown>
+  /** every value the pane's view atom was set to, in order, and the newest log lines */
+  views: string[]; log: { text: string; level: string }[]
+  /** emu.py eject calls and write-job spawns, in the order they happened */
+  order: string[]
+}
 
 /** The captured line for `emu.py ARGS`: the one printed for those arguments, or for the same verb. */
 function verbLine(args: string[]): { code: number; line: string } {
@@ -182,7 +211,7 @@ function verbLine(args: string[]): { code: number; line: string } {
 }
 
 function engine(on: On, rig: Rig): Seen {
-  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [], opens: 0 }
+  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [], opens: 0, views: [], log: [], order: [] }
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : rig.env?.[e.name] }))
   on('fs.read', (_, e) => {
     seen.reads.push(e.path)
@@ -209,6 +238,9 @@ function engine(on: On, rig: Rig): Seen {
   on('state.set', ($, e, next) => {
     const key = (e as unknown as { key?: string }).key
     seen.sets.push(String(key))
+    const stored = (e as unknown as { value?: { value?: unknown } }).value?.value
+    if (key === 'view') seen.views.push(String(stored))
+    if (key === 'log') seen.log = stored as Seen['log']
     if (key === 'emulator') {
       stale = undefined
       // an atom stores { shape, value }
@@ -231,6 +263,7 @@ function engine(on: On, rig: Rig): Seen {
     let out = '', code = 0
     if (argv.some(a => a.endsWith('/emu.py'))) {
       const verb = argv[argv.findIndex(a => a.endsWith('/emu.py')) + 1]
+      if (verb === 'eject') seen.order.push('eject')
       const own = rig.verb?.(argv)
       const args = argv.slice(argv.findIndex(a => a.endsWith('/emu.py')) + 1)
       const got = own ? { code: own.code, line: own.lines } : verbLine(args)
@@ -238,7 +271,7 @@ function engine(on: On, rig: Rig): Seen {
       code = got.code
       if (!own && verb === 'stop') { rig.serve.send(STOPPED); rig.serve.end(0) }
     } else if (argv.some(a => a.endsWith('/floppylab.py'))) {
-      out = JSON.stringify({ ev: 'probe', ok: true, dev: '/dev/sdc', drive: { scsi_vendor: 'TEAC', scsi_model: 'USB UF000x' }, media: { media: 'formatted', label: '2HD 1440 KiB' }, rw_access: true })
+      out = rig.noProbe ? '' : JSON.stringify({ ev: 'probe', ok: true, dev: '/dev/sdc', drive: { scsi_vendor: 'TEAC', scsi_model: 'USB UF000x' }, media: { media: 'formatted', label: '2HD 1440 KiB' }, rw_access: true })
     } else if (argv.some(a => a.endsWith('/card.py'))) {
       out = argv.includes('detect') ? JSON.stringify({ ev: 'cartridge', host: '192.0.2.10', mode: 'offline', version: null, detail: 'nothing answers' }) : ''
     }
@@ -254,7 +287,14 @@ function engine(on: On, rig: Rig): Seen {
         yield { stream: 'stdout' as const, text: item.text }
       }
     }
-    // any other job (a USB disk read): never ends in the test
+    if (argv.includes('write')) seen.order.push('write job')
+    // any other job (a USB disk read): ends when the test gives it lines, else never
+    const job = rig.job?.(argv)
+    if (job) {
+      if (job.hold) await job.hold
+      yield { stream: 'stdout' as const, text: job.lines.join('\n') + '\n' }
+      return { value: { code: job.code, signal: null } }
+    }
     await new Promise<void>(() => {})
     return { value: { code: 0, signal: null } }
   })
@@ -776,6 +816,322 @@ test('the view\'s Input types its text into the ST; the buttons reset and take a
   expect(lastEmu(seen)).toEqual(['reset'])
   await ui.press({ key: 'emu-shot' })
   expect(lastEmu(seen)).toEqual(['shot'])
+  await ui.unmount()
+})
+
+// ---------------------------------------------------------------- the USB floppy drive in the emulator
+
+/** a read job that ends with `unread` sectors unread, or one that is never told to end */
+const readsDisk = (unread: number) => (argv: string[]) =>
+  argv.includes('image') ? { lines: imageJob(imageOut(argv), unread), code: unread === 0 ? 0 : 1 } : undefined
+
+test('emu insert usb: the disk is read, then inserted as a working copy, and the pane goes back to the Emulator view', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(0) })
+  await $.session.start(START)
+  await started($, serve)
+  const reply = await cmd($, 'emu insert usb')
+  expect(reply).toMatch(/usb image started/)
+  expect(reply).toMatch(/goes into the drive once every sector is read/)
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  expect(file).toMatch(new RegExp(`^${HOME}/floppies/usb-[0-9-]+\\.st$`))
+  expect(lastEmu(seen)).toEqual(['insert', file, '--drive', 'a', '--copy'])
+  expect(noteTexts(seen).some(t => t.includes('emu insert') && /drive A: now holds/.test(t))).toBe(true)
+  // the read put the pane on Floppies; the insert took it back
+  expect(seen.views.slice(-2)).toEqual(['floppies', 'emulator'])
+})
+
+test('emu insert usb through the tool: any letter case, and the drive asked for', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(0) })
+  await $.session.start(START)
+  await started($, serve)
+  expect(await tool($, { action: 'emu_insert', image: 'USB', drive: 'b' })).toMatch(/usb image started/)
+  await clock.settle()
+  expect(lastEmu(seen)).toEqual(['insert', imageOut(floppyJobs(seen)[0] ?? []), '--drive', 'b', '--copy'])
+})
+
+test('emu insert usb with unread sectors: nothing is inserted, and the note names the image file', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(14) })
+  await $.session.start(START)
+  await started($, serve)
+  await cmd($, 'emu insert usb')
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  expect(emuCalls(seen).some(c => c[0] === 'insert')).toBe(false)
+  const warn = seen.log.find(l => l.level === 'warn' && l.text.includes(file) && /nothing was inserted/.test(l.text))
+  expect(warn?.text).toMatch(/put it in by hand with \/atari emu insert/)
+  // the read put the pane on Floppies and nothing took it back
+  expect(seen.views[seen.views.length - 1]).toBe('floppies')
+})
+
+test('emu insert usb with no emulator running: refused, no read starts, and the reply names emu start usb', async ($, on) => {
+  mock.clock(on)
+  const seen = engine(on, { serve: fakeServe(), job: readsDisk(0) })
+  await $.session.start(START)
+  expect(await cmd($, 'emu insert usb')).toMatch(/not running.*\/atari emu start usb/)
+  expect(await tool($, { action: 'emu_insert', image: 'usb' })).toMatch(/not running.*\/atari emu start usb/)
+  expect(floppyJobs(seen)).toEqual([])
+  expect(emuCalls(seen)).toEqual([])
+})
+
+test('a file really named usb is reached as ./usb', async ($, on) => {
+  mock.clock(on)
+  const seen = engine(on, { serve: fakeServe() })
+  await $.session.start(START)
+  await cmd($, 'emu insert ./usb')
+  expect(lastEmu(seen)).toEqual(['insert', './usb'])
+  expect(floppyJobs(seen)).toEqual([])
+})
+
+test('emu start usb: the disk is read, then the emulator starts with that file in A: as a working copy', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(0) })
+  await $.session.start(START)
+  serve.send(STARTING)
+  serve.send(RUNNING_KEPT, FRAME_1, STATUS_FIRST)
+  const reply = await cmd($, 'emu start usb --mono')
+  expect(reply).toMatch(/usb image started/)
+  expect(seen.spawned.some(a => a.some(x => x.endsWith('/emu.py')))).toBe(false)
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  const serveArgv = seen.spawned.find(a => a.some(x => x.endsWith('/emu.py'))) ?? []
+  expect(serveArgv).toContain('serve')
+  expect(serveArgv.slice(serveArgv.indexOf('--image'), serveArgv.indexOf('--image') + 2)).toEqual(['--image', file])
+  expect(serveArgv).toContain('--copy')
+  expect(serveArgv.slice(serveArgv.indexOf('--monitor'), serveArgv.indexOf('--monitor') + 2)).toEqual(['--monitor', 'mono'])
+  // the start's own answer is what the log keeps, as an info note, and nothing warns
+  const answer = seen.log.find(l => l.text.startsWith('emu start usb: '))
+  expect(answer?.level).toBe('info')
+  expect(answer?.text).toMatch(/^emu start usb: emulator running: Hatari pid 23, TOS 1\.00/)
+  expect(seen.log.some(l => l.level === 'warn' && /emu start usb/.test(l.text))).toBe(false)
+})
+
+test('emu start usb with an unfinished read starts nothing; with an emulator running it is the usual refusal', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(3) })
+  await $.session.start(START)
+  await cmd($, 'emu start usb')
+  await clock.settle()
+  expect(seen.spawned.some(a => a.some(x => x.endsWith('/emu.py')))).toBe(false)
+  expect(seen.log.some(l => l.level === 'warn' && l.text.includes(imageOut(floppyJobs(seen)[0] ?? [])))).toBe(true)
+  await started($, serve)
+  const before = floppyJobs(seen).length
+  expect(await cmd($, 'emu start usb')).toMatch(/already running.*\/atari emu stop/)
+  expect(floppyJobs(seen).length).toBe(before)
+})
+
+test('emu eject --to-usb without confirm: refused by the gate, nothing is ejected or written', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve })
+  await $.session.start(START)
+  serve.send(STARTING)
+  serve.send(RUNNING_KEPT, FRAME_1, STATUS_FIRST)
+  await cmd($, 'emu start GAME.ST --copy')
+  const reply = await cmd($, 'emu eject --to-usb')
+  expect(reply).toMatch(/replaces everything on the disk in the USB drive.*Nothing was done/)
+  expect(await tool($, { action: 'emu_eject', tousb: true })).toMatch(/Nothing was done/)
+  expect(emuCalls(seen).some(c => c[0] === 'eject')).toBe(false)
+  expect(floppyJobs(seen)).toEqual([])
+})
+
+test('emu eject --to-usb --yes with a working copy: the disk is ejected, then the working copy is written to the USB disk', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, {
+    serve, verb: argv => (argv.includes('status') ? { code: 0, lines: STATUS_COPY } : undefined),
+    job: argv => (argv.includes('write') ? { lines: writeJob(argv[argv.indexOf('write') + 1] ?? ''), code: 0 } : undefined),
+  })
+  await $.session.start(START)
+  serve.send(STARTING)
+  serve.send(RUNNING_KEPT, FRAME_1, STATUS_FIRST)
+  await cmd($, 'emu start GAME.ST --copy')
+  const reply = await cmd($, 'emu eject --to-usb --yes')
+  await clock.settle()
+  expect(lastEmu(seen)).toEqual(['eject', '--drive', 'a'])
+  const job = floppyJobs(seen)[0] ?? []
+  expect(job.slice(job.indexOf('write'))).toEqual(['write', `${RUN}/a-copy.st`, '--yes'])
+  // the eject was asked for before the write job was started
+  expect(seen.order).toEqual(['eject', 'write job'])
+  // the reply carries both answers, the eject first
+  expect(reply).toMatch(/drive A: is empty/)
+  expect(reply).toMatch(/usb write started: writing .*a-copy\.st to the disk in the USB drive/)
+  expect(reply.indexOf('drive A: is empty')).toBeLessThan(reply.indexOf('usb write started'))
+})
+
+const gateOf = () => { let open = () => {}; const wait = new Promise<void>(r => { open = r }); return { wait, open } }
+
+test('emu insert usb: a read that is stopped inserts nothing, and the warning names the file and the by-hand command', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const hold = gateOf()
+  const seen = engine(on, { serve, job: argv => (argv.includes('image') ? { lines: [], code: 0, hold: hold.wait } : undefined) })
+  await $.session.start(START)
+  await started($, serve)
+  await cmd($, 'emu insert usb')
+  // the general stop ends the read, and the emulator with it; the read then ends as stopped
+  expect(await cmd($, 'stop')).toMatch(/usb image: stop requested/)
+  hold.open()
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  expect(seen.log.some(l => l.level === 'warn' && l.text.includes(file) && /was stopped.*nothing was inserted.*\/atari emu insert /.test(l.text))).toBe(true)
+  expect(emuCalls(seen).some(c => c[0] === 'insert')).toBe(false)
+})
+
+test('emu insert usb: a read that ends with an error inserts nothing, and the warning names the file and the error', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, {
+    serve, job: argv => (argv.includes('image')
+      ? { lines: [JSON.stringify({ ev: 'image_error', out: imageOut(argv), reason: 'cannot write the image: disk full' })], code: 3 } : undefined),
+  })
+  await $.session.start(START)
+  await started($, serve)
+  await cmd($, 'emu insert usb')
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  expect(seen.log.some(l => l.level === 'warn' && l.text.includes(file) && /failed: cannot write the image: disk full.*nothing was inserted/.test(l.text))).toBe(true)
+  expect(emuCalls(seen).some(c => c[0] === 'insert')).toBe(false)
+})
+
+test('emu insert usb: an insert that fails after the read is a warning naming the file and the by-hand command', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(0), verb: argv => (argv.includes('insert') ? { code: VERBS.not_running_key.code, lines: VERBS.not_running_key.line } : undefined) })
+  await $.session.start(START)
+  await started($, serve)
+  await cmd($, 'emu insert usb')
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  const warn = seen.log.find(l => l.level === 'warn' && /the insert failed/.test(l.text))
+  expect(warn?.text).toContain(`put it in by hand with /atari emu insert ${file}`)
+  expect(warn?.text).toMatch(/no emulator is running/)
+  expect(seen.views[seen.views.length - 1]).toBe('floppies')
+})
+
+test('emu start usb: a start that is refused after the read (an emulator started meanwhile) is a warning naming the file', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const hold = gateOf()
+  const seen = engine(on, { serve, job: argv => (argv.includes('image') ? { lines: imageJob(imageOut(argv), 0), code: 0, hold: hold.wait } : undefined) })
+  await $.session.start(START)
+  expect(await cmd($, 'emu start usb')).toMatch(/usb image started/)
+  await started($, serve)
+  hold.open()
+  await clock.settle()
+  const file = imageOut(floppyJobs(seen)[0] ?? [])
+  const warn = seen.log.find(l => l.level === 'warn' && /emu start usb/.test(l.text))
+  expect(warn?.text).toMatch(/already running/)
+  expect(warn?.text).toContain(`/atari emu start ${file} --copy`)
+})
+
+test('emu eject --to-usb --yes: an eject that fails starts no write job and the reply says so', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, {
+    serve, verb: argv => (argv.includes('status') ? { code: 0, lines: STATUS_COPY } : argv.includes('eject') ? { code: VERBS.eject_a_empty.code, lines: VERBS.eject_a_empty.line } : undefined),
+  })
+  await $.session.start(START)
+  await started($, serve)
+  const reply = await cmd($, 'emu eject --to-usb --yes')
+  expect(reply).toMatch(/drive A: is empty/)
+  expect(reply).toMatch(/the eject failed: no write was started and nothing was written to the USB drive/)
+  expect(seen.order).toEqual(['eject'])
+  expect(floppyJobs(seen)).toEqual([])
+})
+
+test('emu eject --to-usb --yes: a status call that fails is not reported as a stopped emulator', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, verb: argv => (argv.includes('status') ? { code: 3, lines: JSON.stringify({ ev: 'error', error: 'serve did not answer within 30 s' }) } : undefined) })
+  await $.session.start(START)
+  await started($, serve)
+  const reply = await cmd($, 'emu eject --to-usb --yes')
+  expect(reply).toMatch(/the status call failed \(.*serve did not answer within 30 s\).*nothing was ejected/)
+  expect(reply).not.toMatch(/is not running/)
+  expect(seen.order).toEqual([])
+})
+
+test('emu eject --to-usb --yes: when the write cannot start, the reply says the disk was ejected, nothing was written, and where the working copy is', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, noProbe: true, verb: argv => (argv.includes('status') ? { code: 0, lines: STATUS_COPY } : undefined) })
+  await $.session.start(START)
+  await started($, serve)
+  const reply = await cmd($, 'emu eject --to-usb --yes')
+  expect(seen.order).toEqual(['eject'])
+  expect(reply).toMatch(/drive A: is empty/)
+  expect(reply).toMatch(/the disk was ejected, but nothing was written to the USB drive \(.*\)\. The working copy is kept at /)
+  expect(reply).toContain(`${RUN}/a-copy.st`)
+})
+
+test('emu eject --to-usb --yes with a write-protected disk: refused, nothing is ejected and nothing is written', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, verb: argv => (argv.includes('status') ? { code: STATUS_MIXED.code, lines: STATUS_MIXED.line } : undefined) })
+  await $.session.start(START)
+  serve.send(STARTING)
+  serve.send(RUNNING_PROTECTED, FRAME_1, STATUS_FIRST)
+  await cmd($, 'emu start GAME.ST')
+  const reply = await cmd($, 'emu eject --to-usb --yes')
+  expect(reply).toMatch(/drive A: holds no writable working copy.*nothing was ejected/)
+  expect(emuCalls(seen).some(c => c[0] === 'eject')).toBe(false)
+  expect(floppyJobs(seen)).toEqual([])
+})
+
+test('emu eject --to-usb --yes while a disk job holds the slot: refused before anything is ejected', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve })
+  await $.session.start(START)
+  serve.send(STARTING)
+  serve.send(RUNNING_KEPT, FRAME_1, STATUS_FIRST)
+  await cmd($, 'emu start GAME.ST --copy')
+  expect(await cmd($, 'usb image disk1.img')).toMatch(/usb image started/)
+  expect(await cmd($, 'emu eject --to-usb --yes')).toMatch(/is running; wait for it.*nothing was ejected/)
+  expect(emuCalls(seen).some(c => c[0] === 'eject')).toBe(false)
+})
+
+test('plain emu eject never touches the USB drive', async ($, on) => {
+  mock.clock(on)
+  const seen = engine(on, { serve: fakeServe() })
+  await $.session.start(START)
+  await cmd($, 'emu eject --drive b')
+  expect(lastEmu(seen)).toEqual(['eject', '--drive', 'b'])
+  expect(floppyJobs(seen)).toEqual([])
+})
+
+test('the Emulator view with no USB report says it is not probed yet', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  engine(on, { serve, noProbe: true })
+  await $.session.start(START)
+  await started($, serve)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^USB drive/ }))?.text).toMatch(/not probed yet/)
+  await ui.unmount()
+})
+
+test('the Emulator view shows the media report the session-start probe stored; its button reads the disk into the emulator', LIVE, async ($, on) => {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, job: readsDisk(0) })
+  await $.session.start(START)
+  await started($, serve)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^USB drive/ }))?.text).toMatch(/2HD 1440 KiB/)
+  await ui.press({ key: 'emu-usb' })
+  await clock.settle()
+  expect(floppyJobs(seen).length).toBe(1)
+  expect(lastEmu(seen)).toEqual(['insert', imageOut(floppyJobs(seen)[0] ?? []), '--drive', 'a', '--copy'])
   await ui.unmount()
 })
 

@@ -383,8 +383,10 @@ export function startArgs(i: StartInput, grid: Grid): string[] | string {
  * Start serve and hold it outside the job slot. Answers when serve says running, or with its words when it fails
  * or ends first, or after START_WAIT_MS with the plain fact that it is still starting.
  */
+export const EMU_ALREADY = 'the emulator is already running (one at a time): /atari emu stop first, or /atari emu insert to change its disk'
+
 export async function emuStart($: Dollar, i: StartInput): Promise<string> {
-  const already = 'the emulator is already running (one at a time): /atari emu stop first, or /atari emu insert to change its disk'
+  const already = EMU_ALREADY
   if (emuHeld()) return already
   // the grid the pane would want, when it has drawn once; serve's default otherwise
   const style = cellStyle(await read($, emulator))

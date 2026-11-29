@@ -8,6 +8,7 @@ import {
   stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
 } from './domain'
 import { emuCells, emuDisplay, emuStart, emuStop, imagePath } from './emu'
+import { emuEjectToUsb, emuInsertUsb, emuStartUsb, isUsb } from './emuusb'
 import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, slot, stamp } from './state'
 import type { Dollar } from './state'
 
@@ -30,7 +31,7 @@ export type Input = {
   text?: string; scancode?: string; edge?: string; mods?: string; button?: string; commands?: string[]
   view?: string; group?: string
   imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
-  drive?: string; cold?: boolean; display?: string; style?: string
+  drive?: string; cold?: boolean; display?: string; style?: string; tousb?: boolean
 }
 type Field = Exclude<keyof Input, 'action'>
 
@@ -165,6 +166,22 @@ function emuDrive(drive: string | undefined): string[] | string {
   if (drive === undefined || drive === '') return []
   const d = drive.trim().toLowerCase()
   return d === 'a' || d === 'b' ? ['--drive', d] : '/atari emu: drive is a or b'
+}
+
+async function emuInsert($: Dollar, i: Input): Promise<string> {
+  const drive = emuDrive(i.drive)
+  if (typeof drive === 'string') return drive
+  const image = v(i.image).trim()
+  if (isUsb(image)) return emuInsertUsb($, drive)
+  if (image.startsWith('-')) return `/atari emu insert: a path cannot start with '-' (it would be read as an option)`
+  return runPlan($, emuPlan('insert', imagePath(image), ...drive, ...flag(i.copy, '--copy')))
+}
+
+async function emuEject($: Dollar, i: Input): Promise<string> {
+  const drive = emuDrive(i.drive)
+  if (typeof drive === 'string') return drive
+  if (i.tousb === true) return emuEjectToUsb($, drive[1] === 'b' ? 'b' : 'a')
+  return runPlan($, emuPlan('eject', ...drive))
 }
 
 async function setView($: Dollar, i: Input): Promise<string> {
@@ -387,10 +404,11 @@ export const SPECS: Spec[] = [
   // ---- the emulated ST (Hatari on this host)
   { group: 'emu', verb: 'status', usage: '', help: 'whether an emulator runs, and what: TOS, monitor, disks, the accessory, pictures a second',
     plan: () => emuPlan('status') },
-  { group: 'emu', verb: 'start', usage: '[IMAGE] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N]',
+  { group: 'emu', verb: 'start', usage: '[IMAGE|usb] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N]',
     help: 'boot Hatari headless and show it live in the Emulator view; IMAGE (.st or .msa; a bare name is looked for in floppies/ under the data folder) goes in A:, ' +
       'write-protected unless --copy mounts working copies (emu/run/a-copy.st and b-copy.st under the data folder; they are kept after a stop, a working copy given as IMAGE is used as it is, and one a new --copy would replace is kept as a-copy-<UTC time>.st); ' +
-      'it boots from C: with REMOTE.ACC (mouse verbs work, A:\\AUTO does not run; C: and D: are emu/run/hd/C and hd/D and keep what the ST saves), --floppy boots from A: like a real ST (AUTO runs, no mouse); TOS 1.00, colour, 1 MB, 10 pictures a second unless told',
+      'it boots from C: with REMOTE.ACC (mouse verbs work, A:\\AUTO does not run; C: and D: are emu/run/hd/C and hd/D and keep what the ST saves), --floppy boots from A: like a real ST (AUTO runs, no mouse); TOS 1.00, colour, 1 MB, 10 pictures a second unless told. ' +
+      'IMAGE usb (any letter case; a file named usb is ./usb) first reads the disk in the USB drive into floppies/usb-<time>.st as `usb image` does, then starts with that file in A: as a working copy (--copy forced); a read with unread sectors starts nothing',
     pos: ['image'] },
   { group: 'emu', verb: 'stop', usage: '', help: 'end the emulator: Hatari and the worker that holds it' },
   { group: 'emu', verb: 'shot', usage: '[--out PNG]', help: 'a PNG of the screen at its own resolution (320 x 200, 640 x 200 or 640 x 400): its pixels are click coordinates',
@@ -424,20 +442,11 @@ export const SPECS: Spec[] = [
     plan: i => mousePlan('emu', emuPlan, 'dclick', [i.x, i.y]) },
   { group: 'emu', verb: 'drag', usage: 'X Y X2 Y2', help: 'drag from X Y to X2 Y2', pos: ['x', 'y', 'x2', 'y2'], need: ['x', 'y', 'x2', 'y2'],
     plan: i => mousePlan('emu', emuPlan, 'drag', [i.x, i.y, i.x2, i.y2]) },
-  { group: 'emu', verb: 'insert', usage: 'IMAGE [--drive a|b] [--copy]', help: 'put an image in a drive of the running emulator (A: by default; write-protected unless --copy, which mounts a working copy, emu/run/a-copy.st or b-copy.st under the data folder: the drive\'s working copy given as IMAGE is used as it is, an earlier one is kept as a-copy-<UTC time>.st and the reply names it)',
-    pos: ['image'], need: ['image'],
-    plan: i => {
-      const drive = emuDrive(i.drive)
-      if (typeof drive === 'string') return drive
-      const image = v(i.image).trim()
-      if (image.startsWith('-')) return `/atari emu insert: a path cannot start with '-' (it would be read as an option)`
-      return emuPlan('insert', imagePath(image), ...drive, ...flag(i.copy, '--copy'))
-    } },
-  { group: 'emu', verb: 'eject', usage: '[--drive a|b]', help: 'take the disk out of a drive (A: by default)',
-    plan: i => {
-      const drive = emuDrive(i.drive)
-      return typeof drive === 'string' ? drive : emuPlan('eject', ...drive)
-    } },
+  { group: 'emu', verb: 'insert', usage: 'IMAGE|usb [--drive a|b] [--copy]', help: 'put an image in a drive of the running emulator (A: by default; write-protected unless --copy, which mounts a working copy, emu/run/a-copy.st or b-copy.st under the data folder: the drive\'s working copy given as IMAGE is used as it is, an earlier one is kept as a-copy-<UTC time>.st and the reply names it); ' +
+      'usb (any letter case; a file named usb is ./usb) reads the disk in the USB drive into floppies/usb-<time>.st as `usb image` does and, once every sector is read, inserts that file with --copy and shows the Emulator view; a read with unread sectors inserts nothing and the log names the file',
+    pos: ['image'], need: ['image'] },
+  { group: 'emu', verb: 'eject', usage: '[--drive a|b] [--to-usb --yes]', help: 'take the disk out of a drive (A: by default); --to-usb then writes the drive\'s working copy to the disk in the USB drive, every track read back (the disk and everything on it is replaced, so it needs --yes; a write-protected or empty drive is refused and nothing is ejected)',
+    confirm: i => (i.tousb === true ? 'replaces everything on the disk in the USB drive' : undefined) },
   { group: 'emu', verb: 'reset', usage: '[--cold]', help: 'reset the emulated ST (warm; --cold clears its memory as a power cycle does)', plan: i => emuPlan('reset', ...flag(i.cold, '--cold')) },
   { group: 'emu', verb: 'display', usage: 'auto|pixels|cells', help: 'how the Emulator view draws the screen: pixels (kitty, Ghostty), cells (any terminal), or auto (the terminal decides; the default)',
     pos: ['display'], need: ['display'] },
@@ -518,7 +527,7 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold',
+  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
@@ -601,7 +610,9 @@ async function perform($: Dollar, action: string, i: Input): Promise<string> {
     case 'view': return setView($, i)
     case 'rig': return rigText()
     case 'help': return helpText(i.group)
-    case 'emu_start': return emuStart($, i)
+    case 'emu_start': return isUsb(i.image) ? emuStartUsb($, i) : emuStart($, i)
+    case 'emu_insert': return emuInsert($, i)
+    case 'emu_eject': return emuEject($, i)
     case 'emu_stop': return emuStop($)
     case 'emu_display': return emuDisplay($, v(i.display))
     case 'emu_cells': return emuCells($, v(i.style))

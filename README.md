@@ -191,12 +191,14 @@ its screen live. It needs no cartridge and runs beside any disk job. One emulato
 
 | `/atari emu` verb | What it does |
 | --- | --- |
-| `start [IMAGE] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. |
+| `start [IMAGE\|usb] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. `start usb` reads the disk in the USB drive first (as `usb image`), then boots with that file in A: as a working copy; a read with unread sectors starts nothing. |
 | `stop` | End Hatari and the worker holding it. |
 | `status` | What runs: TOS, monitor, memory, boot, disks, the accessory, pictures a second. |
 | `shot [--out PNG]` | A PNG of the screen at its own resolution; its pixels are click coordinates. |
 | `key`, `tap`, `type`, `move`, `click`, `dclick`, `drag` | As the `rc` verbs above. |
 | `insert IMAGE [--drive a\|b] [--copy]`, `eject [--drive a\|b]` | Change a disk while it runs. |
+| `insert usb [--drive a\|b]` | Read the disk in the USB drive into `floppies/usb-<time>.st`, then insert that file as a working copy and show the Emulator view. A read with unread sectors inserts nothing; the log names the file. A file really named `usb` is `./usb`. |
+| `eject [--drive a\|b] --to-usb --yes` | Eject the drive's working copy, then write that file to the disk in the USB drive (`usb write`: every track read back; the whole disk is replaced). A write-protected or empty drive is refused and nothing is ejected. Plain `eject` and `stop` never touch the real disk. |
 | `reset [--cold]` | Warm reset, or cold (memory cleared). |
 | `display auto\|pixels\|cells` | How the view draws the screen. |
 | `cells quad\|braille\|half` | The glyphs of the cell picture. |
@@ -217,6 +219,8 @@ it is kept: what the ST saved stays there after the emulator stops. To go on wit
 with `--copy`; it is used as it is. A `--copy` of another image into the same drive keeps the earlier working copy
 under a new name, `a-copy-<UTC time>.st`, and the reply says which. Nothing copies a working copy back to its
 original image; kept copies stay until you remove them. TOS ROM images are looked for in `roms/` in the data folder.
+
+The Emulator view's status block has a line with the USB drive's last media report ("not probed yet" until one arrives) and a **Disk from USB** button (hotkey y) that does `emu insert usb` for A:. Reading the disk takes minutes; the Floppies view follows it.
 
 Pictures: **pixels** (an Image) draw in kitty and Ghostty. **Cells** (a Raster of block or braille characters,
 two colours a cell) draw in any terminal, in one of three styles: `quad` (the default) draws 2 x 2 solid blocks a
