@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+"""cartlink.py: the Hatari side of the emulated cartridge. It turns the debugger's trace-breakpoint output (register
+dumps) into complete commands and turns the host's writes into debugger files Hatari runs through its command fifo.
+
+How a command is seen (protocol reference P 2.6 and 8): the ST code reads its token from $FA2808 at the send entry, so
+the send-entry dump (d0, d1, d3-d6, a4; for the write variant also the buffer a4 points at, saved to run/cart-buf-<copy>.bin)
+is held per code copy. The wait-loop dump (the "clear d0" instruction, d2 = the token) completes the command; d3-d6 are
+not trusted there. Copies are kept apart because the runner's interrupt can send while the GEMDRIVE copy waits.
+
+The answer is a debugger file of `w` writes (and `loadbin` for blocks), results first and the token cell last (P 2.4),
+run with `hatari-debug parse FILE` through the command fifo.
+
+Gaps / not covered: nothing here was run against Hatari (the next task starts it): the quoted-expression length of
+`savebin` and the `w` syntax follow the spike's real output and the task brief; see the smoke script's output in the task report.
+"""
+import os
+import re
+import struct
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from cartemu import CartError, Command, TOKEN_CELL  # noqa: E402
+
+REG_LINE = re.compile(r"\b([DA][0-7]) ([0-9A-Fa-f]{8})\b")
+PC_LINE = re.compile(r"^([0-9A-Fa-f]{8}) [0-9A-Fa-f]{4}\b")
+SEND_FILE = "cart-r.ini"                                   # the send entries and wait loops: registers only
+
+
+def wsend_file(copy):
+    return f"cart-wsend-{copy}.ini"
+
+
+def buf_name(copy):
+    return f"cart-buf-{copy}.bin"                          # one per code copy: copies can interleave
+
+
+KEPT = ("d0", "d1", "d3", "d4", "d5", "d6", "a4")
+
+
+def trace_files(info, run):
+    """The debugger files the breakpoints run: {path: text}. All print the registers; each copy's write-send file also
+    saves the buffer the command carries (a4, d6 & $ffff bytes: the length is masked first, as the ST code does) to
+    that copy's own file."""
+    files = {os.path.join(run, SEND_FILE): "r\n"}
+    for s in info.sites:
+        files[os.path.join(run, wsend_file(s.copy))] = (
+            f'r\nsavebin {os.path.join(run, buf_name(s.copy))} "a4" "d6 & $ffff"\n')
+    return files
+
+
+def debugger_script(info, run):
+    lines = []
+    for s in info.sites:
+        entries = ((s.send, SEND_FILE), (s.wsend, wsend_file(s.copy)), (s.wait[0], SEND_FILE), (s.wait[1], SEND_FILE))
+        for addr, name in entries:
+            lines.append(f"b pc & $ffffff = ${addr:x} :trace :file {os.path.join(run, name)}")
+    return "\n".join(lines) + "\n"
+
+
+class Link:
+    def __init__(self, info, run):
+        self.run = run
+        self._at = {}                     # address -> (copy, kind): "send" | "wsend" | "wait" | "wwait"
+        for s in info.sites:
+            for addr, kind in ((s.send, "send"), (s.wsend, "wsend"), (s.wait[0], "wait"), (s.wait[1], "wwait")):
+                self._at[addr] = (s.copy, kind)
+        self._pending = {}                # copy -> (write, regs)
+        self._regs = {}
+        self._n = 0
+        os.makedirs(run, exist_ok=True)
+        for path, text in trace_files(info, run).items():
+            with open(path, "w") as f:
+                f.write(text)
+
+    def feed(self, line):
+        """One line of Hatari output. Returns the Command when a wait-loop dump completes one, else None. Register
+        dumps taken anywhere but at a known site are ignored: the debugger prints them for other reasons too."""
+        found = REG_LINE.findall(line)
+        if found and not PC_LINE.match(line):
+            if found[0][0] == "D0":
+                self._regs = {}
+            for name, val in found:
+                self._regs[name.lower()] = int(val, 16)
+            return None
+        m = PC_LINE.match(line)
+        if m is None or not self._regs:
+            return None
+        regs, self._regs = self._regs, {}
+        site = self._at.get(int(m.group(1), 16) & 0xFFFFFF)
+        if site is None:
+            return None
+        copy, kind = site
+        if kind in ("send", "wsend"):
+            self._pending[copy] = (kind == "wsend", {k: regs.get(k, 0) for k in KEPT})
+            return None
+        write = kind == "wwait"
+        held = self._pending.pop(copy, None)
+        if held is None or held[0] != write:
+            raise CartError(f"wait-loop dump of {copy} without its {'write-' if write else ''}send-entry dump")
+        sent = held[1]
+        cmd = sent["d0"] & 0xFFFF
+        if write:
+            size = sent["d6"] & 0xFFFF
+            buf = self._buffer(copy, size)
+        else:
+            size, buf = sent["d1"] & 0xFFFF, None
+        return Command(copy, write, cmd, size, sent, buf, regs.get("d2", 0))
+
+    def _buffer(self, copy, size):
+        if size == 0:
+            return b""
+        path = os.path.join(self.run, buf_name(copy))
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except OSError as e:
+            raise CartError(f"the write command's buffer file {path} is unreadable: {e.strerror or e}") from e
+        if len(data) < size:
+            raise CartError(f"{path} holds {len(data)} bytes; the command carries {size}")
+        return data[:size]
+
+    def answer(self, writes):
+        """Write run/cart-ans-<n>.ini (and a data file per block) and return the fifo line. Writes keep their order,
+        except that the token cell goes last: the ST accepts only when the token cell holds its token (P 2.4)."""
+        self._n += 1
+        n = self._n
+        ordered = [w for w in writes if w[0] != TOKEN_CELL] + [w for w in writes if w[0] == TOKEN_CELL]
+        out = []
+        for k, (addr, data) in enumerate(ordered):
+            if len(data) == 4 and addr % 2 == 0:
+                out.append(f"w l ${addr:x} ${struct.unpack('>I', data)[0]:x}")
+            elif len(data) == 2 and addr % 2 == 0:
+                out.append(f"w w ${addr:x} ${struct.unpack('>H', data)[0]:x}")
+            elif len(data) == 1:
+                out.append(f"w b ${addr:x} ${data[0]:x}")
+            elif data:
+                path = os.path.join(self.run, f"cart-ans-{n}-{k}.bin")
+                with open(path, "wb") as f:
+                    f.write(data)
+                out.append(f"loadbin {path} ${addr:x}")
+        ini = os.path.join(self.run, f"cart-ans-{n}.ini")
+        with open(ini, "w") as f:
+            f.write("\n".join(out) + ("\n" if out else ""))
+        return f"hatari-debug parse {ini}"
