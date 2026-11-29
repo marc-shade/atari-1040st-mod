@@ -32,6 +32,66 @@ def long_at(img, addr):
     return struct.unpack(">I", img[addr - 0xFA0000:addr - 0xFA0000 + 4])[0]
 
 
+# A made-up 8x8 font, not any real one: glyph c is seven rows of the byte c and an empty eighth row, so every glyph
+# (and every inverted glyph, whose eighth row is $FF) can be read back from the framebuffer unambiguously.
+FONT = b"".join(bytes([c] * 7 + [0]) for c in range(256))
+FB = 0xFAE0C0                       # P 1.1 / 1.6: the 320 x 200 framebuffer, 40 bytes a row
+SLOT = lambda i: 0xFA2810 + 4 * i   # P 1.2
+TOS100 = "/data/retro/roms/tos100-own-1040st-20261025.img"
+TOS104 = "/data/retro/roms/tos104us.img"
+
+
+def apply(img, writes):
+    img = bytearray(img)
+    for addr, data in writes:
+        img[addr - 0xFA0000:addr - 0xFA0000 + len(data)] = data
+    return img
+
+
+def natural_fb(img):
+    """the framebuffer as the ST shows it: P 1.6 says the ST byte-rotates each word, so the image holds pairs swapped"""
+    raw = img[FB - 0xFA0000:FB - 0xFA0000 + 8000]
+    return bytes(raw[i ^ 1] for i in range(8000))
+
+
+def text_row(img, row):
+    """(text, reverse flags) of character row 0..24 (24 is the information strip at y 192..199), read with FONT"""
+    fb = natural_fb(img)
+    chars, rev = [], []
+    for col in range(40):
+        cell = bytes(fb[(row * 8 + r) * 40 + col] for r in range(8))
+        if cell[7] == 0 and cell[:7] == bytes([cell[0]] * 7):
+            chars.append(chr(cell[0]))
+            rev.append(False)
+        elif cell[7] == 0xFF and cell[:7] == bytes([cell[0]] * 7):
+            chars.append(chr(cell[0] ^ 0xFF))
+            rev.append(True)
+        else:
+            raise AssertionError(f"row {row} column {col} holds no glyph of the test font: {cell.hex()}")
+    return "".join(chars), rev
+
+
+def screen_text(img):
+    return [text_row(img, r)[0] for r in range(25)]
+
+
+def key(ascii_code, scan=0, shift=0):
+    """a KEYSTROKE command (P 3.1 step 6): d3 = the Cnecin long, ASCII in bits 0-7, scan code 16-23, shift 24-31"""
+    d3 = (shift << 24) | (scan << 16) | ascii_code
+    return cartemu.Command("main-ram", False, 0x0001, 4, {"d0": 1, "d1": 4, "d3": d3, "d4": 0, "d5": 0, "d6": 0,
+                                                         "a4": 0}, None, 0x11110000 + ascii_code)
+
+
+def hello(phystop=0x100000, kb=1024, screen=0xF8000):
+    """GEMDRIVE HELLO (P 3.1 step 2): d3 Physbase, d4 phystop, d5 RAM in KB"""
+    return cartemu.Command("cart-main", False, 0x0450, 12, {"d0": 0x450, "d1": 12, "d3": screen, "d4": phystop,
+                                                            "d5": kb, "d6": 0, "a4": 0}, None, 0xC48682A2)
+
+
+def sentinel_writes(writes):
+    return [struct.unpack(">I", d)[0] for a, d in writes if a == 0xFA2800]
+
+
 class RomTests(unittest.TestCase):
     def test_load_rom_refuses_unknown_hash(self):
         data = b"not a rom"
@@ -153,9 +213,11 @@ class CommandTests(unittest.TestCase):
         rom, info = synthetic()
         self.assertEqual(cartemu.Cartridge(rom=rom, info=info, card="/card").card, "/card")
 
-    def test_poll_is_empty_in_this_task(self):
+    def test_poll_writes_nothing_while_the_countdown_shows_the_same_second(self):
         rom, info = synthetic()
-        self.assertEqual(cartemu.Cartridge(rom, info, "/card").poll(1.0), [])
+        cart = cartemu.Cartridge(rom, info, "/card", clock=lambda: 50.0, font=FONT)
+        self.assertEqual(cart.poll(50.0), [])
+        self.assertEqual(cart.poll(50.9), [])
 
 
 class SiteTests(unittest.TestCase):
@@ -193,6 +255,238 @@ class SiteTests(unittest.TestCase):
             self.assertEqual(at(s.wsend + 6, 6), bytes.fromhex("CCBC0000FFFF"), s.copy)
             self.assertEqual(at(s.wait[0], 2), bytes.fromhex("7000"), s.copy)
             self.assertEqual(at(s.wait[1], 2), bytes.fromhex("7000"), s.copy)
+
+
+class SetupScreenTests(unittest.TestCase):
+    """P 3.2 to 3.4: the RP draws the menu into the framebuffer; keys reach it as KEYSTROKE; the countdown"""
+
+    def cart(self, t=0.0):
+        rom, info = synthetic()
+        self.now = t
+        return cartemu.Cartridge(rom, info, "/host/card", clock=lambda: self.now, font=FONT)
+
+    def booted(self, t=0.0):
+        """a cartridge after the ST's HELLO, with its image as the ST sees it"""
+        cart = self.cart(t)
+        img = apply(cart.image(), cart.command(hello()))
+        return cart, img
+
+    def message(self, img):
+        return screen_text(img)[20].strip()
+
+    def test_setup_screen_written_at_boot(self):
+        cart = self.cart()
+        img = cart.image()
+        rows = screen_text(img)
+        self.assertEqual(cart.mode, "setup")
+        # P 3.2: the two prompt rows, verbatim
+        self.assertEqual(rows[22].rstrip(), "[G]EMDRIVE r[U]nner [X] Booster")
+        self.assertEqual(rows[23].rstrip(), "Select an option:")
+        self.assertTrue(rows[23].startswith("Select an option: "))
+        # row 0: the title in reverse video, the whole row
+        title, rev = text_row(img, 0)
+        self.assertTrue(all(rev), "row 0 is reverse video")
+        self.assertIn("DevOps", title)
+        # row 2 GEMDRIVE / card status, then the settings rows: the folder and drive D:
+        self.assertIn("GEMDRIVE", rows[2])
+        self.assertTrue(any("/host/card" in r for r in rows[3:20]), rows)
+        self.assertTrue(any("D:" in r for r in rows[3:20]), rows)
+        # the information strip (y 192..199) shows the countdown, 20 s at power-on
+        self.assertIn("20", rows[24])
+        # P 1.6: the RP writes raw bytes, so the ST sees each pair swapped: column 0's glyph sits at the odd byte
+        raw = img[FB - 0xFA0000:]
+        self.assertEqual(raw[22 * 8 * 40 + 1], ord("["))
+        self.assertEqual(raw[22 * 8 * 40 + 0], ord("G"))
+
+    def test_without_a_font_the_framebuffer_stays_empty(self):
+        rom, info = synthetic()
+        img = cartemu.Cartridge(rom, info, "/card").image()
+        self.assertEqual(img[FB - 0xFA0000:FB - 0xFA0000 + 8000], bytes(8000))
+
+    def test_hello_writes_the_slots_of_section_3_4_and_redraws(self):
+        cart = self.cart()
+        writes = cart.command(hello())
+        img = apply(cart.image(), writes)
+        self.assertEqual(writes[-1], (0xFA2804, struct.pack(">I", 0xC48682A2)))           # the token last
+        self.assertEqual(long_at(img, SLOT(10)), 0xF4000)       # reloc = screen - $4000
+        self.assertEqual(long_at(img, SLOT(11)), 0xF4000)       # memtop = reloc
+        self.assertEqual(long_at(img, SLOT(12)), 3)             # drive D: (ruling: fixed D)
+        self.assertEqual(long_at(img, SLOT(13)), 0x44)          # its letter in the low byte
+        self.assertEqual(long_at(img, SLOT(14)), 0)             # reentry lock free
+        self.assertEqual(long_at(img, SLOT(15)), 64)            # first handle
+        self.assertEqual(long_at(img, SLOT(16)), 0x70)          # hook vector: vbl, the default
+        text = "\n".join(screen_text(img))
+        self.assertIn("$F4000", text)
+        self.assertIn("$100000", text)
+        self.assertNotIn("(!)", text)
+        # P 3.4 step 1: phystop that is not d5 KB is flagged
+        cart2 = self.cart()
+        img2 = apply(cart2.image(), cart2.command(hello(kb=512)))
+        self.assertIn("(!)", "\n".join(screen_text(img2)))
+
+    def test_reloc_is_rounded_down_to_a_multiple_of_4(self):
+        cart = self.cart()
+        img = apply(cart.image(), cart.command(hello(screen=0xF8003)))
+        self.assertEqual(long_at(img, SLOT(10)), 0xF4000)
+
+    def test_key_g_selects_gemdrive(self):
+        cart, img = self.booted()
+        writes = cart.command(key(ord("g"), 0x22))
+        self.assertEqual(sentinel_writes(writes), [4])
+        self.assertLess([a for a, _ in writes].index(0xFA2800), [a for a, _ in writes].index(0xFA2804))
+        self.assertEqual(writes[-1][0], 0xFA2804)
+        self.assertEqual(cart.mode, "gemdrive")
+        # shifted G as well (P 3.3: shift only changes the case)
+        cart2, _ = self.booted()
+        self.assertEqual(sentinel_writes(cart2.command(key(ord("G"), 0x22, shift=1))), [4])
+        self.assertEqual(cart2.mode, "gemdrive")
+
+    def test_key_g_before_hello_is_refused(self):
+        cart = self.cart()                                       # P 3.3 launch gate: no HELLO yet
+        writes = cart.command(key(ord("g"), 0x22))
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(cart.mode, "setup")
+        self.assertIn("HELLO", self.message(apply(cart.image(), writes)))
+
+    def test_key_u_starts_runner(self):
+        cart, _ = self.booted()
+        writes = cart.command(key(ord("u"), 0x16))
+        self.assertEqual(sentinel_writes(writes), [5])
+        self.assertEqual(writes[-1][0], 0xFA2804)
+        self.assertEqual(cart.mode, "runner")
+
+    def test_key_v_toggles_hook_vector(self):
+        cart, img = self.booted()
+        writes = cart.command(key(ord("v"), 0x2F))
+        img = apply(img, writes)
+        self.assertEqual(long_at(img, SLOT(16)), 0x400)
+        self.assertTrue(any("etv_timer" in r for r in screen_text(img)))
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(cart.mode, "setup")
+        img = apply(img, cart.command(key(ord("V"), 0x2F, shift=2)))
+        self.assertEqual(long_at(img, SLOT(16)), 0x70)
+        self.assertTrue(any("vbl" in r for r in screen_text(img)))
+        # the setting holds for the next HELLO (an ST reset)
+        img = apply(img, cart.command(key(ord("v"), 0x2F)))
+        img = apply(img, cart.command(hello()))
+        self.assertEqual(long_at(img, SLOT(16)), 0x400)
+
+    def test_key_x_says_not_emulated(self):
+        cart, img = self.booted()
+        writes = cart.command(key(ord("x"), 0x2D))
+        img = apply(img, writes)
+        self.assertEqual(sentinel_writes(writes), [])            # no RESET: the setup screen stays up
+        self.assertEqual(cart.mode, "setup")
+        self.assertEqual(self.message(img), "Booster is not emulated")
+        self.assertIn("Booster", cart.not_emulated)
+
+    def test_keys_o_d_r_t_print_a_line_and_are_listed(self):
+        for ch in "odrt":
+            cart, img = self.booted()
+            writes = cart.command(key(ord(ch)))
+            img = apply(img, writes)
+            self.assertEqual(sentinel_writes(writes), [], ch)
+            self.assertIn("not emulated", self.message(img), ch)
+        for name in ("Booster", "File Manager", "Drives Emulator", "debug window"):
+            self.assertIn(name, cartemu.Cartridge.not_emulated)
+        self.assertEqual(sum(1 for n in cartemu.Cartridge.not_emulated if n.startswith("setup key")), 4)
+
+    def test_terminal_start_is_not_emulated(self):
+        cart, img = self.booted()
+        c = cartemu.Command("main-ram", False, 0x0000, 0, {"d0": 0, "d1": 0, "d3": 0, "d4": 0, "d5": 0, "d6": 0,
+                                                           "a4": 0}, None, 0x2222)
+        writes = cart.command(c)
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertIn("not emulated", self.message(apply(img, writes)))
+        self.assertEqual(writes[-1], (0xFA2804, struct.pack(">I", 0x2222)))
+
+    def test_countdown_starts_runner_after_20_s(self):
+        cart, img = self.booted(t=100.0)
+        img = apply(img, cart.poll(105.0))
+        self.assertIn("15", screen_text(img)[24])
+        img = apply(img, cart.poll(119.9))
+        self.assertIn(" 1 ", screen_text(img)[24] + " ")
+        self.assertEqual(cart.mode, "setup")
+        writes = cart.poll(120.0)
+        self.assertEqual(sentinel_writes(writes), [5])           # P 3.3: at 0 the RP does the same as U
+        self.assertNotIn(0xFA2804, [a for a, _ in writes])       # no acknowledgement: nothing was asked
+        self.assertEqual(cart.mode, "runner")
+        self.assertEqual(sentinel_writes(cart.poll(125.0)), [])
+
+    def test_any_key_stops_the_countdown(self):
+        cart, img = self.booted(t=0.0)
+        img = apply(img, cart.command(key(ord("z"), 0x2C)))
+        img = apply(img, cart.poll(30.0))
+        self.assertEqual(cart.mode, "setup")
+        self.assertNotIn("20", screen_text(img)[24])
+
+    def test_keys_after_the_setup_screen_change_nothing(self):
+        cart, _ = self.booted()
+        cart.command(key(ord("g")))
+        writes = cart.command(key(ord("u")))
+        self.assertEqual(sentinel_writes(writes), [])
+        self.assertEqual(cart.mode, "gemdrive")
+
+    def test_reentry_lock_and_unlock_set_slot_14(self):
+        cart, img = self.booted()
+        mk = lambda n: cartemu.Command("gemdrive-ram", False, n, 0, {"d0": n, "d1": 0, "d3": 0, "d4": 0, "d5": 0,
+                                                                     "d6": 0, "a4": 0}, None, 0x3333 + n)
+        writes = cart.command(mk(0x403))                        # P 4.1: LOCK sets slot 14 to 1, before the token
+        self.assertEqual(long_at(apply(img, writes), SLOT(14)), 1)
+        self.assertEqual(writes[-1][0], 0xFA2804)
+        img = apply(img, writes)
+        self.assertEqual(long_at(apply(img, cart.command(mk(0x404))), SLOT(14)), 0)
+
+
+class FontTests(unittest.TestCase):
+    def fake_tos(self, base=0xFC0000, name=b"8x8 system font", width=256, height=8, dat=0x2000):
+        rom = bytearray(0x30000)
+        struct.pack_into(">I", rom, 8, base)                   # os_beg, where the ROM is mapped
+        h = 0x1000
+        struct.pack_into(">hh", rom, h, 1, 9)
+        rom[h + 4:h + 4 + len(name)] = name
+        struct.pack_into(">hh", rom, h + 36, 0, 255)            # first and last character
+        struct.pack_into(">IIIhh", rom, h + 68, 0, 0, base + dat, width, height)
+        for c in range(256):                                    # row-major: row r of character c at dat + r*256 + c
+            for r in range(8):
+                rom[0x2000 + r * 256 + c] = (c + r) & 0xFF
+        return rom
+
+    def write(self, data):
+        d = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(d, ignore_errors=True))
+        p = os.path.join(d, "tos.img")
+        with open(p, "wb") as f:
+            f.write(data)
+        return p
+
+    def test_font_is_glyph_major(self):
+        font = cartemu.tos_font(self.write(self.fake_tos()))
+        self.assertEqual(len(font), 2048)
+        for c in (0, 0x41, 255):
+            self.assertEqual(font[c * 8:c * 8 + 8], bytes((c + r) & 0xFF for r in range(8)))
+
+    def test_font_refused_with_reasons(self):
+        for data, words in ((bytes(0x30000), "8x8 system font"),
+                            (self.fake_tos(width=192), "8 rows of 256"),
+                            (self.fake_tos(dat=0x2F900), "outside"), (self.fake_tos(dat=-0x10), "outside")):
+            with self.assertRaises(cartemu.CartError) as cm:
+                cartemu.tos_font(self.write(data))
+            self.assertIn(words, str(cm.exception))
+        with self.assertRaises(cartemu.CartError):
+            cartemu.tos_font("/nonexistent/tos.img")
+
+    @unittest.skipUnless(os.path.isfile(TOS100) and os.path.isfile(TOS104), "the TOS 1.00 and 1.04 images are absent")
+    def test_real_tos_fonts(self):
+        for p in (TOS100, TOS104):
+            font = cartemu.tos_font(p)
+            self.assertEqual(len(font), 2048, p)
+            self.assertEqual(font[0x20 * 8:0x21 * 8], bytes(8), p)                 # space is empty
+            under = font[ord("_") * 8:ord("_") * 8 + 8]
+            self.assertEqual(under[:5], bytes(5), p)                               # underscore: ink low only
+            self.assertTrue(any(under[5:]), p)
+            glyphs = {font[c * 8:c * 8 + 8] for c in range(0x21, 0x7F)}
+            self.assertEqual(len(glyphs), 0x7F - 0x21, p)                          # printable ASCII all distinct
 
 
 class RomVerbTests(unittest.TestCase):

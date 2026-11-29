@@ -321,6 +321,33 @@ class FifoLinesTest(unittest.TestCase):
         self.assertEqual(emu.KEY_PACE_S, emu.FIFO_GAP_S)
 
 
+class CartQueueTest(unittest.TestCase):
+    def test_cartridge_answer_goes_ahead_of_queued_lines(self):
+        o = emu.parse_serve([])
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00")
+        s = emu.Serve(o, None)
+        written = []
+        s.fifo_write = lambda data: written.append(data) or True
+        s.send("hatari-debug screenshot /x/frame.neo")
+        s.keyq.append((["hatari-event keypress 0x22"], {"client": None, "left": 2, "n": 2}))
+        s.cart_send("hatari-debug parse /x/cart-ans-1.ini", due=0.0)
+        s.flush(1.0)
+        self.assertEqual(written[0].split("\n"), ["hatari-debug parse /x/cart-ans-1.ini", "hatari-event keypress 0x22",
+                                                  "hatari-debug screenshot /x/frame.neo"])
+
+    def test_a_late_answer_waits_for_its_time(self):
+        o = emu.parse_serve([])
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00")
+        s = emu.Serve(o, None)
+        written = []
+        s.fifo_write = lambda data: written.append(data) or True
+        s.cart_send("hatari-debug parse /x/cart-ans-1.ini", due=5.0)
+        s.flush(4.9)
+        self.assertEqual(written, [])
+        s.flush(5.0)
+        self.assertEqual(written, ["hatari-debug parse /x/cart-ans-1.ini"])
+
+
 class ArgsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="emu-args-")
@@ -358,6 +385,32 @@ class ArgsTest(unittest.TestCase):
         code, ev = run_main("status", env=self.env)
         self.assertEqual((code, ev[-1]["ev"], ev[-1]["running"]), (0, "emu_status", False))
 
+    def test_serve_refuses_cart_with_hd_boot(self):
+        code, ev = run_main("serve", "--cart", "devops", "--boot", "hd", env=self.env)
+        self.assertEqual(code, 4)
+        self.assertIn("A:", ev[-1]["error"])
+        self.assertIn("--boot hd", ev[-1]["error"])
+
+    def test_serve_refuses_cart_with_more_than_1_mb(self):
+        for mem in ("2", "4"):
+            code, ev = run_main("serve", "--cart", "devops", "--mem", mem, env=self.env)
+            self.assertEqual(code, 4, mem)
+            self.assertIn("1 MB", ev[-1]["error"])
+            self.assertIn("breakpoint", ev[-1]["error"])
+
+    def test_cart_options(self):
+        r = emu.parse_serve(["--cart", "devops"])
+        self.assertEqual((r["cart"], r["boot"], r["mem"], r["cart_latency"], r["cart_mute"]), ("devops", "floppy", 1, 0, []))
+        r = emu.parse_serve(["--cart", "devops", "--boot", "floppy", "--cart-latency", "150", "--cart-mute", "3"])
+        self.assertEqual((r["boot"], r["cart_latency"], r["cart_mute"]), ("floppy", 150, [3]))
+        self.assertIsNone(emu.parse_serve([])["cart"])
+        for args in (("--cart", "booster"), ("--cart-latency", "10"), ("--cart-mute", "1"),
+                     ("--cart", "devops", "--cart-latency", "-1"), ("--cart", "devops", "--cart-latency", "10001"),
+                     ("--cart", "devops", "--cart-mute", "0")):
+            with self.assertRaises(emu.EmuError, msg=args) as cm:
+                emu.parse_serve(list(args))
+            self.assertEqual(cm.exception.code, 4, args)
+
     def test_unknown_image_type(self):
         p = os.path.join(self.tmp, "x.txt")
         open(p, "w").write("x")
@@ -366,11 +419,26 @@ class ArgsTest(unittest.TestCase):
         self.assertIn(".st", ev[-1]["error"])
 
 
-def write_rom(path, version):
+def write_rom(path, version, font=False):
+    """a stand-in TOS image: the version word; with font, also an 8x8 system font header and a made-up font (each
+    glyph seven rows of its character code), so that a cartridge can draw its setup screen"""
     data = bytearray(196608)
     data[2:4] = version.to_bytes(2, "big")
+    if font:
+        struct.pack_into(">I", data, 8, 0xFC0000)
+        struct.pack_into(">hh", data, 0x1000, 1, 9)
+        data[0x1004:0x1004 + 15] = b"8x8 system font"
+        struct.pack_into(">hh", data, 0x1000 + 36, 0, 255)
+        struct.pack_into(">IIIhh", data, 0x1000 + 68, 0, 0, 0xFC2000, 256, 8)
+        for c in range(256):
+            for r in range(7):
+                data[0x2000 + r * 256 + c] = c
     with open(path, "wb") as f:
         f.write(data)
+
+
+REAL_CART = next((p for p in (os.path.join(os.environ.get("ATARI_HOME") or "/data/retro", "cart", "devops.rom"),
+                              "/data/retro/cart/devops.rom") if os.path.isfile(p)), None)
 
 
 class RomTest(unittest.TestCase):
@@ -560,6 +628,23 @@ class LayoutTest(unittest.TestCase):
         self.assertNotIn("--trace-file", argv)
         self.assertEqual(argv[argv.index("--monitor") + 1], "mono")
         self.assertEqual(argv[argv.index("--memsize") + 1], "4")
+        self.assertNotIn("--cartridge", argv)
+        self.assertNotIn("--parse", argv)
+
+    def test_cart_boots_from_a_with_the_cartridge_and_its_breakpoints(self):
+        run = os.path.join(self.tmp, "run")
+        o = {"boot": "floppy", "acc": None, "monitor": "color", "mem": 1, "rom": "/r.img", "a": None, "b": None,
+             "copy": False, "cart": "devops"}
+        paths = emu.prepare_run(run, o)
+        self.assertTrue(paths["a_blank"])                     # no disk given: a blank one in A:, as for the hd boot
+        argv = emu.hatari_argv("/usr/bin/hatari", o, paths, run)
+        self.assertEqual(argv[argv.index("--cartridge") + 1], os.path.join(run, "cart.img"))
+        self.assertEqual(argv[argv.index("--parse") + 1], os.path.join(run, "cart-bp.ini"))
+        self.assertEqual(argv[argv.index("--fast-forward") + 1], "off")
+        self.assertEqual(argv[argv.index("--memsize") + 1], "1")
+        self.assertEqual(argv[argv.index("--disk-a") + 1], paths["a_mounted"])
+        self.assertNotIn("--harddrive", argv)
+        self.assertFalse(os.path.exists(os.path.join(run, "hd")))
 
 
 # ---------------------------------------------------------------- serve against a fake Hatari
@@ -620,7 +705,30 @@ def handle(line):
             log.write("INFO : Floppy %s: has been removed from drive.\n" % d)
         else:
             log.write("INFO : Inserted disk '%s' to drive %s:.\n" % (w[2], d))
+def dump(pc, d):
+    """Hatari 2.6.1's `r` output at a trace breakpoint (the cartridge's register dumps)"""
+    r = ["%08X" % v for v in d]
+    return "\n".join(["> r", "  D0 %s   D1 %s   D2 %s   D3 %s " % tuple(r[:4]),
+                      "  D4 %s   D5 %s   D6 %s   D7 %s " % tuple(r[4:]),
+                      "  A0 00FB8000   A1 00FA2804   A2 00FC2318   A3 00FC2356 ",
+                      "  A4 00FC05C0   A5 00000000   A6 00FC00DC   A7 00004D1C ", "USP  00000000 ISP  00004D1C ",
+                      "SR=2300 T=00 S=1 M=0 X=0 N=0 Z=0 V=0 C=0 IM=3 STP=0",
+                      "Prefetch 7000 (MOVE) b491 (CMP) Chip latch 00000000",
+                      "%08x 7000                     moveq #$00,d0" % (pc | 0x08000000), "Next PC: %08x" % (pc + 2)])
+# the cartridge's commands: HELLO from the cartridge copy, then the G key from the main RAM copy twice (as when the
+# first attempt goes unanswered and the ST sends again with the same token)
+cart_plan = [(0.5, "hello-send", 0xFA03C2, [0x450, 12, 2, 0xF8000, 0x100000, 0x400, 5, 3]),
+             (0.5, "hello-wait", 0xFA048A, [0x450, 16, 0xC48682A2, 0x8000000F, 0x10, 0x04000000, 5, 0xFFFF]),
+             (1.5, "g1-send", 0xF7378, [1, 4, 0, 0x00220067, 0, 0, 0, 0]),
+             (1.5, "g1-wait", 0xF7440, [1, 8, 0x5555, 0, 0, 0, 0, 0xFFFF]),
+             (2.5, "g2-send", 0xF7378, [1, 4, 0, 0x00220067, 0, 0, 0, 0]),
+             (2.5, "g2-wait", 0xF7440, [1, 8, 0x5555, 0, 0, 0, 0, 0xFFFF]),
+             (3.0, "stray-wait", 0xF7440, [1, 8, 0x6666, 0, 0, 0, 0, 0xFFFF])] if "cart" in mode else []
 while True:
+    while cart_plan and time.time() - t0 >= cart_plan[0][0]:
+        at, name, pc, regs = cart_plan.pop(0)
+        print(dump(pc, regs), flush=True)
+        rec.write(json.dumps({"t": time.time(), "printed": name}) + "\n")
     try:
         got = os.read(fd, 4096)
         if got:
@@ -1180,6 +1288,53 @@ class ServeTest(unittest.TestCase):
             json.dump({"pid": innocent.pid, "fifo": fifo}, f)
         self.start()
         self.assertIsNone(innocent.poll())
+
+    @unittest.skipUnless(REAL_CART, "$ATARI_HOME/cart/devops.rom is absent: the known cartridge build is not installed")
+    def test_cart_answers_with_latency_and_mute(self):
+        os.makedirs(os.path.join(self.home, "cart"))
+        shutil.copyfile(REAL_CART, os.path.join(self.home, "cart", "devops.rom"))
+        write_rom(os.path.join(self.home, "roms", "tos100.img"), 0x0100, font=True)
+        self.env["FAKE_MODE"] = "cart"
+        s = self.start("--cart", "devops", "--cart-latency", "200", "--cart-mute", "2")
+        cart = s.events("emu", "running")[0]["cart"]
+        self.assertEqual((cart["app"], cart["version"], cart["latency_ms"], cart["muted"]), ("devops", "1.1.0", 200, [2]))
+        self.assertEqual(cart["card"], os.path.join(self.home, "emu", "card"))
+        self.assertTrue(os.path.isdir(cart["card"]))
+        self.assertIn("Booster", cart["not_emulated"])
+        st = wait_until(lambda: [e for e in s.events("emu", "status") if e.get("cart", {}).get("mode") == "gemdrive"], 15)
+        self.assertTrue(st, s.events("emu", "status"))
+        self.assertEqual(st[0]["cart"]["commands"], 3)
+        # the wait dump with no send dump before it is reported, and serve goes on
+        bad = wait_until(lambda: s.events("cart", "error"), 5)
+        self.assertTrue(bad)
+        self.assertIn("without its send-entry dump", bad[0]["error"])
+        self.assertIsNone(s.p.poll())
+        code, stat_ev = self.short("status")
+        self.assertEqual((code, stat_ev[-1]["cart"]["mode"], stat_ev[-1]["cart"]["commands"]), (0, "gemdrive", 3))
+        recs = self.fake_records()
+        argv = recs[0]["argv"]
+        self.assertEqual(argv[argv.index("--cartridge") + 1], os.path.join(self.run_dir, "cart.img"))
+        self.assertEqual(os.path.getsize(os.path.join(self.run_dir, "cart.img")), 131072)
+        with open(argv[argv.index("--parse") + 1]) as f:
+            self.assertIn("$fa03c2", f.read())
+        printed = {r["printed"]: r["t"] for r in recs if "printed" in r}
+        parses = [(r["t"], r["line"].split()[2]) for r in recs if r.get("line", "").startswith("hatari-debug parse ")]
+        answers = []
+        for t, ini in parses:
+            with open(ini) as f:
+                answers.append((t, f.read()))
+        hello_ans = [t for t, text in answers if "w l $fa2838 $f4000" in text]
+        g_ans = [t for t, text in answers if "w l $fa2800 $4\n" in text]
+        self.assertEqual(len(hello_ans), 1, answers)
+        self.assertEqual(len(g_ans), 1, answers)                         # the first G (command 2) was withheld
+        self.assertGreaterEqual(hello_ans[0] - printed["hello-wait"], 0.2)  # --cart-latency 200
+        self.assertGreater(g_ans[0], printed["g2-wait"])
+        with open(os.path.join(self.run_dir, "cart.log")) as f:
+            log = [json.loads(x) for x in f]
+        self.assertEqual([(e["n"], e["cmd"], e["muted"]) for e in log], [(1, "0x0450", False), (2, "0x0001", True),
+                                                                          (3, "0x0001", False)])
+        self.assertEqual(self.short("stop")[0], 0)
+        s.p.wait(10)
 
     def test_start_errors(self):
         code, ev = run_main("serve", "--tos", "1.04", env={"ATARI_HOME": self.home, "ATARI_EMU_FRAMES": self.frames})

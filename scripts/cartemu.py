@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""cartemu.py: the ROM file, the cartridge memory image and the acknowledgement of an emulated SidecarTridge cartridge
-running md-devops v1.1.0 inside Hatari. The host plays the RP2040 for the unmodified ST code. Every address, value and
-order here comes from docs/reference/md-devops-protocol.md ("P" below, by section). JSON Lines out like the other workers.
+"""cartemu.py: the ROM file, the cartridge memory image, the setup screen and the acknowledgement of an emulated
+SidecarTridge cartridge running md-devops v1.1.0 inside Hatari. The host plays the RP2040 for the unmodified ST code.
+Every address, value and order here comes from docs/reference/md-devops-protocol.md ("P" below, by section). JSON
+Lines out like the other workers.
 
 Usage:
   cartemu.py rom --from FILE [--out FILE]
@@ -14,10 +15,19 @@ Usage:
 This module holds no ROM bytes: the image is read from the file the rom verb installed. The Hatari side (breakpoints,
 register dumps, the debugger files that answer) is cartlink.py.
 
+The setup screen (P 3): the RP's menu drawn into the framebuffer with the TOS image's own 8x8 system font (tos_font;
+the wording is this emulator's, the two prompt rows are P 3.2's), the 20 s countdown to the runner (poll), and the
+keys: G (sentinel 4) and U (sentinel 5) once a HELLO has arrived, V toggles the hook vector (slot 16), X and o, d, r,
+t say they are not emulated (Cartridge.not_emulated), any key stops the countdown. Commands acted on: HELLO (slots 10
+to 16, P 3.4), KEYSTROKE, TERMINAL_START (a line saying the terminal is not emulated), REENTRY_LOCK / UNLOCK (slot
+14, P 4.1); every other command gets the acknowledgement alone.
+
 Gaps / not covered: the image's contents past the ROM and the preset cells are the protocol reference's, never compared
-with a real cartridge; Cartridge.command answers every command with the acknowledgement alone (results, slots and the
-runner come in later tasks) and poll does nothing yet; the site addresses of the RAM copies assume a 1 MB ST with
-Physbase $F8000 and automatic relocation (P 8.2, derived by the reference's author, not run here).
+with a real cartridge; the GEMDRIVE file commands, the runner and its relaunch ticker are later tasks; the menu keys
+are taken whatever their case (P 3.3 does not say how the RP compares them); V also writes slot 16 at once, which P
+does not say the firmware does (it names only HELLO as the writer); the site addresses of the RAM copies assume a 1 MB
+ST with Physbase $F8000 and automatic relocation (P 8.2; observed in Hatari under TOS 1.00 and 1.04 for the main and
+GEMDRIVE copies, not yet for the runner's).
 """
 import hashlib
 import os
@@ -39,6 +49,29 @@ XLATE_TABLE = 0xFA2900        # P 1.6: 256 words
 # P 2.4 "At boot": two different values; the second is the first XOR $DEADBEEF.
 BOOT_TOKEN = 0x1A2B3C4D
 BOOT_SEED = BOOT_TOKEN ^ 0xDEADBEEF
+FRAMEBUFFER = 0xFAE0C0        # P 1.1 / 1.6: 320 x 200, 1 bit a pixel, 40 bytes a row, written pair-swapped
+FB_BYTES = 8000
+COLS, TEXT_ROWS = 40, 25      # P 3.2: 8 x 8 cells, 40 x 24, then the information strip (y 192-199) as row 24
+MESSAGE_ROW, STRIP_ROW = 20, 24
+
+# P 3.1 / 4.2: the command ids this cartridge acts on so far (the GEMDRIVE file commands are the next task's)
+TERMINAL_START, KEYSTROKE = 0x0000, 0x0001
+REENTRY_LOCK, REENTRY_UNLOCK, HELLO = 0x0403, 0x0404, 0x0450
+# P 1.3 sentinel values the setup screen writes
+SENT_START_GEMDRIVE, SENT_START_RUNNER = 4, 5
+COUNTDOWN_S = 20              # P 3.3
+DRIVE = 3                     # lead ruling: the drive letter is fixed D: (P 3.4 step 5 names the slot, not the default)
+FIRST_HANDLE = 64             # P 3.4 step 6
+HOOKS = (("vbl", 0x70), ("etv_timer", 0x400))   # P 1.2 slot 16, P 3.4 step 4
+
+
+def slot(i):
+    """P 1.2: shared-variable slot i"""
+    return 0xFA2810 + 4 * i
+
+
+def _long(v):
+    return struct.pack(">I", v & 0xFFFFFFFF)
 
 
 class CartError(Exception):
@@ -136,6 +169,35 @@ def rom_from(source):
     return words_from_header(text)
 
 
+FONT_NAME = b"8x8 system font\0"
+
+
+def tos_font(path):
+    """The TOS image's own 8x8 system font, 2048 bytes, glyph c at bytes c*8 .. c*8+7 (top row first). Found through
+    the GEM font header in the image (the one named "8x8 system font"); its data pointer is an ST address, turned into
+    a file offset with the image's own base (the long at offset 8 of a TOS image)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        raise CartError(f"cannot read the TOS image {path}: {e.strerror or e}") from e
+    at = data.find(FONT_NAME)
+    if at < 4 or len(data) < at - 4 + 88:
+        raise CartError(f"{path}: no font header named '8x8 system font' found; the setup screen needs the TOS "
+                        f"image's own 8x8 font")
+    h = at - 4
+    first, last = struct.unpack_from(">hh", data, h + 36)
+    dat, width, height = struct.unpack_from(">Ihh", data, h + 76)
+    if (first, last, width, height) != (0, 255, 256, 8):
+        raise CartError(f"{path}: its 8x8 system font is not 8 rows of 256 characters, one byte each (characters "
+                        f"{first}..{last}, form {width} x {height})")
+    base = struct.unpack_from(">I", data, 8)[0]
+    off = dat - base
+    if not 0 <= off <= len(data) - 2048:
+        raise CartError(f"{path}: the font data address ${dat:X} lies outside the image, which is mapped at ${base:X}")
+    return bytes(data[off + r * 256 + c] for c in range(256) for r in range(8))
+
+
 @dataclass
 class Command:
     site: str
@@ -148,11 +210,195 @@ class Command:
 
 
 class Cartridge:
-    def __init__(self, rom, info, card, *, mem_kb=1024, clock=time.monotonic):
+    """The RP2040 side. mode: "setup" (the setup screen, P 3), "gemdrive" (G: boot goes on with drive D:), "runner"
+    (U or the countdown). font: tos_font()'s 2048 bytes; without one the setup screen is not drawn (the framebuffer
+    stays empty) and everything else behaves the same."""
+
+    not_emulated = ("Booster", "File Manager", "Drives Emulator", "debug window", "terminal (Esc)",
+                    "setup key o (GEMDRIVE folder)", "setup key d (drive letter)", "setup key r (reloc)",
+                    "setup key t (memtop)")
+
+    def __init__(self, rom, info, card, *, mem_kb=1024, clock=time.monotonic, font=None):
         if len(rom) > ROM_MAX:
             raise CartError(f"the ROM is {len(rom)} bytes; the image area holds {ROM_MAX}")
-        self.rom, self.info, self.card, self.mem_kb, self.clock = rom, info, card, mem_kb, clock
+        if font is not None and len(font) != 2048:
+            raise CartError(f"the font is {len(font)} bytes, not 2048 (256 glyphs of 8 rows)")
+        self.rom, self.info, self.card, self.mem_kb, self.clock, self.font = rom, info, card, mem_kb, clock, font
         self._seed = BOOT_SEED
+        self._mode = "setup"
+        self._hello = None                # (screen, phystop, kb) of the last GEMDRIVE HELLO; None: launches refused
+        self._hook = 0                    # index into HOOKS
+        self._start = clock()             # the countdown runs from power-on (P 3.3)
+        self._counting = True
+        self._left = COUNTDOWN_S
+        self._strip = None                # the information strip's words when the countdown is not running
+        self._message = ""
+        self._fb = bytes(FB_BYTES)        # what the framebuffer holds now, in the order the ST shows it
+
+    @property
+    def mode(self):
+        return self._mode
+
+    # ---- the setup screen (P 3.2)
+
+    def _rows(self):
+        """[(text, reverse)] for the 25 character rows. The wording is this emulator's own; the two prompt rows are
+        P 3.2's."""
+        rows = [("", False)] * TEXT_ROWS
+        rows[0] = (f" SidecarTridge DevOps {self.info.version} (emulated)", True)
+        rows[2] = ("GEMDRIVE: on      Card: host folder", False)
+        card = self.card if len(self.card) <= 31 else "..." + self.card[-28:]
+        reloc = memtop = None
+        if self._hello:
+            screen, phystop, kb = self._hello
+            reloc = memtop = (screen - 0x4000) & 0xFFFFFFFC
+            bad = " (!)" if kb and phystop != kb * 1024 else ""
+        name, vec = HOOKS[self._hook]
+        settings = [f"Folder:  {card}",
+                    "Drive:   D:",
+                    f"Reloc:   auto, ${reloc:X}" if self._hello else "Reloc:   auto (screen - 16 KB)",
+                    f"Memtop:  auto, ${memtop:X}" if self._hello else "Memtop:  auto (= reloc)",
+                    f"Phystop: ${phystop:X}{bad}" if self._hello else "Phystop: -",
+                    f"Screen:  ${screen:X}" if self._hello else "Screen:  -",
+                    f"Hook:    {name} (${vec:X})",
+                    "API:     none",
+                    "USB:     none"]
+        for i, text in enumerate(settings):
+            rows[4 + i] = (text, False)
+        rows[MESSAGE_ROW] = (self._message, False)
+        rows[22] = ("[G]EMDRIVE r[U]nner [X] Booster", False)
+        rows[23] = ("Select an option: ", False)
+        if self._counting:
+            strip = f"Runner starts in {self._left} s; any key stops it"
+        else:
+            strip = self._strip or ""
+        rows[STRIP_ROW] = (strip, False)
+        return rows
+
+    def _render(self):
+        fb = bytearray(FB_BYTES)
+        for r, (text, rev) in enumerate(self._rows()):
+            text = text[:COLS].ljust(COLS)
+            for col, ch in enumerate(text):
+                g = self.font[(ord(ch) & 0xFF) * 8:(ord(ch) & 0xFF) * 8 + 8]
+                for y in range(8):
+                    fb[(r * 8 + y) * COLS + col] = g[y] ^ 0xFF if rev else g[y]
+        return bytes(fb)
+
+    @staticmethod
+    def _swapped(block):
+        """P 1.6: the RP writes the framebuffer raw, so the ST sees each byte pair swapped and rotates it back"""
+        return bytes(block[i ^ 1] for i in range(len(block)))
+
+    def _screen_writes(self):
+        """the framebuffer's changed character rows, as blocks of whole rows (320 bytes each)"""
+        if self.font is None:
+            return []
+        new = self._render()
+        size = 8 * COLS
+        changed = [r for r in range(TEXT_ROWS) if new[r * size:(r + 1) * size] != self._fb[r * size:(r + 1) * size]]
+        out, i = [], 0
+        while i < len(changed):
+            j = i
+            while j + 1 < len(changed) and changed[j + 1] == changed[j] + 1:
+                j += 1
+            lo, hi = changed[i] * size, (changed[j] + 1) * size
+            out.append((FRAMEBUFFER + lo, self._swapped(new[lo:hi])))
+            i = j + 1
+        self._fb = new
+        return out
+
+    def _say(self, text):
+        self._message = text
+
+    def _stop_countdown(self, strip):
+        if self._counting:
+            self._counting = False
+            self._strip = strip
+
+    def _launch(self, sentinel, mode, what):
+        """G and U (P 3.3): refused until a GEMDRIVE HELLO has arrived; otherwise the sentinel the ST acts on"""
+        if self._hello is None:
+            self._say(f"No HELLO from the ST yet: {what} waits")
+            return []
+        self._mode = mode
+        self._say(f"{what}: the ST goes on")
+        return [(SENTINEL, _long(sentinel))]
+
+    # ---- commands
+
+    def _on_hello(self, c):
+        """P 3.4: the slots, in the order it gives, then the menu redrawn and launches allowed"""
+        screen, phystop, kb = c.regs.get("d3", 0), c.regs.get("d4", 0), c.regs.get("d5", 0)
+        self._hello = (screen, phystop, kb)
+        reloc = (screen - 0x4000) & 0xFFFFFFFC
+        return [(slot(10), _long(reloc)), (slot(11), _long(reloc)), (slot(16), _long(HOOKS[self._hook][1])),
+                (slot(12), _long(DRIVE)), (slot(13), _long(ord("D"))), (slot(14), _long(0)),
+                (slot(15), _long(FIRST_HANDLE))]
+
+    def _on_key(self, d3):
+        """P 3.3. A single-key menu takes the letter whatever its case (see the report: P does not say how the
+        RP compares; shift only changes the case there)."""
+        if self._mode != "setup":
+            return []
+        self._stop_countdown("Countdown stopped")
+        ch = chr(d3 & 0xFF).lower()
+        if ch == "g":
+            return self._launch(SENT_START_GEMDRIVE, "gemdrive", "GEMDRIVE")
+        if ch == "u":
+            return self._launch(SENT_START_RUNNER, "runner", "Runner")
+        if ch == "x":
+            self._say("Booster is not emulated")
+        elif ch == "v":
+            self._hook ^= 1
+            name, vec = HOOKS[self._hook]
+            self._say(f"Hook vector: {name}")
+            return [(slot(16), _long(vec))]
+        elif ch and ch in "odrt":
+            self._say({"o": "Key o (folder) is not emulated", "d": "Key d (drive) is not emulated: D: fixed",
+                       "r": "Key r (reloc) is not emulated: auto", "t": "Key t (memtop) is not emulated: auto"}[ch])
+        return []
+
+    def command(self, c):
+        """The answer to one command: its results, any sentinel change, then the acknowledgement (P 2.4 emulator rule):
+        a fresh seed N different from the token S, then S in the token cell, last."""
+        writes = []
+        if c.cmd == HELLO:
+            writes += self._on_hello(c)
+        elif c.cmd == KEYSTROKE:
+            writes += self._on_key(c.regs.get("d3", 0))
+        elif c.cmd == TERMINAL_START:
+            if self._mode == "setup":
+                self._say("The terminal (Esc) is not emulated")
+        elif c.cmd == REENTRY_LOCK:                 # P 4.1: the lock must really be set, or Dgetdrv recurses
+            writes.append((slot(14), _long(1)))
+        elif c.cmd == REENTRY_UNLOCK:
+            writes.append((slot(14), _long(0)))
+        if self._mode == "setup" or c.cmd == HELLO:
+            writes += self._screen_writes()
+        return writes + self._ack(c.token)
+
+    def _ack(self, token):
+        s = token & 0xFFFFFFFF
+        n = (self._seed + 0x9E3779B9) & 0xFFFFFFFF
+        while n == s:
+            n = (n + 1) & 0xFFFFFFFF
+        self._seed = n
+        return [(SEED_CELL, _long(n)), (TOKEN_CELL, _long(s))]
+
+    def poll(self, now):
+        """What the RP does on its own (P 9 item 4 and 5): the countdown, redrawn once a second; at 0 the same as U."""
+        if self._mode != "setup" or not self._counting:
+            return []
+        left = max(0, min(COUNTDOWN_S, COUNTDOWN_S - int(now - self._start)))
+        if left == self._left:
+            return []
+        self._left = left
+        if left > 0:
+            return self._screen_writes()
+        self._stop_countdown("Countdown over")
+        writes = self._launch(SENT_START_RUNNER, "runner", "Runner")
+        return writes + self._screen_writes()
 
     def image(self):
         img = bytearray(IMAGE_SIZE)
@@ -168,20 +414,10 @@ class Cartridge:
                 if b >> k & 1:
                     v |= 3 << (2 * k)
             struct.pack_into(">H", img, XLATE_TABLE - CART_BASE + 2 * b, v)
+        if self.font is not None:                         # P 9 item 1: the menu is drawn at power-up
+            self._fb = self._render()
+            img[FRAMEBUFFER - CART_BASE:FRAMEBUFFER - CART_BASE + FB_BYTES] = self._swapped(self._fb)
         return bytes(img)
-
-    def command(self, c):
-        """The acknowledgement (P 2.4 emulator rule), for any command: a fresh seed N different from the token S, then
-        S in the token cell, last."""
-        s = c.token & 0xFFFFFFFF
-        n = (self._seed + 0x9E3779B9) & 0xFFFFFFFF
-        while n == s:
-            n = (n + 1) & 0xFFFFFFFF
-        self._seed = n
-        return [(SEED_CELL, struct.pack(">I", n)), (TOKEN_CELL, struct.pack(">I", s))]
-
-    def poll(self, now):
-        return []
 
 
 def _rom_verb(args):

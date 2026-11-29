@@ -21,6 +21,17 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
     --cols C --rows R --style quad|braille|half    the first cell grid (default 80 x 30 quad). quad: 2 x 2 solid
                           blocks a cell (U+2580..U+259F); braille: 2 x 4 dots a cell, finer but dotted in most terminal
                           fonts; half: U+2580, upper and lower half, coarsest
+    --cart devops         an emulated SidecarTridge running the DevOps ST code ($ATARI_HOME/cart/devops.rom, a known
+                          build; cartemu.py rom installs it) with drive D: on $ATARI_HOME/emu/card. The boot is from A:
+                          (--boot hd is refused: Hatari cannot use a cartridge image and its hard-disk emulation
+                          together; with no --image A: gets the blank disk), 1 MB only (--mem 2|4 refused: the
+                          breakpoint sites of the cartridge code's RAM copies are known for 1 MB). Hatari gets
+                          --cartridge <run>/cart.img --parse <run>/cart-bp.ini; every output line goes through
+                          cartlink.Link, each command (logged to <run>/cart.log) is answered by cartemu.Cartridge with
+                          one debugger file sent through the fifo ahead of any queued screenshot request. The setup
+                          screen's glyphs are the TOS image's own 8x8 system font. Fast-forward stays off.
+    --cart-latency MS     0..10000: each answer is sent this long after its command (default 0)
+    --cart-mute N         the Nth command (counted from 1) gets no answer, so the ST's timeout path runs
   Events: {"ev":"emu","state":"starting",...} once; {"ev":"emu","state":"running","pid","tos","rom","rom_crc",
   "monitor","mem","boot","a","b","copy","a_copy","b_copy","run","frames",...,"kept"?} once the first picture is
   decoded (a_copy / b_copy: true a writable working copy, false write-protected, null empty; kept: where earlier
@@ -29,6 +40,9 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
   before the line); {"ev":"emu","state":"status","fps","speed","accessory","a","b","a_copy","b_copy"} on change, at
   most every 2 s;
   {"ev":"emu","state":"stopped","reason","code"} last (code: Hatari's exit status); {"ev":"error","error"}.
+  With --cart the running and status events (and the status verb) carry "cart": {"app","version","mode":
+  "setup"|"gemdrive"|"runner","card","latency_ms","muted":[N],"commands","not_emulated":[...]}, and a register dump
+  the link cannot pair is reported as {"ev":"cart","state":"error","error"} while serve goes on.
   Exit: 0 stopped by the stop verb, a signal or a closed stdout; 2 another serve runs; 3 Hatari exited or stopped
   answering; 4 bad arguments; 5 Hatari could not be started.
 
@@ -54,7 +68,8 @@ Exit: 0 ok; 2 no emulator is running; 3 the emulator or the accessory refused or
 
 Files: run folder $ATARI_HOME/emu/run (0700: lock, state.json, ctl.sock, fifo, trace, hd/C, hd/D/REMOTE, home,
 hatari.log, hatari.out, remote-state.json, a-ro.st, the working copies a-copy.st / b-copy.st and the kept ones
-a-copy-<stamp>.st ...; serve never removes hd or a working copy), pictures in /dev/shm/atari-emu-<uid> (0700:
+a-copy-<stamp>.st ...; with --cart also cart.img, cart-bp.ini, cart-*.ini, cart.log and the last answer files
+cart-ans-<n>.*; serve never removes hd or a working copy), pictures in /dev/shm/atari-emu-<uid> (0700:
 Hatari's frame.neo, screen-<W>x<H>.rgb, cells-<C>x<R>-<style>.bin; removed when serve ends), shots in
 $ATARI_HOME/emu/shots.
 Environment: ATARI_HOME (default ~/atari-st); ATARI_HATARI (the Hatari binary, default hatari on PATH) and
@@ -63,6 +78,9 @@ ATARI_EMU_FRAMES (the picture folder) exist for tests.
 Gaps / not covered: one emulator per ATARI_HOME, and the picture folder is per user, so two ATARI_HOMEs running at
 once must set ATARI_EMU_FRAMES apart. Kept working copies stay in the run folder until removed by hand, and a
 working copy is never written back to the image it came from. Hatari's stdout is assumed to stay line-flushed (measured with Hatari 2.6.1 only).
+With --cart: answers reach the ST at fifo granularity (one write every FIFO_GAP_S, then Hatari's next frame); a command
+the ST sends again after a timeout is answered again (no duplicate detection yet); cart.log grows for the whole run;
+the GEMDRIVE file commands, the runner and the HTTP interface are not emulated yet (only the acknowledgement).
 """
 import base64
 import contextlib
@@ -87,6 +105,8 @@ from operator import itemgetter
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card  # noqa: E402
+import cartemu  # noqa: E402
+import cartlink  # noqa: E402
 import remote  # noqa: E402
 import stprobe  # noqa: E402
 
@@ -105,6 +125,10 @@ ACC_FRESH_S = 4.0               # the accessory counts as answering when it poll
 RENDER_BUDGET_S = 0.05
 MOUSE_TIMEOUT_S = 10
 MAX_PAIRS = 1024
+CARTS = ("devops",)             # the cartridge apps emulated
+CART_IMG, CART_BP, CART_LOG = "cart.img", "cart-bp.ini", "cart.log"
+CART_LATENCY_MAX_MS = 10000
+ANSWERS_KEPT = 64               # answer files older than this many answers are removed (long since read by Hatari)
 
 
 class EmuError(Exception):
@@ -632,8 +656,8 @@ def prepare_run(run, o):
     """the run folder for options o (boot, acc, a, b, copy): hd/C with REMOTE.ACC and DESKTOP.INF and hd/D/REMOTE
     for the hd boot, private home, the disks mounted -> {"a_mounted", "b_mounted", "a_kept", "b_kept", "a_blank"}.
     hd (C: and D:) is kept from start to start, so what the ST saved there stays: only REMOTE.ACC and DESKTOP.INF
-    are written again and the mailbox's files removed. With no disk for A: the hd boot gets a blank read-only one
-    there (a-blank.st), reported as A: empty."""
+    are written again and the mailbox's files removed. With no disk for A: the hd boot and a cartridge boot get a
+    blank read-only one there (a-blank.st), reported as A: empty."""
     os.makedirs(run, mode=0o700, exist_ok=True)
     os.chmod(run, 0o700)
     shutil.rmtree(os.path.join(run, "home"), ignore_errors=True)
@@ -652,7 +676,7 @@ def prepare_run(run, o):
     paths = {"a_blank": False}
     for d in ("a", "b"):
         paths[f"{d}_mounted"], paths[f"{d}_kept"] = mount_image(run, d, o[d], o["copy"]) if o.get(d) else (None, [])
-    if not o.get("a") and o["boot"] == "hd":
+    if not o.get("a") and (o["boot"] == "hd" or o.get("cart")):
         blank = os.path.join(run, "a-blank.st")
         with contextlib.suppress(FileNotFoundError):
             os.unlink(blank)
@@ -674,6 +698,8 @@ def hatari_argv(binary, o, paths, run):
             argv += [f"--disk-{d}", paths[f"{d}_mounted"]]
     if o["boot"] == "hd":
         argv += ["--harddrive", os.path.join(run, "hd"), "--trace", "gemdos", "--trace-file", os.path.join(run, "trace")]
+    if o.get("cart"):
+        argv += ["--cartridge", os.path.join(run, CART_IMG), "--parse", os.path.join(run, CART_BP)]
     return argv
 
 
@@ -731,7 +757,33 @@ def _style(o, default):
 
 
 SERVE_SPEC = {"--image": "str", "--image-b": "str", "--tos": "str", "--monitor": "str", "--mem": "int", "--boot": "str",
-              "--copy": "flag", "--fps": "int", "--tools": "str", "--cols": "int", "--rows": "int", "--style": "str"}
+              "--copy": "flag", "--fps": "int", "--tools": "str", "--cols": "int", "--rows": "int", "--style": "str",
+              "--cart": "str", "--cart-latency": "int", "--cart-mute": "int"}
+
+
+def _parse_cart(o, r):
+    """--cart APP [--cart-latency MS] [--cart-mute N] into r (cart, cart_latency, cart_mute), the boot made A:"""
+    cart = o.get("--cart")
+    r["cart"], r["cart_latency"], r["cart_mute"] = cart, 0, []
+    if cart is None:
+        if "--cart-latency" in o or "--cart-mute" in o:
+            raise EmuError(BAD_ARGS, "--cart-latency and --cart-mute act on an emulated cartridge: give --cart devops")
+        return
+    if cart not in CARTS:
+        raise EmuError(BAD_ARGS, f"--cart takes {', '.join(CARTS)} (the cartridge app emulated), not {cart!r}")
+    if o.get("--boot", "floppy") != "floppy":
+        raise EmuError(BAD_ARGS, "--cart boots from A: like the real ST, so --boot hd is refused with it: Hatari cannot "
+                                 "use a cartridge image and its own hard-disk emulation together (leave --boot out or "
+                                 "give --boot floppy)")
+    r["boot"] = "floppy"
+    if r["mem"] != 1:
+        raise EmuError(BAD_ARGS, f"--cart runs with 1 MB only, not --mem {r['mem']}: the breakpoint sites of the "
+                                 f"cartridge code's RAM copies are known for a 1 MB ST (protocol reference 8.2)")
+    r["cart_latency"] = _bounded(o, "--cart-latency", 0, CART_LATENCY_MAX_MS, 0)
+    if "--cart-mute" in o:
+        if o["--cart-mute"] < 1:
+            raise EmuError(BAD_ARGS, f"--cart-mute counts commands from 1, not {o['--cart-mute']}")
+        r["cart_mute"] = [o["--cart-mute"]]
 
 
 def parse_serve(args):
@@ -748,7 +800,8 @@ def parse_serve(args):
         raise EmuError(BAD_ARGS, f"--mem takes 1, 2 or 4 (MB), not {r['mem']}")
     if r["boot"] not in ("hd", "floppy"):
         raise EmuError(BAD_ARGS, f"--boot takes hd or floppy, not {r['boot']!r}")
-    if r["boot"] == "floppy" and not r["a"]:
+    _parse_cart(o, r)
+    if r["boot"] == "floppy" and not r["a"] and not r["cart"]:
         raise EmuError(BAD_ARGS, "--boot floppy boots from the disk in A:, so it needs --image")
     for d in ("a", "b"):
         if r[d]:
@@ -767,6 +820,15 @@ def resolve(r):
     rom, version, crc = find_rom(r["tos"], atari_home())
     r.update(rom=os.path.abspath(rom), tos=version, rom_crc=crc)
     r["acc"] = find_acc(r["tools"]) if r["boot"] == "hd" else None
+    if r.get("cart"):
+        path = os.path.join(atari_home(), "cart", f"{r['cart']}.rom")
+        try:
+            r["cart_rom"] = cartemu.load_rom(path)
+            r["font"] = cartemu.tos_font(r["rom"])
+        except cartemu.CartError as e:
+            hint = (f" (install the cartridge image with: cartemu.py rom --from FILE)" if "cart_rom" not in r else "")
+            raise EmuError(NO_START, f"{e}{hint}") from None
+        r["card"] = os.path.join(atari_home(), "emu", "card")
     binary = hatari_bin()
     if not (os.path.isfile(binary) and os.access(binary, os.X_OK)):
         raise EmuError(NO_START, f"cannot run hatari ({binary}): install Hatari, or set ATARI_HATARI")
@@ -857,6 +919,11 @@ def write_json(path, obj):
 SHOT_LINE = re.compile(r"^Screen dump to '(.*)' (succeeded|failed)")
 HZ_LINE = re.compile(r"^0*4ba:\s+([0-9a-f]{8})", re.I)
 QUIET_OUT = re.compile(r"^(> screenshot |Screen dump to |> m l |0*4ba:)", re.I)
+# what Hatari 2.6.1 prints for each cartridge breakpoint hit and each answer file it runs
+CART_OUT = re.compile(r"^(> (r|parse |w [lwb] |loadbin |savebin )|  [DA][04] [0-9A-F]{8} |USP  |SR=[0-9A-F]{4} |"
+                      r"Prefetch |[0-9a-f]{8} [0-9a-f]{4} |Next PC: |Changed (back to|to input file dir) '|"
+                      r"Reading debugger commands from '|\d+\. CPU breakpoint condition\(s\) matched |\tpc & \$ffffff = |"
+                      r"  (Wrote|Read) 0x[0-9a-f]+ bytes\.|- '(a4|d6 & \$ffff)' -> )")
 
 
 class Client:
@@ -916,6 +983,10 @@ class Serve:
         self.ppid = os.getppid()
         self.blank = None
         self.kept = []                    # where earlier working copies were kept at this start
+        self.cart = self.link = None      # the emulated cartridge (cartemu.Cartridge) and its Hatari side (cartlink.Link)
+        self.cartq = []                   # [(due, fifo line)]: answers, sent first in a fifo write once due
+        self.cart_n = 0                   # commands seen, the muted ones included
+        self.cart_log = None
 
     # ---- lifecycle
 
@@ -929,6 +1000,8 @@ class Serve:
                     self.drives[d] = {"file": self.o[d], "mounted": paths[f"{d}_mounted"], "copy": self.o["copy"]}
             self.kept = paths["a_kept"] + paths["b_kept"]
             self.blank = paths["a_mounted"] if paths["a_blank"] else None
+            if self.o.get("cart"):
+                self.start_cart()
             self.open_channels()
             self.say("emu", state="starting", **self.public_options())
             self.spawn(paths)
@@ -1076,7 +1149,75 @@ class Serve:
         remove_frames_dir(self.frames)
         if self.out_file:
             self.out_file.close()
+        if self.cart_log:
+            self.cart_log.close()
         return code
+
+    # ---- the emulated cartridge
+
+    def start_cart(self):
+        """the cartridge image and the breakpoint script Hatari starts with; answer files of an earlier run removed"""
+        o = self.o
+        os.makedirs(o["card"], exist_ok=True)
+        rom, info = o["cart_rom"]
+        for n in os.listdir(self.run):
+            if n.startswith("cart-ans-"):
+                os.unlink(os.path.join(self.run, n))
+        self.cart = cartemu.Cartridge(rom, info, o["card"], mem_kb=1024, font=o["font"])
+        publish(os.path.join(self.run, CART_IMG), self.cart.image())
+        self.link = cartlink.Link(info, self.run)
+        publish(os.path.join(self.run, CART_BP), cartlink.debugger_script(info, self.run).encode())
+        self.cart_log = open(os.path.join(self.run, CART_LOG), "w", buffering=1)
+
+    def cart_info(self):
+        o = self.o
+        return {"app": o["cart"], "version": o["cart_rom"][1].version, "mode": self.cart.mode, "card": o["card"],
+                "latency_ms": o["cart_latency"], "muted": list(o["cart_mute"]), "commands": self.cart_n,
+                "not_emulated": list(self.cart.not_emulated)}
+
+    def cart_send(self, line, due):
+        self.cartq.append((due, line))
+
+    def on_cart_line(self, line):
+        """One line of Hatari's output through the link. A complete command is logged and answered after
+        --cart-latency, unless it is the one --cart-mute withholds (then the cartridge never sees it, as a frame the RP
+        dropped). A dump the link cannot pair is reported and serve goes on."""
+        try:
+            c = self.link.feed(line)
+            if c is None:
+                return
+            self.cart_n += 1
+            muted = self.cart_n in self.o["cart_mute"]
+            self.cart_log.write(json.dumps({
+                "n": self.cart_n, "t": round(time.time(), 3), "site": c.site, "cmd": f"0x{c.cmd:04x}", "write": c.write,
+                "size": c.size, "token": f"0x{c.token:08x}", "d3": f"0x{c.regs.get('d3', 0):08x}",
+                "d4": f"0x{c.regs.get('d4', 0):08x}", "d5": f"0x{c.regs.get('d5', 0):08x}", "muted": muted,
+                "mode": self.cart.mode}) + "\n")
+            if muted:
+                return
+            fifo_line = self.link.answer(self.cart.command(c))
+        except cartemu.CartError as e:
+            self.say("cart", state="error", error=str(e))
+            return
+        self.cart_send(fifo_line, time.monotonic() + self.o["cart_latency"] / 1000.0)
+        self.prune_answers(fifo_line)
+
+    def cart_poll(self, now):
+        writes = self.cart.poll(now)
+        if writes:
+            line = self.link.answer(writes)
+            self.cart_send(line, now)
+            self.prune_answers(line)
+
+    def prune_answers(self, line):
+        m = re.search(r"cart-ans-(\d+)\.ini$", line)
+        old = int(m.group(1)) - ANSWERS_KEPT if m else 0
+        if old < 1:
+            return
+        for n in os.listdir(self.run):
+            if n == f"cart-ans-{old}.ini" or (n.startswith(f"cart-ans-{old}-") and n.endswith(".bin")):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(self.run, n))
 
     # ---- the loop
 
@@ -1091,6 +1232,8 @@ class Serve:
                 timeout = min(timeout, max(0.0, self.next_key - now, self.write_after - now))
             if self.outq:
                 timeout = min(timeout, max(0.0, self.write_after - now))
+            if self.cartq:
+                timeout = min(timeout, max(0.0, self.write_after - now, self.cartq[0][0] - now))
             if self.inflight is None:
                 timeout = min(timeout, max(0.0, self.next_shot - now))
             for key, _ in self.sel.select(timeout):
@@ -1131,6 +1274,8 @@ class Serve:
         if self.running_sent and now >= self.next_hz:
             self.send("hatari-debug m l $4ba 1")
             self.next_hz = now + STATUS_EVERY_S
+        if self.cart:
+            self.cart_poll(now)
         self.flush(now)
         if self.log_waits:
             self.check_log(now)
@@ -1186,18 +1331,23 @@ class Serve:
         self.outq.append((line, then))
 
     def flush(self, now):
-        """The one writer of the fifo: at most one write every FIFO_GAP_S, holding the next key group (if one is
-        due) and every queued line. A write Hatari did not take is tried again whole."""
+        """The one writer of the fifo: at most one write every FIFO_GAP_S, holding the cartridge's due answers first
+        (in the order they were made), then the next key group (if one is due) and every queued line. A write Hatari
+        did not take is tried again whole."""
         if now < self.write_after:
             return
+        ncart = 0
+        while ncart < len(self.cartq) and self.cartq[ncart][0] <= now:
+            ncart += 1
         group = self.keyq[0] if self.keyq and now >= self.next_key else None
-        lines = (group[0] if group else []) + [line for line, _ in self.outq]
+        lines = [line for _, line in self.cartq[:ncart]] + (group[0] if group else []) + [line for line, _ in self.outq]
         if not lines:
             return
         if not self.fifo_write("\n".join(lines)):          # fifo_write ends it with the one newline
             self.write_after = now + 0.01
             return
         self.write_after = now + FIFO_GAP_S
+        del self.cartq[:ncart]
         done, self.outq = self.outq, []
         for _, then in done:
             if then:
@@ -1240,6 +1390,10 @@ class Serve:
         keep = []
         for raw in lines:
             line = raw.decode("latin-1").rstrip("\r")
+            if self.link is not None:
+                self.on_cart_line(line)
+                if CART_OUT.match(line):              # the breakpoints' dumps and the answers' echo: cart.log has them
+                    continue
             m = SHOT_LINE.match(line)
             if m and m.group(1) == self.neo:
                 self.inflight = None
@@ -1293,7 +1447,8 @@ class Serve:
                      a=self.drive_file("a"), b=self.drive_file("b"), copy=self.o["copy"], run=self.run,
                      frames=self.frames, fps=self.o["fps"], a_mounted=self.drive_mount("a"),
                      b_mounted=self.drive_mount("b"), a_blank=self.blank is not None, a_copy=self.drive_copy("a"),
-                     b_copy=self.drive_copy("b"), **({"kept": self.kept} if self.kept else {}))
+                     b_copy=self.drive_copy("b"), **({"kept": self.kept} if self.kept else {}),
+                     **({"cart": self.cart_info()} if self.cart else {}))
         rgb_path = os.path.join(self.frames, f"screen-{s.w}x{s.h}.rgb")
         cells_path = os.path.join(self.frames, f"cells-{self.cols}x{self.rows}-{self.style}.bin")
         publish(rgb_path, rgb)
@@ -1389,6 +1544,8 @@ class Serve:
         speed = round(self.speed, 2) if self.speed is not None else None
         vals = {"fps": fps, "accessory": self.accessory(now), "a": self.drive_file("a"), "b": self.drive_file("b"),
                 "a_copy": self.drive_copy("a"), "b_copy": self.drive_copy("b")}
+        if self.cart:
+            vals["cart"] = self.cart_info()
         cap = self.rez_cap.get(self.last_screen.rez) if self.last_screen else None
         if cap:
             vals["fps_cap"] = cap
@@ -1442,6 +1599,8 @@ class Serve:
             d["fps_cap"] = {str(k): v for k, v in self.rez_cap.items()}
         d["render_ms"] = {str(k): round(v * 1000, 1) for k, v in self.render_s.items()}
         d["resent"] = self.resent
+        if self.cart:
+            d["cart"] = self.cart_info()
         return d
 
     # ---- the control socket
