@@ -69,6 +69,8 @@ class Link:
         self._regs = {}
         self._n = 0
         os.makedirs(run, exist_ok=True)
+        for s in info.sites:                # a buffer file left by an earlier run must never pass for a new one
+            self._drop(os.path.join(run, buf_name(s.copy)))
         for path, text in trace_files(info, run).items():
             with open(path, "w") as f:
                 f.write(text)
@@ -107,15 +109,24 @@ class Link:
             size, buf = sent["d1"] & 0xFFFF, None
         return Command(copy, write, cmd, size, sent, buf, regs.get("d2", 0))
 
+    @staticmethod
+    def _drop(path):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass                              # nothing to drop is the normal case
+
     def _buffer(self, copy, size):
-        if size == 0:
-            return b""
         path = os.path.join(self.run, buf_name(copy))
+        if size == 0:
+            self._drop(path)
+            return b""
         try:
             with open(path, "rb") as f:
                 data = f.read()
         except OSError as e:
             raise CartError(f"the write command's buffer file {path} is unreadable: {e.strerror or e}") from e
+        self._drop(path)                      # consumed: the next command must bring its own
         if len(data) < size:
             raise CartError(f"{path} holds {len(data)} bytes; the command carries {size}")
         return data[:size]

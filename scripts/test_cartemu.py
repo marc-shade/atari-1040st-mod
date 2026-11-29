@@ -149,6 +149,10 @@ class CommandTests(unittest.TestCase):
         writes = cart2.command(self.cmd(candidate))
         self.assertNotEqual(struct.unpack(">I", writes[-2][1])[0], candidate)
 
+    def test_card_is_a_keyword_parameter(self):
+        rom, info = synthetic()
+        self.assertEqual(cartemu.Cartridge(rom=rom, info=info, card="/card").card, "/card")
+
     def test_poll_is_empty_in_this_task(self):
         rom, info = synthetic()
         self.assertEqual(cartemu.Cartridge(rom, info, "/card").poll(1.0), [])

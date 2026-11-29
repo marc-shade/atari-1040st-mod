@@ -148,10 +148,10 @@ class Command:
 
 
 class Cartridge:
-    def __init__(self, rom, info, card_dir, *, mem_kb=1024, clock=time.monotonic):
+    def __init__(self, rom, info, card, *, mem_kb=1024, clock=time.monotonic):
         if len(rom) > ROM_MAX:
             raise CartError(f"the ROM is {len(rom)} bytes; the image area holds {ROM_MAX}")
-        self.rom, self.info, self.card, self.mem_kb, self.clock = rom, info, card_dir, mem_kb, clock
+        self.rom, self.info, self.card, self.mem_kb, self.clock = rom, info, card, mem_kb, clock
         self._seed = BOOT_SEED
 
     def image(self):

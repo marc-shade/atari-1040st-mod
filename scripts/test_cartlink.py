@@ -96,6 +96,24 @@ class FeedTests(LinkTestCase):
         self.assertEqual(c.buffer, payload)                  # exactly the count, the file's stale tail cut off
         self.assertEqual(c.regs["a4"], 0xF625C)
 
+    def test_a_second_write_command_without_a_saved_buffer_does_not_get_the_first_ones_bytes(self):
+        s = SITE["gemdrive-ram"]
+        with open(os.path.join(self.run_dir, "cart-buf-gemdrive-ram.bin"), "wb") as f:
+            f.write(b"FIRST-BUFFER")
+        first = feed_all(self.link, dump(s.wsend, [0x43D, 0, 0, 0, 0, 0, 12, 0]) + dump(s.wait[1], [0, 0, 1, 0, 0, 0, 0, 0]))
+        self.assertEqual(first[0].buffer, b"FIRST-BUFFER")
+        with self.assertRaises(cartemu.CartError):   # the savebin of the second never happened
+            feed_all(self.link, dump(s.wsend, [0x43D, 0, 0, 0, 0, 0, 12, 0]) + dump(s.wait[1], [0, 0, 2, 0, 0, 0, 0, 0]))
+
+    def test_a_buffer_file_left_by_an_earlier_run_is_not_used(self):
+        s = SITE["gemdrive-ram"]
+        path = os.path.join(self.run_dir, "cart-buf-gemdrive-ram.bin")
+        with open(path, "wb") as f:
+            f.write(b"OLD-RUN-BYTES")
+        link = cartlink.Link(INFO, self.run_dir)
+        with self.assertRaises(cartemu.CartError):
+            feed_all(link, dump(s.wsend, [0x43D, 0, 0, 0, 0, 0, 13, 0]) + dump(s.wait[1], [0, 0, 1, 0, 0, 0, 0, 0]))
+
     def test_write_command_with_a_short_buffer_file_is_an_error(self):
         s = SITE["gemdrive-ram"]
         with open(os.path.join(self.run_dir, "cart-buf-gemdrive-ram.bin"), "wb") as f:
