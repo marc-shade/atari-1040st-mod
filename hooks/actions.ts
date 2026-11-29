@@ -8,7 +8,7 @@ import {
   stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
 } from './domain'
 import { emuCells, emuDisplay, emuStart, emuStop, imagePath } from './emu'
-import { backupsDir, base, downloadsDir, imagesDir, name83, note, parent, slot, stamp } from './state'
+import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, slot, stamp } from './state'
 import type { Dollar } from './state'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
@@ -172,7 +172,8 @@ async function setView($: Dollar, i: Input): Promise<string> {
   const want = names.find(x => x === v(i.view).toLowerCase())
   if (!want) return `view is one of ${names.join(', ')}`
   await update($, view, () => want)
-  return `pane view: ${want}`
+  // a page nobody sees is no answer: ask for the pane, and say so when the engine keeps it off screen
+  return `pane view: ${want}${await paneNote($)}`
 }
 
 // ---------------------------------------------------------------- the table

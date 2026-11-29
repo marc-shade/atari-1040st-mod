@@ -161,6 +161,25 @@ export function quietLog($: Dollar, text: string) {
   try { $.ui.log(`${PLUGIN}: ${text}`, { to: 'debug' }) } catch { /* no host to log to any more */ }
 }
 
+/**
+ * Ask the engine for the pane, and report what it answered. An open with the person's own command behind it is
+ * seated at any width; one behind a tool call or the session start waits undrawn on a terminal under the engine's
+ * floor (144 columns), and then nothing of this mod is on screen.
+ */
+export async function openPane($: Dollar): Promise<{ isPlaced: true } | { isPlaced: false; reason: string }> {
+  return $.ui.open({ id: PANE, title: TITLE }).catch((err: unknown) => ({ isPlaced: false as const, reason: String(err) }))
+}
+
+/**
+ * The same open, as words to end a reply with: empty when the pane is seated, else that it is not on screen, why (the
+ * engine's words) and what opens it. Empty too where no surface draws panes at all (`no-surface`: a `claude -p` run).
+ */
+export async function paneNote($: Dollar): Promise<string> {
+  const opened = await openPane($)
+  if (opened.isPlaced || opened.reason.startsWith('no-surface')) return ''
+  return `\nThe ${TITLE} pane is not on screen: ${opened.reason}. /${COMMAND} opens it.`
+}
+
 export async function note($: Dollar, text: string, level: LogLine['level'] = 'info') {
   await update($, log, lines => [...lines, { t: now(), text: text.slice(0, 400), level }].slice(-60))
 }

@@ -153,8 +153,10 @@ type Rig = {
   verb?: (argv: string[]) => { code: number; lines: string } | undefined
   /** the emulator value an earlier copy of the mod left in the store: answered until the mod writes its own */
   stale?: Record<string, unknown>
+  /** what $.ui.open answers (the engine seats the pane, or says why it waits); seated when left out */
+  open?: () => { isPlaced: true } | { isPlaced: false; reason: string }
 }
-type Seen = { ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; emulator?: Record<string, unknown> }
+type Seen = { ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; opens: number; emulator?: Record<string, unknown> }
 
 /** The captured line for `emu.py ARGS`: the one printed for those arguments, or for the same verb. */
 function verbLine(args: string[]): { code: number; line: string } {
@@ -180,7 +182,7 @@ function verbLine(args: string[]): { code: number; line: string } {
 }
 
 function engine(on: On, rig: Rig): Seen {
-  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [] }
+  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [], opens: 0 }
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : rig.env?.[e.name] }))
   on('fs.read', (_, e) => {
     seen.reads.push(e.path)
@@ -190,7 +192,10 @@ function engine(on: On, rig: Rig): Seen {
   })
   on('command.register', () => ({ value: { command: 'atari' } }))
   on('tool.register', () => ({ value: { tool: TOOL } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.open', () => {
+    seen.opens += 1
+    return { value: rig.open?.() ?? { isPlaced: true } }
+  })
   on('ui.status', () => ({ value: undefined }))
   on('ui.toast', () => ({ value: undefined }))
   on('ui.log', () => ({ value: undefined }))
@@ -858,6 +863,48 @@ test('the emu tool rejects bad coordinates, keys, modifiers, buttons, drives and
   ] as const
   for (const [input, message] of invalid) expect(await tool($, input)).toMatch(message)
   expect(emuCalls(seen).length).toBe(before)
+})
+
+// The engine's words for an unasked open under its floor (debug log of Claude Code 2.1.332, a 122-column terminal, 2026-11-29).
+const WAITS = 'unasked below 144 columns (122 now): placed when the person opens it, or when the terminal is widened to 144 columns'
+
+test('view and emu start open the pane; a pane the engine keeps off screen is named in the reply, with the way to open it', async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  let placed = true
+  const seen = engine(on, { serve, open: () => placed ? { isPlaced: true } : { isPlaced: false, reason: WAITS } })
+  await $.session.start(START)
+  const atStart = seen.opens
+  // seated: the reply is the plain one
+  expect(await cmd($, 'view emulator')).toBe('pane view: emulator')
+  expect(seen.opens).toBe(atStart + 1)
+  // kept off screen (the tool on a narrow terminal): the reply says so in the engine's words
+  placed = false
+  expect(await tool($, { action: 'view', view: 'studio' })).toBe(`pane view: studio\nThe Atari 1040ST pane is not on screen: ${WAITS}. /atari opens it.`)
+  expect(seen.opens).toBe(atStart + 2)
+  serve.send(STARTING, RUNNING)
+  const text = await tool($, { action: 'emu_start' })
+  expect(text).toMatch(/emulator running/)
+  expect(text.endsWith(`\nThe Atari 1040ST pane is not on screen: ${WAITS}. /atari opens it.`)).toBe(true)
+  expect(seen.opens).toBe(atStart + 3)
+  // the bare command never claims an open the engine did not make
+  const bare = await cmd($, '')
+  expect(bare).toMatch(new RegExp(`^Atari 1040ST pane not on screen: ${WAITS.replace(/[()]/g, '\\$&')}\\.\\n`))
+  expect(bare).not.toContain('pane opened')
+  placed = true
+  expect(await cmd($, '')).toMatch(/^Atari 1040ST pane opened\.\n/)
+})
+
+test('a start that fails says nothing about the pane, and a run with no surface gets no pane note', async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  let reason = WAITS
+  engine(on, { serve, open: () => ({ isPlaced: false, reason }) })
+  await $.session.start(START)
+  expect(await tool($, { action: 'emu_start', mem: 3 })).not.toContain('not on screen')
+  // `no-surface` is the engine's word where nothing draws panes at all (claude -p): there is no screen to be on
+  reason = 'no-surface: no page is attached'
+  expect(await tool($, { action: 'view', view: 'rig' })).toBe('pane view: rig')
 })
 
 test('help and the view verb know the emulator', async ($, on) => {

@@ -9,7 +9,7 @@ import { atom, read, update } from 'claude-code'
 
 import type { AtariView, EmuDisplay, EmuStyle, EmulatorState } from '../types'
 import { describe, render } from './describe'
-import { EMU_IDLE, PANE, imagesDir, n, note, now, optNum, optStr, quietLog, s, workerEnv } from './state'
+import { EMU_IDLE, PANE, imagesDir, n, note, now, optNum, optStr, paneNote, quietLog, s, workerEnv } from './state'
 import type { Dollar, Ev } from './state'
 import { parseLines, run, workerArgv } from './work'
 
@@ -413,12 +413,13 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
   const timer = $.clock.after(START_WAIT_MS, () => h.started?.({ kind: 'timeout' }))
   const o = await outcome
   timer.cancel()
-  if (o.kind === 'running') return `${describe(o.ev).join('\n')}\nThe Emulator view (6) shows it live. /atari emu shot saves a PNG whose pixels are click coordinates; key, tap, type, click, dclick, drag, insert, eject, reset, stop.`
-  if (o.kind === 'timeout') return `the emulator is still starting after ${START_WAIT_MS / 1000} s: serve has not reported its first picture. It keeps going; the Emulator view shows when it runs, and /atari emu stop ends it.`
+  // every reply that points at the Emulator view asks for the pane, and says so when the engine keeps it off screen
+  if (o.kind === 'running') return `${describe(o.ev).join('\n')}\nThe Emulator view (6) shows it live. /atari emu shot saves a PNG whose pixels are click coordinates; key, tap, type, click, dclick, drag, insert, eject, reset, stop.${await paneNote($)}`
+  if (o.kind === 'timeout') return `the emulator is still starting after ${START_WAIT_MS / 1000} s: serve has not reported its first picture. It keeps going; the Emulator view shows when it runs, and /atari emu stop ends it.${await paneNote($)}`
   if (o.kind === 'error') {
     // serve exits after a refusal: wait briefly for its code
     await within($, h.ended, STOP_WAIT_MS)
-    if (!h.done) return `serve reported an error while starting and is still running: ${o.error}. The Emulator view shows whether it comes up; /atari emu stop ends it.`
+    if (!h.done) return `serve reported an error while starting and is still running: ${o.error}. The Emulator view shows whether it comes up; /atari emu stop ends it.${await paneNote($)}`
     const em = await read($, emulator)
     return `the emulator did not start: ${o.error} (exit ${String(em.code)})`
   }

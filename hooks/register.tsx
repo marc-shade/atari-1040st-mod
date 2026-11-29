@@ -11,7 +11,7 @@ import type { Input } from './actions'
 import { cartStatus, imageShelf, libStatus, menuRun, summary, usbProbe } from './domain'
 import { emuSessionEnd, reconcile, terminalPictures } from './emu'
 import { drawPane } from './pane'
-import { COMMAND, PANE, TITLE, TOOL, quietLog, settle } from './state'
+import { COMMAND, PANE, TITLE, TOOL, openPane, quietLog, settle } from './state'
 
 const TOOL_DESCRIPTION =
   'Atari 1040ST: the controls this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI) and its ' +
@@ -143,8 +143,11 @@ export const register: Register = (on, options) => {
     await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
     const text = await command($, e.args).catch(err => `/atari failed: ${String(err)}`)
     if (text !== undefined) return { text }
-    await $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))
-    return { text: `${TITLE} pane opened.\n${await summary($).catch(err => `summary failed: ${String(err)}`)}` }
+    // the person's own command is behind this open, so the engine seats the pane at any width; where it still
+    // does not (no surface draws panes), the reply says that instead of claiming an open
+    const opened = await openPane($)
+    const head = opened.isPlaced ? `${TITLE} pane opened.` : `${TITLE} pane not on screen: ${opened.reason}.`
+    return { text: `${head}\n${await summary($).catch(err => `summary failed: ${String(err)}`)}` }
   })
 
   on('tool.call', { tool: 'mcp__atari-1040st__atari' }, async ($, e) => {

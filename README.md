@@ -80,6 +80,11 @@ The data folder holds `floppies/` (image files), `from-card/` (other files fetch
 
 `/atari` alone opens the pane and prints a summary. Otherwise `/atari GROUP VERB ...`:
 
+Claude Code seats a pane nobody asked for only on a terminal at least 144 columns wide, so on a narrower one the
+pane the mod opens at session start waits unseen. `/atari`, `/atari view PAGE` and `/atari emu start` typed by
+you seat it at any width; when the tool does the same on a narrow terminal, its reply says the pane is not on
+screen and why.
+
 | Group | What it reaches | Verbs |
 | --- | --- | --- |
 | `cart` | the cartridge and Booster, its app manager | status, launch, back, apps, catalog, install, update, delete, info, wifi, set, reboot |
