@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 import re
+import select
 import shutil
 import socket
 import stat
@@ -160,8 +161,9 @@ class ApiCase(unittest.TestCase):
 
 class StatusTests(ApiCase):
     def test_status_shape(self):
-        """P 7.2 ping: {ok, version, uptime_s}, plus "emulated": true (lead ruling); P 7.3.0's header order and the
-        line feed after the body; GET /api/v1/debug answers the cartridge's debug_info"""
+        """P 7.4.1 ping: exactly the device's {ok, version, uptime_s}, version the release tag "v" + the ROM's
+        version as the real cartridge says it (ruling 37: no "emulated" key); P 7.3.0's header order and the line
+        feed after the body; GET /api/v1/debug answers the cartridge's debug_info"""
         status, headers, data = self.http("GET", "/api/v1/ping")
         self.assertEqual(status, 200)
         self.assertEqual([h for h, _ in headers], ["Server", "Connection", "Content-Type", "Content-Length"])
@@ -171,8 +173,8 @@ class StatusTests(ApiCase):
         self.assertEqual(int(dict(headers)["Content-Length"]), len(data))
         self.assertTrue(data.endswith(b"}\n"))
         body = json.loads(data)
-        self.assertEqual(list(body), ["ok", "version", "uptime_s", "emulated"])
-        self.assertEqual((body["ok"], body["version"], body["emulated"]), (True, "test", True))
+        self.assertEqual(list(body), ["ok", "version", "uptime_s"])
+        self.assertEqual((body["ok"], body["version"]), (True, "vtest"))
         self.assertIsInstance(body["uptime_s"], int)
         self.assertEqual(self.call("GET", "/api/v1/debug"), (200, self.cart.debug_info()))
 
@@ -390,6 +392,60 @@ class ConcurrencyTests(ApiCase):
         for t in (t1, t2):
             t.join(5)
         self.assertEqual((b1["r"][0], b2["r"][0]), (200, 200))
+
+    def test_a_put_waits_while_a_runner_handler_waits(self):
+        """P 7.3.4: nothing else runs while a runner handler waits; the PUT that goes before the router (P 7.4.5)
+        skips the no-card test and the 256-byte cap, not this rule: a PUT posted during a load wait is answered only
+        after the load's DONE, and no file is written before it"""
+        self.runner()
+        t1, b1 = self.background("POST", "/api/v1/runner/load", {"path": "/TOOLS/NOP0.TOS"})
+        self.wait_sentinel(S_LOAD)
+        box = {}
+        t2 = threading.Thread(target=lambda: box.update(r=self.http(
+            "PUT", "/api/v1/gemdrive/files/UP.BIN", b"u" * 300, {"Content-Type": "application/octet-stream"})),
+            daemon=True)
+        t2.start()
+        time.sleep(0.3)
+        self.assertEqual((b1, box), ({}, {}))
+        self.assertFalse(os.path.exists(os.path.join(self.card, "UP.BIN")))
+        self.st(frame(DONE_LOAD, 0x7A000))
+        for t in (t1, t2):
+            t.join(5)
+        self.assertEqual(b1["r"][0], 200)
+        self.assertEqual(box["r"][0], 201)
+        with open(os.path.join(self.card, "UP.BIN"), "rb") as f:
+            self.assertEqual(f.read(), b"u" * 300)
+
+    def test_a_quiet_debug_log_with_a_stray_byte_never_stops_the_server(self):
+        """review finding (fix round 1): nothing done under Server.slots may block. A /debug/log client sends one
+        stray byte and stays quiet; its handler takes the byte. Here the accept thread is made to lose that race on
+        purpose: any select it makes that reports a socket readable returns only after the handler has had 0.6 s
+        (it polls every 0.2 s) to take the byte, so a peek made after such a select would wait for a byte that
+        never comes. New connections must still be accepted, answered and released"""
+        real = cartapi.select.select
+
+        class Racing:
+            @staticmethod
+            def select(r, w, x, timeout=None):
+                got = real(r, w, x, timeout)
+                if threading.current_thread().name == "cartapi" and got[0]:
+                    time.sleep(0.6)
+                return got
+        cartapi.select = Racing
+        self.addCleanup(setattr, cartapi, "select", select)
+        log = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.addCleanup(log.close)
+        log.sendall(b"GET /api/v1/debug/log HTTP/1.1\r\nHost: x\r\n\r\n")
+        self.assertTrue(log.recv(4096).startswith(b"HTTP/1.1 200 OK"))
+        log.sendall(b"x")                                   # the stray byte; the client then stays quiet
+        got = []
+        for _ in range(5):
+            try:
+                got.append(self.http("GET", "/api/v1/ping", timeout=5)[0])
+            except OSError as e:
+                got.append(repr(e))
+        self.assertEqual(got, [200] * 5)
+        self.assertEqual(self.srv.connections(), 1)         # the debug log's slot only: each ping was released
 
     def test_a_third_connection_is_aborted(self):
         """P 7.4.0: at most two connections at once; a third is aborted at accept (no answer), and a connection
@@ -765,7 +821,7 @@ class GemdriveStatusTests(CardCase):
                                       "reset", "watchdog", "rom3_overruns", "debugcap_dropped", "usbcdc_dropped",
                                       "wifi", "emulated"])
         self.assertEqual((body["ok"], body["version"], body["build"], body["debug"], body["emulated"]),
-                         (True, "test", None, False, True))
+                         (True, "vtest", None, False, True))            # P 7.4.1, ruling 37: "v" + version
         self.assertIsInstance(body["uptime_s"], int)
         for k in ("heap", "stack", "code_in_ram", "reset", "watchdog", "rom3_overruns", "debugcap_dropped",
                   "usbcdc_dropped", "wifi"):
@@ -1101,7 +1157,7 @@ class WorkerTests(CardCase):
         self.assertEqual(code, 0, (evs, err))
         ev = evs[-1]
         self.assertEqual((ev["ev"], ev["ok"], ev["version"], ev["volume"]["fs"], ev["runner"]["active"]),
-                         ("sidecart", True, "test", "UNKNOWN", False))
+                         ("sidecart", True, "vtest", "UNKNOWN", False))
         self.assertEqual(ev["debug"], {"ring_used": 0, "bytes_dropped": 0, "usbcdc_attached": False})
         self.assertEqual((ev["wifi"], ev["heap_free"], ev["crash_count"]), (None, None, None))   # health's nulls
         code, evs, err = self.worker("card.py", "ls", "/")

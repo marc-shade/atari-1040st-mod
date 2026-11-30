@@ -1105,7 +1105,7 @@ def test_workers_drive_emulated_runner(work, check, tos):
             return
         code, evs, _ = worker(s, api, "status")
         ev = evs[-1] if evs else {}
-        want_version = cartemu.load_rom(cart_rom())[1].version
+        want_version = "v" + cartemu.load_rom(cart_rom())[1].version      # P 7.4.1: the release tag (ruling 37)
         if code != 0 or not ev.get("ok") or ev.get("version") != want_version or not (ev.get("runner") or {}).get("active"):
             problems.append(f"sidecart.py status: exit {code}, {ev}")
             return

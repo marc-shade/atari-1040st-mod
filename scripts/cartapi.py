@@ -56,7 +56,8 @@ As on the RP (P 7.3.4: one handler at a time), a request that is not the runner'
 or runner requests are queued; the runner's own requests queue inside the Cartridge. A handler waiting for its answer
 polls for it every WAIT_STEP_S without the lock. A client that has gone keeps its handler waiting until the answer is
 there (so the Cartridge never keeps an answer nobody takes); the failed write is recorded in Server.notes.
-ping answers {"ok", "version" (the ROM's), "uptime_s", "emulated": true}; system/health P 7.4.2's keys, the
+ping answers exactly the device's {"ok", "version", "uptime_s"} (P 7.4.1: version "v" + the ROM's, as the real
+cartridge says "v1.1.0"; ruling 37); system/health P 7.4.2's keys (the same version), the
 hardware-bound ones and build null (HEALTH_NULL) and "emulated": true; volume the host volume the card folder is on, fs_type
 UNKNOWN. The debug window is not emulated (Cartridge.debug_info, debug_log): /debug/log is a chunked stream that
 carries what debug_log gives and, as on the RP, never sends its last chunk.
@@ -122,6 +123,8 @@ PATH_BUFFER = 192                  # P 7.4.0: a normalised path and its terminat
 PUT_MAX = 4 * 1024 * 1024          # P 7.4.5: exactly 4 MiB is accepted
 IDLE_S = 20.0                      # P 7.4.0: a connection with no traffic this long is closed (debug log exempt)
 TCPI_BYTES_ACKED = 120             # Linux struct tcp_info: tcpi_bytes_acked (u64) at this offset
+PEER_GONE = (6, 7, 8, 9, 11)       # Linux TCP states after the peer's FIN or a reset: TIME_WAIT, CLOSE, CLOSE_WAIT,
+                                   # LAST_ACK, CLOSING (tcpi_state, the first byte of struct tcp_info)
 COPY_STEP = 64 * 1024              # bytes per read or write of a transfer (never under the lock)
 LISTING_MAX = 1000                 # P 7.4.4 step 11
 LISTING_OPEN_MAX = 80              # P 7.4.4 step 7: the opening text must fit below this
@@ -444,11 +447,15 @@ class Server(http.server.ThreadingHTTPServer):
 
 
 def peer_closed(sock):
-    """True when the peer's close (end of stream) is waiting on sock; never blocks, whatever the socket's timeout
-    (a reset raises ConnectionResetError)"""
-    if not select.select([sock], [], [], 0)[0]:
-        return False
-    return sock.recv(1, socket.MSG_PEEK) == b""
+    """True when the peer has closed (its FIN or a reset has arrived), read from the socket's TCP state; never reads
+    the socket, so it cannot block or race the handler thread reading it (a socket the kernel no longer knows
+    raises OSError)"""
+    return sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 1)[0] in PEER_GONE
+
+
+def release(info):
+    """P 7.4.1: the version text a v<version> build gives, as the real cartridge says it ("v1.1.0", ruling 37)"""
+    return "v" + info.version
 
 
 class Slot:
@@ -577,6 +584,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.length = length
         path, _, query = target.partition("?")
         if method == "PUT" and path.startswith(FILES + "/"):
+            if not self.my_turn():                                       # P 7.3.4: one handler at a time
+                return None
             return self.put_file(path[len(FILES) + 1:], query)          # P 7.4.5: before the router
         streaming = method == "POST" and path == API + "/runner/adv/load"
         if method in ("POST", "PUT") and (length or 0) > BODY_LIMIT and not streaming:
@@ -702,8 +711,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def ping(self):
         with self.server.lock:
             ms = self.server.cart.uptime_ms()
-        return {"status": 200, "body": {"ok": True, "version": self.server.cart.info.version, "uptime_s": ms // 1000,
-                                        "emulated": True}, "headers": {}}
+        return {"status": 200, "body": {"ok": True, "version": release(self.server.cart.info),
+                                        "uptime_s": ms // 1000}, "headers": {}}
 
     def debug(self):
         with self.server.lock:
@@ -741,7 +750,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         emulated cartridge started), every hardware-bound key null (HEALTH_NULL); "emulated": true last"""
         with self.server.lock:
             ms = self.server.cart.uptime_ms()
-        body = {"ok": True, "version": self.server.cart.info.version, "build": None, "debug": False,
+        body = {"ok": True, "version": release(self.server.cart.info), "build": None, "debug": False,
                 "uptime_s": ms // 1000}
         body.update({k: None for k in HEALTH_NULL})
         body["emulated"] = True
