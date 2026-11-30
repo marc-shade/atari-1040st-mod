@@ -29,12 +29,16 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
                           --cartridge <run>/cart.img --parse <run>/cart-bp.ini; every output line goes through
                           cartlink.Link, each command (logged to <run>/cart.log; a retry of the last command from its
                           code copy is logged with dup true, not counted and not answered again) is answered by
-                          cartemu.Cartridge with one debugger file sent through the fifo ahead of any queued
+                          cartemu.Cartridge with one debugger file. The ST is held at the wait loop that completes a
+                          command (cartlink: the hold, <run>/cart-hold) until serve releases it, so no emulated time
+                          passes while the answer is worked out: with no latency the release carries the answer (and
+                          any redraw made before it); otherwise answers go through the fifo ahead of any queued
                           screenshot request, answers and the countdown's redraws in the order they were made. Every
                           cartridge write also goes into <run>/cart.img at once: Hatari reloads that file on a cold
                           reset, and the cartridge keeps what it wrote across any ST reset. The setup screen's glyphs
                           are the TOS image's own 8x8 system font. Fast-forward stays off.
-    --cart-latency MS     0..10000: each answer is sent this long after its command (default 0)
+    --cart-latency MS     0..10000: each answer is sent this long after its command (default 0); the ST is released
+                          at once and runs its wait loop meanwhile, as with a slow RP
     --cart-mute N         the Nth command (counted from 1) gets no answer, so the ST's timeout path runs
   Events: {"ev":"emu","state":"starting",...} once; {"ev":"emu","state":"running","pid","tos","rom","rom_crc",
   "monitor","mem","boot","a","b","copy","a_copy","b_copy","run","frames",...,"kept"?} once the first picture is
@@ -82,7 +86,9 @@ ATARI_EMU_FRAMES (the picture folder) exist for tests.
 Gaps / not covered: one emulator per ATARI_HOME, and the picture folder is per user, so two ATARI_HOMEs running at
 once must set ATARI_EMU_FRAMES apart. Kept working copies stay in the run folder until removed by hand, and a
 working copy is never written back to the image it came from. Hatari's stdout is assumed to stay line-flushed (measured with Hatari 2.6.1 only).
-With --cart: answers reach the ST at fifo granularity (one write every FIFO_GAP_S, then Hatari's next frame); a command
+With --cart: with no --cart-latency an answer reaches the ST before it leaves the wait loop's first instruction; with
+one, answers reach it at fifo granularity (one write every FIFO_GAP_S, then Hatari's next frame); a redraw already
+written to the fifo can land after an answer released through the hold; a command
 the ST sends after an answer landed between two of its attempts carries the new token and is applied again;
 cart.log is rotated to cart.log.1 at CART_LOG_MAX (at most two files); restarting serve restarts the cartridge (the
 setup screen and its countdown); the runner and the HTTP interface are not emulated yet (only the acknowledgement).
@@ -1215,6 +1221,25 @@ class Serve:
             self.cart_answer(self.cart.command(c), time.monotonic() + self.o["cart_latency"] / 1000.0)
         except (cartemu.CartError, OSError) as e:
             self.say("cart", state="error", error=f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e))
+        finally:
+            if self.link.take_hold():
+                self.cart_release(time.monotonic())
+
+    def cart_release(self, now):
+        """Release the ST held at the wait loop it just reached (cartlink: the hold), handing it every cartridge write
+        due by now, in the order made (so the answer to the command that loop waits on, unless a --cart-latency
+        delays it, and any redraw queued before it), none of which then goes through the fifo. A release Hatari does
+        not take is reported; those writes stay queued for the fifo."""
+        n = 0
+        while n < len(self.cartq) and self.cartq[n][0] <= now:
+            n += 1
+        lines = [line[len("hatari-debug "):] for _, line in self.cartq[:n]]
+        try:
+            self.link.release(lines)
+        except cartemu.CartError as e:
+            self.say("cart", state="error", error=f"{e}; {n} answer(s) go through the command fifo instead")
+            return
+        del self.cartq[:n]
 
     def cart_log_line(self, entry):
         """one JSON line into cart.log; once the file has reached CART_LOG_MAX bytes it becomes cart.log.1 (an older

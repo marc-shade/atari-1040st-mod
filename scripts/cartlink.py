@@ -7,16 +7,28 @@ the send-entry dump (d0, d1, d3-d6, a4; for the write variant also the buffer a4
 is held per code copy. The wait-loop dump (the "clear d0" instruction, d2 = the token) completes the command; d3-d6 are
 not trusted there. Copies are kept apart because the runner's interrupt can send while the GEMDRIVE copy waits.
 
-The answer is a debugger file of `w` writes (and `loadbin` for blocks), results first and the token cell last (P 2.4),
-run with `hatari-debug parse FILE` through the command fifo.
+The answer is a debugger file of `w` writes (and `loadbin` for blocks), results first and the token cell last (P 2.4).
+The ST is held while the host works it out: each wait-loop breakpoint's file ends with `parse <run>/cart-hold`, a fifo,
+so Hatari stops inside the breakpoint (no emulated time passes) until the host releases it (release: `parse` lines of
+the answer files, or nothing). Without the hold the ST spent tens of milliseconds of emulated time in every wait loop
+(the fifo is read once a frame), where a real RP answers far sooner; the ST's interrupts then ran on the caller's stack
+under GEMDRIVE's saved registers and overwrote TOS 1.04's AUTO basepage (task 3b report). Answers that are not ready
+at the hold (a --cart-latency) still go through the command fifo as `hatari-debug parse FILE`.
 
 Gaps / not covered: nothing here was run against Hatari (the next task starts it): the quoted-expression length of
 `savebin` and the `w` syntax follow the spike's real output and the task brief; see the smoke script's output in the task report.
+The hold relies on two things seen with Hatari 2.6.1 only: its parse of a fifo blocks until a writer closes it, and the
+breakpoint's register dump reaches serve's pipe before Hatari blocks. A signal that interrupted Hatari's open of the
+hold would let the ST run on unanswered (Hatari prints "Interrupted system call"); serve then reports the failed
+release and sends the answer through the fifo.
 """
+import errno
 import os
 import re
+import stat
 import struct
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -24,7 +36,10 @@ from cartemu import CartError, Command, TOKEN_CELL  # noqa: E402
 
 REG_LINE = re.compile(r"\b([DA][0-7]) ([0-9A-Fa-f]{8})\b")
 PC_LINE = re.compile(r"^([0-9A-Fa-f]{8}) [0-9A-Fa-f]{4}\b")
-SEND_FILE = "cart-r.ini"                                   # the send entries and wait loops: registers only
+SEND_FILE = "cart-r.ini"                                   # the send entries: registers only
+WAIT_FILE = "cart-wait.ini"                                # the wait loops: registers, then the hold
+HOLD = "cart-hold"                                         # the fifo the wait loops' parse blocks on
+HOLD_OPEN_S = 5.0                                          # how long a release waits for Hatari to open the hold
 
 
 def wsend_file(copy):
@@ -42,7 +57,7 @@ def trace_files(info, run):
     """The debugger files the breakpoints run: {path: text}. All print the registers; each copy's write-send file also
     saves the buffer the command carries (a4, d6 & $ffff bytes: the length is masked first, as the ST code does) to
     that copy's own file."""
-    files = {os.path.join(run, SEND_FILE): "r\n"}
+    files = {os.path.join(run, SEND_FILE): "r\n", os.path.join(run, WAIT_FILE): f"r\nparse {os.path.join(run, HOLD)}\n"}
     for s in info.sites:
         files[os.path.join(run, wsend_file(s.copy))] = (
             f'r\nsavebin {os.path.join(run, buf_name(s.copy))} "a4" "d6 & $ffff"\n')
@@ -52,7 +67,7 @@ def trace_files(info, run):
 def debugger_script(info, run):
     lines = []
     for s in info.sites:
-        entries = ((s.send, SEND_FILE), (s.wsend, wsend_file(s.copy)), (s.wait[0], SEND_FILE), (s.wait[1], SEND_FILE))
+        entries = ((s.send, SEND_FILE), (s.wsend, wsend_file(s.copy)), (s.wait[0], WAIT_FILE), (s.wait[1], WAIT_FILE))
         for addr, name in entries:
             lines.append(f"b pc & $ffffff = ${addr:x} :trace :file {os.path.join(run, name)}")
     return "\n".join(lines) + "\n"
@@ -68,7 +83,12 @@ class Link:
         self._pending = {}                # copy -> (write, regs)
         self._regs = {}
         self._n = 0
+        self._held = False                # a wait-loop dump came: Hatari waits on the hold until release()
+        self.release_timeout = HOLD_OPEN_S
         os.makedirs(run, exist_ok=True)
+        hold = os.path.join(run, HOLD)
+        self._drop(hold)                  # a fresh fifo: nothing written for an earlier run can be read
+        os.mkfifo(hold, 0o600)
         for s in info.sites:                # a buffer file left by an earlier run must never pass for a new one
             self._drop(os.path.join(run, buf_name(s.copy)))
         for path, text in trace_files(info, run).items():
@@ -93,6 +113,8 @@ class Link:
         if site is None:
             return None
         copy, kind = site
+        if kind in ("wait", "wwait"):
+            self._held = True             # set before anything can raise: a held ST must always be released
         if kind in ("send", "wsend"):
             self._pending[copy] = (kind == "wsend", {k: regs.get(k, 0) for k in KEPT})
             return None
@@ -108,6 +130,40 @@ class Link:
         else:
             size, buf = sent["d1"] & 0xFFFF, None
         return Command(copy, write, cmd, size, sent, buf, regs.get("d2", 0))
+
+    def take_hold(self):
+        """True once for each wait-loop dump fed: the ST is held until release() is called"""
+        held, self._held = self._held, False
+        return held
+
+    def release(self, lines, timeout=None):
+        """Let the held ST go on: Hatari's parse of the hold reads these debugger lines (each run before the ST takes
+        another instruction) and then EOF. An empty list releases it unanswered. CartError when Hatari has not opened
+        the hold within timeout seconds (default release_timeout): the ST is then not held by this link."""
+        hold = os.path.join(self.run, HOLD)
+        if not stat.S_ISFIFO(os.stat(hold).st_mode):
+            raise CartError(f"{hold} is not the hold fifo")
+        deadline = time.monotonic() + (self.release_timeout if timeout is None else timeout)
+        while True:
+            try:
+                fd = os.open(hold, os.O_WRONLY | os.O_NONBLOCK)    # ENXIO until Hatari's parse has opened it
+                break
+            except OSError as e:
+                if e.errno != errno.ENXIO:
+                    raise CartError(f"the hold fifo {hold}: {e.strerror}") from e
+                if time.monotonic() >= deadline:
+                    raise CartError(f"Hatari did not open the hold fifo {hold} within "
+                                    f"{self.release_timeout if timeout is None else timeout:g} s") from e
+                time.sleep(0.001)
+        try:
+            data = "".join(line + "\n" for line in lines).encode()
+            os.set_blocking(fd, True)
+            while data:
+                data = data[os.write(fd, data):]
+        except OSError as e:
+            raise CartError(f"writing the hold fifo {hold}: {e.strerror}") from e
+        finally:
+            os.close(fd)
 
     @staticmethod
     def _drop(path):

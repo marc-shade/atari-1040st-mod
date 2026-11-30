@@ -47,8 +47,10 @@ Known on 2026-11-29 (task 3 report), each an ST or TOS side property the model d
     with a bus error before the program's first D: call.
   - rccheck104 fails at RCCHECK's last step: its CHECK.TMP parses seen=1 big=ok, but Frename never reaches the
     cartridge (GEMDRIVE's Frename drive test reads a4, P Gaps 3), so CHECK.OUT never appears.
-  - On TOS 1.04, TOS's Pexec of the AUTO program often returns at once without starting it (the model at HEAD before
-    task 3 does the same: 3 of 4 runs); dlist104 passes in the runs where the program starts.
+  Fixed 2026-11-29 (task 3b): on TOS 1.04 the AUTO program often never started. The ST ran on in GEMDRIVE's wait loops
+    while the host answered (a frame or more of emulated time each), the timer C interrupt saved its registers there
+    on the AUTO process's stack, which lies inside its own basepage, and overwrote p_defdrv; Fsfirst then failed (-34)
+    or Pexec returned at once. The ST is now held at each wait loop until its answer is in (cartlink: the hold).
 
 --work defaults to $ATARI_HOME/build/cart-test. Needs hatari. A case whose TOS image or the cartridge image is absent
 is SKIPPED with the reason.

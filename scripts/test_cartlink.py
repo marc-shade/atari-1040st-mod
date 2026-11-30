@@ -1,9 +1,11 @@
 """Tests of scripts/cartlink.py: the breakpoint script, and turning Hatari 2.6.1 register dumps into commands and
 answers into debugger files. The dumps are in the format of a real Hatari 2.6.1 run (the `r` command output)."""
 import os
+import stat
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -230,6 +232,66 @@ class ScriptTests(LinkTestCase):
                 self.assertTrue(any(l.startswith("savebin ") and "cart-buf-" in l and '"a4"' in l for l in body), path)
             else:
                 self.assertFalse(any(l.startswith("savebin") for l in body), path)
+
+
+class Reader(threading.Thread):
+    """Hatari's side of the hold fifo: open it for reading (blocking, as Hatari's parse does) and read to EOF"""
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.path, self.data = path, None
+        self.start()
+
+    def run(self):
+        with open(self.path, "rb") as f:
+            self.data = f.read()
+
+
+class HoldTests(LinkTestCase):
+    """The ST is held at each wait loop while the host works out the answer: emulated time must not pass then, or the
+    ST's interrupts run on the caller's stack inside GEMDRIVE's wait loop for tens of milliseconds (task 3b)."""
+
+    def test_wait_sites_hold_the_st_on_the_hold_fifo_and_send_sites_do_not(self):
+        script = cartlink.debugger_script(INFO, self.run_dir)
+        hold = os.path.join(self.run_dir, cartlink.HOLD)
+        self.assertTrue(stat.S_ISFIFO(os.stat(hold).st_mode), "the hold is a fifo Hatari's parse blocks on")
+        for s in INFO.sites:
+            for addr, waits in ((s.send, False), (s.wsend, False), (s.wait[0], True), (s.wait[1], True)):
+                line = [l for l in script.splitlines() if f"pc & $ffffff = ${addr:x} " in l + " "][0]
+                with open(line.split(":file ", 1)[1]) as f:
+                    body = f.read().splitlines()
+                self.assertEqual(body[0], "r", line)                  # the dump comes out before Hatari blocks
+                self.assertEqual(f"parse {hold}" in body, waits, line)
+                if waits:
+                    self.assertEqual(body[-1], f"parse {hold}", "nothing runs after the release")
+
+    def test_feed_marks_one_hold_per_wait_dump(self):
+        g = SITE["gemdrive-ram"]
+        send = dump(g.send, [0x403, 0, 0, 0x3774, 0, 0, 0, 0xFFFF], disasm="move.l $00fa2808 [12340004],d2")
+        feed_all(self.link, send)
+        self.assertFalse(self.link.take_hold(), "a send entry does not hold the ST")
+        self.assertEqual(len(feed_all(self.link, dump(g.wait[0], [0, 0, 0x12340004, 0, 0, 0, 0, 0x6FFFF]))), 1)
+        self.assertTrue(self.link.take_hold())
+        self.assertFalse(self.link.take_hold(), "taken once")
+        with self.assertRaises(cartemu.CartError):                 # a wait dump the link cannot pair still holds
+            feed_all(self.link, dump(g.wait[0], [0, 0, 5, 0, 0, 0, 0, 0]))
+        self.assertTrue(self.link.take_hold())
+        feed_all(self.link, dump(0x00FC1234, [1, 2, 3, 4, 5, 6, 7, 8], disasm="nop"))
+        self.assertFalse(self.link.take_hold(), "a dump elsewhere does not")
+
+    def test_release_hands_the_lines_to_the_waiting_reader(self):
+        r = Reader(os.path.join(self.run_dir, cartlink.HOLD))
+        self.link.release(["parse /x/cart-ans-1.ini", "parse /x/cart-ans-2.ini"])
+        r.join(5)
+        self.assertEqual(r.data, b"parse /x/cart-ans-1.ini\nparse /x/cart-ans-2.ini\n")
+        r = Reader(os.path.join(self.run_dir, cartlink.HOLD))
+        self.link.release([])                                      # an empty release lets the ST run on, unanswered
+        r.join(5)
+        self.assertEqual(r.data, b"")
+
+    def test_release_with_no_reader_is_an_error(self):
+        with self.assertRaises(cartemu.CartError):
+            self.link.release(["parse /x/cart-ans-1.ini"], timeout=0.2)
 
 
 if __name__ == "__main__":

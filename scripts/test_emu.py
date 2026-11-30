@@ -26,6 +26,8 @@ import cartemu  # noqa: E402
 import emu  # noqa: E402
 import stprobe  # noqa: E402
 from test_cartemu import FONT, hello, key, synthetic  # noqa: E402
+import cartlink  # noqa: E402
+from test_cartlink import Reader, dump  # noqa: E402
 
 GREEN, BLACK, WHITE, RED = 0x00FF00, 0x000000, 0xFFFFFF, 0xFF0000
 REAL_TOS100 = "/data/retro/roms/tos100-own-1040st-20261025.img"
@@ -501,6 +503,100 @@ class CartAnswerTest(unittest.TestCase):
         self.assertEqual(e["buf"], buf[:32].hex())
 
 
+class CartHoldTest(unittest.TestCase):
+    """Serve with the real link: Hatari's output lines go through cartlink.Link, Hatari's side of the hold fifo is a
+    reader thread. Guarantee tested here (task 3b): with no --cart-latency, the answer reaches the ST while the ST is
+    still held at the wait loop that completed the command, so no emulated time passes between the command and its
+    answer (the ST's interrupts would otherwise run on the caller's stack inside GEMDRIVE's wait loop, which overwrote
+    TOS 1.04's AUTO basepage); a latency, a mute or a repeat releases the ST at once and the old fifo path applies."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-hold-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def serve(self, latency_ms=0, mute=None):
+        args = ["--cart", "devops", "--cart-latency", str(latency_ms)] + (["--cart-mute", str(mute)] if mute else [])
+        o = emu.parse_serve(args)
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", card=os.path.join(self.tmp, "card"),
+                 cart_rom=synthetic(), font=FONT)
+        s = emu.Serve(o, None)
+        s.run = self.tmp
+        s.start_cart()
+        self.addCleanup(s.cart_img.close)
+        self.addCleanup(s.cart_log.close)
+        self.written = []
+        s.fifo_write = lambda data: self.written.append(data) or True
+        self.events = []
+        s.say = lambda ev, **kw: self.events.append((ev, kw))
+        return s
+
+    def lock(self, s, token):
+        """the dumps Hatari prints for one REENTRY_LOCK from the GEMDRIVE RAM copy; -> the reader that took the
+        release"""
+        g = [x for x in s.o["cart_rom"][1].sites if x.copy == "gemdrive-ram"][0]
+        send = dump(g.send, [0x403, 0, 0, 0x3774, 0, 0, 0, 0xFFFF], disasm="move.l $00fa2808 [12340004],d2")
+        wait = dump(g.wait[0], [0, 0, token, 0, 0, 0, 0, 0x6FFFF])
+        reader = Reader(os.path.join(self.tmp, cartlink.HOLD))
+        for line in send + wait:
+            s.on_cart_line(line)
+        reader.join(5)
+        self.assertFalse(reader.is_alive(), "the ST was released")
+        return reader
+
+    def test_the_answer_reaches_the_st_while_it_is_held(self):
+        s = self.serve()
+        r = self.lock(s, 0x12340004)
+        lines = r.data.decode().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertTrue(lines[0].startswith("parse ") and lines[0].endswith(".ini"), lines)
+        with open(lines[0].split(" ", 1)[1]) as f:
+            body = f.read().splitlines()
+        self.assertIn("w l $fa2848 $1", body)                         # the lock, slot 14
+        self.assertEqual(body[-1], "w l $fa2804 $12340004")           # acknowledged last (P 2.4)
+        s.flush(time.monotonic() + 1)
+        self.assertEqual(self.written, [], "nothing more through the fifo")
+        self.assertEqual(s.cartq, [])
+        self.assertEqual(self.events, [])
+
+    def test_answers_made_before_the_hold_go_first(self):
+        s = self.serve()
+        s.cart._start = time.monotonic() - 1.5                        # the countdown is at 19 s
+        s.cart_poll(time.monotonic())                                 # a redraw, queued for the fifo
+        self.assertEqual(len(s.cartq), 1)
+        r = self.lock(s, 0x12340004)
+        lines = r.data.decode().splitlines()
+        self.assertEqual(len(lines), 2, "the redraw, then the answer")
+        with open(lines[1].split(" ", 1)[1]) as f:
+            self.assertEqual(f.read().splitlines()[-1], "w l $fa2804 $12340004")
+        self.assertEqual(s.cartq, [])
+
+    def test_a_latency_releases_the_st_at_once_and_answers_through_the_fifo_later(self):
+        s = self.serve(latency_ms=300)
+        r = self.lock(s, 0x12340004)
+        self.assertEqual(r.data, b"", "released unanswered")
+        s.flush(time.monotonic() + 1)
+        self.assertEqual(len(self.written), 1)
+        self.assertTrue(self.written[0].startswith("hatari-debug parse "))
+
+    def test_a_muted_command_releases_the_st_unanswered(self):
+        s = self.serve(mute=1)
+        r = self.lock(s, 0x12340004)
+        self.assertEqual(r.data, b"")
+        s.flush(time.monotonic() + 1)
+        self.assertEqual(self.written, [])
+
+    def test_a_release_nobody_reads_is_reported_and_the_answer_goes_through_the_fifo(self):
+        s = self.serve()
+        s.link.release_timeout = 0.2
+        g = [x for x in s.o["cart_rom"][1].sites if x.copy == "gemdrive-ram"][0]
+        for line in (dump(g.send, [0x403, 0, 0, 0x3774, 0, 0, 0, 0xFFFF]) +
+                     dump(g.wait[0], [0, 0, 0x12340004, 0, 0, 0, 0, 0x6FFFF])):
+            s.on_cart_line(line)
+        self.assertEqual([e for e, kw in self.events if e == "cart" and kw.get("state") == "error"], ["cart"])
+        s.flush(time.monotonic() + 1)
+        self.assertEqual(len(self.written), 1, "the answer is not lost")
+
+
 class ArgsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="emu-args-")
@@ -882,6 +978,9 @@ while True:
         at, name, pc, regs = cart_plan.pop(0)
         print(dump(pc, regs), flush=True)
         rec.write(json.dumps({"t": time.time(), "printed": name}) + "\n")
+        if name.endswith("-wait") and opt("--parse"):  # the wait file's `parse cart-hold`: blocked until released
+            with open(os.path.join(os.path.dirname(opt("--parse")), "cart-hold")) as hold:
+                rec.write(json.dumps({"t": time.time(), "held": name, "lines": hold.read().splitlines()}) + "\n")
     try:
         got = os.read(fd, 4096)
         if got:
@@ -1482,6 +1581,9 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(len(g_ans), 1, answers)                         # the first G (command 2) was withheld
         self.assertGreaterEqual(hello_ans[0] - printed["hello-wait"], 0.2)  # --cart-latency 200
         self.assertGreater(g_ans[0], printed["g2-wait"])
+        # every wait loop held the ST and was released at once, unanswered: the latency's answers go through the fifo
+        held = [(r["held"], r["lines"]) for r in recs if "held" in r]
+        self.assertEqual(held, [("hello-wait", []), ("g1-wait", []), ("g2-wait", []), ("stray-wait", [])])
         with open(os.path.join(self.run_dir, "cart.log")) as f:
             log = [json.loads(x) for x in f]
         self.assertEqual([(e["n"], e["cmd"], e["muted"]) for e in log], [(1, "0x0450", False), (2, "0x0001", True),
