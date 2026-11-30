@@ -759,7 +759,7 @@ The Pexec calls in EXECUTE and LOAD go through the GEMDRIVE trap (4.7) when the 
 
 ### 5.3 RP runner state
 
-Each submit sets busy and records the command and time; each DONE clears busy and records the result [READ EM:196-479].
+Each submit record sets busy (except the RESET, JUMP and adv LOAD records, below) and records the command and the start time; each DONE frame that carries a result clears busy and stores that result, whichever command was in flight, because the DONE handlers never look at the last command or at whether busy was set. The exceptions are the hook frames $0680 and $0681 (they touch no state) and DONE_HELLO (it resets the session). The exact effect of every record is in the two tables after the field table [READ EM:196-479; READ RC:19-173].
 
 | Field | Meaning |
 |---|---|
@@ -774,14 +774,61 @@ Each submit sets busy and records the command and time; each DONE clears busy an
 | load/unload errno | From the last failed LOAD or UNLOAD |
 | meminfo snapshot | The last MEMINFO struct |
 | advanced installed, hook vector id | From DONE_HELLO |
+| started, finished times | Milliseconds since the RP booted, as an unsigned 32-bit count; a submit sets finished to 0, which the state endpoint shows as null (7.3.1) [READ EM:196-433; READ HS:1363-1464] |
+| meminfo pending | Set by a MEMINFO submit, cleared by $0586 or by a MEMINFO timeout; it is the flag the meminfo waits poll [READ EM:411-431] |
+| chunk acknowledgement | Set by $0681; cleared by the adv/load streamer before each chunk (5.5) [READ EM:477-479; READ RC:134-141] |
+
+**Submit records** (a record function the HTTP handler calls just before it writes the sentinel). "Exit code" is the has-exit-code flag together with its value [READ EM:196-433]:
+
+| Record (called by) | last_command | Times | Exit code | last_path | Other effects | busy |
+|---|---|---|---|---|---|---|
+| EXECUTE submit (run) | EXECUTE | started = now, finished = 0 | cleared | the normalised path (7.3.2) | none | set |
+| LOAD submit (load) | PEXEC_LOAD | started = now, finished = 0 | cleared | the normalised path | clears the load errno; leaves the basepage alone | set |
+| EXEC submit (exec) | PEXEC_EXEC | started = now, finished = 0 | cleared | left as it was | none | set |
+| UNLOAD submit (unload) | PEXEC_UNLOAD | started = now, finished = 0 | cleared | left as it was | clears the load errno; leaves the basepage alone | set |
+| CD submit (cd) | CD | started = now, finished = 0 | left as it was | the normalised path | clears the cd errno; copies cwd to the saved previous cwd, then sets cwd to the normalised path at once | set |
+| RES submit (res) | RES | started = now, finished = 0 | left as it was | cleared | clears the res errno | set |
+| MEMINFO submit (meminfo, adv/meminfo, and the snapshot fetch inside adv/load) | MEMINFO | started = now, finished = 0 | left as it was | cleared | sets meminfo pending; the stored snapshot stays until $0586 replaces it | set |
+| generic command record, RESET (reset) | RESET | started = finished = now | cleared | cleared | clears the cd errno and cwd and the saved previous cwd; leaves the res errno, load errno, basepage, snapshot and advanced fields alone | **cleared** |
+| generic command record, JUMP (adv/jump) | JUMP | started = finished = now | cleared | cleared | none | left as it was |
+| generic command record, LOAD (adv/load, on success only) | LOAD | started = finished = now | cleared | cleared | none | left as it was |
+
+**Done records** (called from the frame callback; every one also writes sentinel 0, 5.2) [READ RC:19-141; READ EM:235-429]:
+
+| Frame | What the RP stores | busy | finished |
+|---|---|---|---|
+| $0582 DONE_EXECUTE | exit code = d3, flag set | cleared | now |
+| $0583 DONE_CD | cd errno = d3, flag set; when d3 is non-zero, cwd goes back to the saved previous cwd | cleared | now |
+| $0585 DONE_RES | res errno = d3, flag set | cleared | now |
+| $0586 DONE_MEMINFO | the 24-byte struct becomes the snapshot (snapshot present); meminfo pending cleared. Identical whether the request was the foreground $0505 or the hook $0603 | cleared | now |
+| $0587 DONE_LOAD | d3 > 0: basepage = d3, load errno cleared. d3 <= 0: basepage = 0, load errno = d3 (flag set, so a d3 of 0 is stored as errno 0) | cleared | now |
+| $0588 DONE_EXEC | exit code = d3, flag set; the basepage is kept | cleared | now |
+| $0589 DONE_UNLOAD | d3 = 0: basepage = 0, load errno cleared. d3 != 0: load errno = d3 (flag set), basepage kept | cleared | now |
+| $0680 DONE_JUMP | nothing | not touched | not touched |
+| $0681 DONE_LOAD_CHUNK | sets the chunk acknowledgement | not touched | not touched |
+| $0584 DONE_HELLO | session reset, below | cleared | not touched |
+
+No done record changes last_command, last_path or the start time. A frame that arrives with nothing in flight is applied all the same; for example a late $0587 after a load timeout stores a basepage [INFERRED from the handlers storing unconditionally].
+
+**Records the RP makes itself when a wait expires** (the HTTP handler calls the done function with a made-up value) [READ HS:1830-1842, 1959-1971, 2523-2536, 2594-2606, 2820-2832]:
+
+| Wait | Made-up record | Resulting state |
+|---|---|---|
+| load, 10 s | LOAD done with result 0 | busy cleared, finished = now, basepage = 0, load errno = 0 with its flag set (the state endpoint shows last_load_errno 0), exit code untouched |
+| unload, 5 s | UNLOAD done with result -1 | busy cleared, finished = now, basepage kept, load errno = -1 |
+| meminfo, adv/meminfo, adv/load's snapshot fetch, 1 s | MEMINFO done with an all-zero struct | busy cleared, finished = now, pending cleared, **the snapshot is replaced by all zeros and counted as present** |
+| adv/load chunk, 1 s | none | no state change at all; the sentinel stays $0605 and the chunk acknowledgement stays clear |
+
+On every expiry the RP leaves the sentinel as the handler set it; it does not write 0 [READ HS:1830-1842, 1959-1971, 2523-2536, 2594-2606, 2820-2832, 2393-2420].
 
 What resets the state:
 
 - **DONE_HELLO** [READ RC:143-169]:
-  - clears busy, cwd, the errnos, the basepage, the snapshot and the advanced fields;
+  - clears busy, cwd and the saved previous cwd, the cd errno, the res errno, the load errno, the basepage, meminfo pending, the snapshot (none present afterwards) and the advanced fields [READ EM:440-461];
+  - leaves last_command, last_path, the exit code and the start and finish times alone [READ EM:440-461];
   - then records advanced = bit 0 and vector = bits 8-15 ($FF if bit 0 is clear);
   - cancels the relaunch ticker and sets the sentinel to 0.
-- **GEMDRIVE HELLO with active set** [READ EM:481-512]: clears busy and cwd, and arms the relaunch at now + 200 ms.
+- **GEMDRIVE HELLO with active set** [READ EM:481-512]: clears busy, cwd and the saved previous cwd and the cd errno, and arms the relaunch at now + 200 ms. It leaves the res errno, the load errno, the basepage, the snapshot and the advanced fields alone, so the basepage survives until the Runner's own DONE_HELLO [READ EM:481-512].
 
 ### 5.4 Relaunch ticker
 
@@ -810,7 +857,8 @@ The RP's response to each frame [READ RC:97-142]:
 
 - $0680 sets the sentinel to 0.
 - $0681 sets the sentinel to 0 and sets the chunk acknowledgement.
-- $0586 records the snapshot and sets the sentinel to 0.
+- $0586 records the snapshot, clears meminfo pending, sets finished to now, **clears busy** and sets the sentinel to 0 [READ RC:97-123; READ EM:420-429]. It does this for any $0586 frame, whether the foreground $0505 or the hook $0603 caused it, and whether or not busy was set by a MEMINFO submit. So a hook meminfo taken while a Pexec'd program runs clears the busy flag that the program's EXECUTE or EXEC submit set (Gaps item 3, 7.3.5).
+- $0680 and $0681 change no runner state beyond what is stated above (sentinel 0, and the chunk acknowledgement for $0681) [READ RC:125-141].
 
 **409 wrong_hook rule** [READ HS:2246-2252, 2452-2457]: adv/jump and adv/load are refused when the vector id reported in DONE_HELLO is not 0 (VBL). That includes "unknown" (no HELLO yet, or advanced not installed).
 
@@ -867,19 +915,19 @@ General behaviour [READ HS:4359-4712]:
 | POST /api/v1/gemdrive/folders/<rel> | none | 201 `{ok,path}` | 400, 404, 409 | R, D API:452-471 |
 | DELETE /api/v1/gemdrive/folders/<rel> | none | 204 | 400, 404 is_file, 409 | R, D API:475-492 |
 | POST /api/v1/gemdrive/folders/<rel>/rename | JSON {"to"} | 200 | as file rename, plus 422 when moving into itself | R, D API:496-511 |
-| GET /api/v1/runner | none | 200: `ok`, `active`, `busy`, `cwd`; then `last_command`, `last_path`, `last_exit_code`, `last_cd_errno`, `last_res_errno`, `loaded_basepage`, `last_load_errno`, `last_started_at_ms`, `last_finished_at_ms`, each `null` when unset | none | H HS:1363-1464 |
-| POST /api/v1/runner/reset | none | 202 `{ok,accepted}`; sentinel $0601; relaunch at +3 s; records RESET (clears busy and cwd) | 409 runner_inactive | H HS:2872-2893 |
-| POST /api/v1/runner/run | JSON {"path", "cmdline" (optional, <= 127)} | 202; the path is resolved against cwd for checking, but written as given with / changed to \\ | 409 inactive, 503 busy (empty body, Retry-After: 1), 411, 415, 422 bad_json/unprocessable, 400 bad_request/name_too_long/bad_path, 404 not_found/is_directory | H HS:1570-1695 |
-| POST /api/v1/runner/load | same JSON | 200 `{ok,loaded,basepage}`; waits up to 10 s | as run, plus 409 program_already_loaded, 422 pexec_failed `{gemdos_errno}`, 504 | H HS:1712-1865 |
+| GET /api/v1/runner | none | 200: `ok`, `active`, `busy`, `cwd`; then `last_command`, `last_path`, `last_exit_code`, `last_cd_errno`, `last_res_errno`, `loaded_basepage`, `last_load_errno`, `last_started_at_ms`, `last_finished_at_ms`, each `null` when unset; exact rendering in 7.3.1 | none | H HS:1363-1464 |
+| POST /api/v1/runner/reset | none | 202 `{ok,accepted}`; sentinel $0601; relaunch at +3 s; records RESET (clears busy and cwd; full effect in 5.3 and 7.3.5). No busy check, no hook check, no wait | 409 runner_inactive | H HS:2872-2893 |
+| POST /api/v1/runner/run | JSON {"path", "cmdline" (optional)}; path at most 127 bytes and cmdline at most 127 bytes after JSON unescaping, one more gives 422 bad_json (7.3.2) | 202; the path is resolved against cwd for checking, but written as given with / changed to \\; last_path becomes the normalised path; no wait. Checks in order: 7.3.3 | 409 runner_inactive, 503 busy (empty body, Retry-After: 1), 411 length_required, 415 unsupported_media, 422 bad_json/unprocessable, 400 name_too_long/bad_path, 404 not_found/is_directory, 503 no_sd_card, 413 payload_too_large | H HS:1570-1695 |
+| POST /api/v1/runner/load | same JSON | 200 `{ok,loaded,basepage}`; waits up to 10 s (7.3.4) | as run, plus 409 program_already_loaded, 422 pexec_failed `{gemdos_errno}`, 504 gateway_timeout | H HS:1712-1865 |
 | POST /api/v1/runner/exec | none | 202 | 409 inactive, 503 busy, 409 no_program_loaded | H HS:1878-1917 |
-| POST /api/v1/runner/unload | none | 200 `{ok,unloaded,basepage}`; waits up to 5 s | 409, 503, 422 mfree_failed, 504 | H HS:1931-1991 |
-| POST /api/v1/runner/cd | JSON {"path"} | 202; cwd updated at once, reverted on error | 409, 503, 411, 415, 422, 400, 404 | H HS:2004-2107 |
-| POST /api/v1/runner/res | JSON {"rez":"low"\|"med"} | 202 | 409, 503, 411, 415, 422, 400 | H HS:2149-2209 |
-| GET /api/v1/runner/meminfo | none | 200 `{ok,membottom,memtop,phystop,screenmem,basepage,bank0_kb,bank1_kb,decoded}`; sentinel $0505; waits up to 1 s | 409, 503, 504, 500 no_snapshot | H HS:2782-2856 |
+| POST /api/v1/runner/unload | none | 200 `{ok,unloaded,basepage}`; waits up to 5 s | 409 runner_inactive, 409 no_program_loaded, 503 busy, 422 mfree_failed `{gemdos_errno}`, 504 gateway_timeout (7.3.4) | H HS:1931-1991 |
+| POST /api/v1/runner/cd | JSON {"path"} | 202; cwd updated at once to the normalised path, reverted on a non-zero DONE_CD | 409 runner_inactive, 503 busy, 411, 415, 422 bad_json/unprocessable, 400 name_too_long/bad_path (also for a path that is a file), 404 not_found; "/" is accepted without a file system check (7.3.3) | H HS:2004-2107 |
+| POST /api/v1/runner/res | JSON {"rez":"low"\|"med"} | 202; rez word 0 for low, 1 for med, then sentinel $0504 | 409 runner_inactive, 503 busy, 411, 415, 422 bad_json/unprocessable (a rez value of 8 bytes or more is bad_json), 400 bad_request (any other value) | H HS:2149-2209 |
+| GET /api/v1/runner/meminfo | none | 200 `{ok,membottom,memtop,phystop,screenmem,basepage,bank0_kb,bank1_kb,decoded}`; sentinel $0505; waits up to 1 s (7.3.4) | 409 runner_inactive, 503 busy, 504 gateway_timeout; 500 no_snapshot is written but cannot be reached | H HS:2782-2856 |
 | GET /api/v1/runner/adv | none | 200 `{ok,active,installed,hook_vector:"vbl"\|"etv_timer"\|"unknown"}` | none | H HS:2639-2659 |
-| POST /api/v1/runner/adv/meminfo | none | as meminfo; sentinel $0603; no busy check | 409, 504, 500 | H HS:2583-2630 |
-| POST /api/v1/runner/adv/jump | JSON {"address": "decimal or 0x string"} | 202; slot 17, then sentinel $0604 | 409 inactive, 409 wrong_hook, 411, 415, 422, 400 (parse failure, above $FFFFFF, odd) | H HS:2240-2311 |
-| POST /api/v1/runner/adv/load?address=&size= | raw body (needs Content-Length; at most 4 MB); size caps the bytes used | 200 `{ok,loaded,address,bytes}` | 409 inactive, 409 wrong_hook, 411, 413, 400 bad_request, 400 ram_overflow (outside [membot, phystop) of the cached or fresh snapshot), 504, 500 no_snapshot | H HS:2339-2569 (streaming special case HS:858-875) |
+| POST /api/v1/runner/adv/meminfo | none | as meminfo; sentinel $0603; no busy check and no hook check, but it records a MEMINFO submit, so it sets busy, sets last_command MEMINFO and clears last_path, and its $0586 clears busy (5.3, 7.3.5) | 409 runner_inactive, 504 gateway_timeout; 500 no_snapshot cannot be reached | H HS:2583-2630 |
+| POST /api/v1/runner/adv/jump | JSON {"address": "decimal or 0x string"} | 202; slot 17, then sentinel $0604; records JUMP (busy untouched); no wait, no RAM range check (7.3.5) | 409 runner_inactive, 409 wrong_hook, 411, 415, 422 bad_json/unprocessable (an address string of 24 bytes or more is bad_json), 400 bad_request (parse failure, above $FFFFFF, odd) | H HS:2240-2311 |
+| POST /api/v1/runner/adv/load?address=&size= | raw body (needs Content-Length; at most 4 MB); size caps the bytes used | 200 `{ok,loaded,address,bytes}` | 409 runner_inactive, 409 wrong_hook, 411 length_required, 413 payload_too_large, 400 bad_request, 400 ram_overflow (address below membot, or address plus byte count above phystop, of the cached or fresh snapshot; ending exactly at phystop is allowed), 504 gateway_timeout; 500 no_snapshot cannot be reached. Order and the snapshot rule: 7.3.6 | H HS:2339-2569 (streaming special case HS:858-875) |
 | GET /api/v1/debug | none | 200 `{ok,firmware_mode,ring_used,ring_capacity,bytes_dropped,usbcdc_attached,usbcdc_dropped}` | none | H HS:2682-2700 |
 | GET /api/v1/debug/log | none | 200 chunked octet stream | none | R, D API:1162-1185 |
 | POST /api/v1/debug/test/{panic,hardfault,hang,stall,stack-overflow,http-hang} | none | debug builds only; 202 | none | R HS:4312-4319, D API:1203-1223 |
@@ -888,6 +936,123 @@ Notes on the 503 busy responses:
 
 - The documentation gives them a JSON body.
 - The handler passes a body length of 0, so the body actually sent is empty [READ HS:1577-1581 and the same pattern in each busy check].
+
+### 7.3 Runner endpoints in detail
+
+This section answers, per endpoint, what the RP checks and records. 5.3 holds the state records and 5.5 the hook frames.
+
+#### 7.3.0 Before any runner handler
+
+- Request-level checks run first and do not depend on the runner being active [READ HS:812-830, 882-888]:
+  - no Host header: 400 bad_request;
+  - a chunked transfer encoding: 411 length_required;
+  - a POST or PUT with a Content-Length above 256: 413 payload_too_large. This applies to run, load, cd, res, adv/jump, and also to reset, exec, unload and adv/meminfo if a client sends such a body. The streaming adv/load is exempt (7.3.6).
+- Then the router. A missing SD card gives 503 no_sd_card for any path that starts with /api/v1/runner/load or /api/v1/runner/run, before the handler (so before the 409 runner_inactive check) [READ HS:4359-4376].
+- A wrong method on a known runner action gives 405 with `Allow:` (POST for all except meminfo and adv, which allow GET). An unknown action under /api/v1/runner/ gives 404 not_found [READ HS:4466-4571].
+- Every response goes through the same writer: status line, then the headers in this order: `Server: md-devops/<version>`, `Connection: close`, any extra header, `Content-Type: application/json`, `Content-Length`. The only extra header any runner endpoint sets is `Retry-After: 1` on the 503 busy answer (which has Content-Length 0 and no body). No runner response sets Location or Allow except the 405 [READ HS:4609-4660].
+- Every JSON body, success or error, ends with a line feed; the 503 busy answer has no body. The 202 body is exactly `{"ok":true,"accepted":true}` plus that line feed on run, exec, cd, res, reset and adv/jump [READ HS:1685-1692, 1907-1914, 2098-2105, 2200-2207, 2302-2309, 2884-2891].
+- Errors are `{"ok":false,"code":"<code>","message":"<text>"}`. The exceptions that carry an extra key are 422 pexec_failed and 422 mfree_failed (`gemdos_errno`, a signed integer) [READ HS:1846-1860, 1979-1988].
+
+#### 7.3.1 State endpoint (GET /api/v1/runner)
+
+No checks and no wait; it answers 200 even when the runner is inactive [READ HS:1363-1464]. HEAD gives the same headers with no body.
+
+| Key | JSON type and rendering | Source value |
+|---|---|---|
+| `ok` | true | none |
+| `active` | boolean | the active flag (5.3) |
+| `busy` | boolean | busy |
+| `cwd` | **always a string**, never null; the empty string `""` when cwd was never set or was cleared (reset, HELLO); otherwise the normalised form of the last cd target: leading slash, no trailing slash, ASCII letters upper-cased (for example `/TOOLS`, `/`). The text is not escaped | cwd |
+| `last_command` | string or null. null before any command. Otherwise exactly one of `RESET`, `EXECUTE`, `CD`, `RES`, `MEMINFO`, `JUMP`, `LOAD`, `PEXEC_LOAD`, `PEXEC_EXEC`, `PEXEC_UNLOAD`, in capitals | see below |
+| `last_path` | string or null; null when the stored path is empty | last_path |
+| `last_exit_code` | signed integer or null; null when the flag is clear | exit code |
+| `last_cd_errno` | signed integer or null | cd errno |
+| `last_res_errno` | signed integer or null | res errno |
+| `loaded_basepage` | signed integer, or null when the basepage is 0 | basepage |
+| `last_load_errno` | signed integer or null; null only when the load-errno flag is clear, so 0 is a value | load errno |
+| `last_started_at_ms` | unsigned integer, or null when last_command is null | started time |
+| `last_finished_at_ms` | unsigned integer, or null when last_command is null or the stored finish time is 0 | finished time |
+
+The keys appear in the order above [READ HS:1436-1460]. The mapping from request to last_command is: run EXECUTE; load PEXEC_LOAD; exec PEXEC_EXEC; unload PEXEC_UNLOAD; cd CD; res RES; meminfo, adv/meminfo and the snapshot fetch inside adv/load MEMINFO; reset RESET; adv/jump JUMP; adv/load LOAD (written only when the load succeeds) [READ HS:1334-1347; READ EM:196-433]. There is no way to see the state of the hook, the snapshot or the saved previous cwd through this endpoint; adv status is separate (7.3.5).
+
+The times are ms since the RP booted (the RP's own uptime clock), truncated to 32 bits [READ HS:1686; READ EM:196-433]. A submit leaves finished at 0, so a command in flight shows `last_finished_at_ms` null [READ HS:1380-1395].
+
+#### 7.3.2 Argument rules
+
+- **JSON body.** The handlers read one flat string key from the body with a small scanner [READ HS:1159-1260]:
+  - the body must start with `{` (after white space); anything else, or a body that ends before the key's value is complete, is 422 bad_json;
+  - the sought key's value must be a string. A value of another type, or a missing key, is "missing"; for `path`, `rez` and `address` that is 422 unprocessable, for `cmdline` it means "empty";
+  - the escapes `\"`, `\\`, `\/`, `\n`, `\t`, `\r` are decoded; any other escape (including `\u`) anywhere in a string value the scanner passes over is 422 bad_json;
+  - the scanner stops at the first match; text after the matched value is not checked;
+  - the decoded value must fit the key's buffer with room for a terminator: **path 127 bytes at most, cmdline 127, rez 7, address 23.** One byte more is 422 bad_json, not a length error code [READ HS:1159-1260, 1595-1612, 2174-2176, 2264-2266].
+- **cmdline.** At most 127 bytes in effect; the later length test that would answer 400 bad_request is dead code, because the scanner has already refused a longer value [READ HS:1619-1625]. It is written to the ST as a length byte followed by the text, the form of a Pexec command tail [READ HS:1547-1565].
+- **path, in this order** (run, load and cd) [READ HS:1483-1531, 1614-1641, 3366-3390, 991-1050]:
+  1. Relative paths are joined to cwd into a 128-byte buffer: a path starting with `/` is used as it is; otherwise it is appended to cwd with one `/` between them, or to a lone `/` when cwd is empty or `/`. If the joined text with its terminator needs more than 128 bytes the answer is 400 name_too_long. A 127-byte relative path with an empty cwd therefore gives name_too_long; a 127-byte absolute path does not.
+  2. The text is percent-decoded again; an invalid escape or `%00` is 400 bad_path; `+` stays a plus sign.
+  3. It is normalised: a leading `/` is implied; repeated slashes and `.` segments vanish; any `..` segment is 400 bad_path; any byte below $20 or above $7F is 400 bad_path; ASCII letters are upper-cased; trailing slash dropped. The result is `/` or `/SEG/SEG`. A result longer than the 192-byte buffer is 400 name_too_long, which the 128-byte limit above makes unreachable [INFERRED from the two buffer sizes].
+  4. The normalised path is placed under the jail folder (default `/devops`, an aconfig setting) to make the card path. No 8.3 name check is made for runner paths, unlike the gemdrive file routes [READ HS:1053-1075; the 8.3 check appears only in the file and folder handlers].
+  5. An empty `path` string is legal: it resolves to the cwd itself (or `/`).
+- **What goes to the ST.** The ST path is the user's `path` as typed, with each `/` turned into `\`, not upper-cased and not joined to cwd, at most 126 bytes (a 127-byte path is cut to 126). The RP's `last_path` and cwd use the normalised form instead [READ HS:1533-1545, 1668-1683, 2085-2096].
+- **rez.** The strings `low` (word 0) and `med` (word 1); anything else 400 bad_request [READ HS:2174-2192].
+- **address (adv/jump, adv/load).** Read as text and parsed with the C rules for base detection: decimal, `0x` hex, or a leading `0` for octal. `$`-prefixed text and an empty string do not parse. Any non-numeric remainder is 400 bad_request; a value above $FFFFFF is 400 bad_request (a leading minus wraps and so lands here); an odd value is 400 bad_request. Zero is accepted [READ HS:2264-2290, 2480-2497].
+
+#### 7.3.3 Checks in order, per endpoint
+
+Each list is the order in which the handler tests; the first failure answers. "busy" is 503 with `Retry-After: 1` and an empty body. All 409, 411, 413, 415, 422, 400 and 404 answers are JSON errors with the code shown.
+
+| Endpoint | Checks | Success | Waits |
+|---|---|---|---|
+| run | 409 runner_inactive; 503 busy; 411 length_required (Content-Length 0); 415 unsupported_media (Content-Type does not start with application/json, any case); 422 bad_json or unprocessable (path); 422 bad_json (cmdline); 400 name_too_long (join); 400 name_too_long or bad_path (normalise); 400 bad_path when the result is `/`; stat of the card path: 404 not_found (no file or no folder), else a file system error (503 no_sd_card, 503 insufficient_memory, 503 too_many_open_files, or 500 disk_error), else 404 is_directory | writes the ST path and cmdline, EXECUTE submit (5.3) with the normalised path, sentinel $0502, 202 | none |
+| load | 409 runner_inactive; 503 busy; **409 program_already_loaded (basepage non-zero)**; then the same as run | writes path and cmdline, LOAD submit, sentinel $0506, waits (7.3.4), then 200 | 10 s |
+| exec | 409 runner_inactive; 503 busy; 409 no_program_loaded (basepage zero). No body is read | writes the cached basepage to the ST's basepage cell, EXEC submit, sentinel $0507, 202 | none |
+| unload | 409 runner_inactive; 503 busy; 409 no_program_loaded. No body is read | remembers the basepage, UNLOAD submit, sentinel $0508, waits, then 200 or 422 | 5 s |
+| cd | 409 runner_inactive; 503 busy; 411; 415; 422 bad_json or unprocessable; 400 name_too_long; 400 name_too_long or bad_path; then, unless the normalised path is `/`, stat: 404 not_found, file system error as for run, 400 bad_path when it is not a folder | writes the ST path, CD submit with the normalised path (cwd changes now), sentinel $0503, 202 | none |
+| res | 409 runner_inactive; 503 busy; 411; 415; 422 bad_json or unprocessable (rez); 400 bad_request | writes the rez word, RES submit, sentinel $0504, 202 | none |
+| meminfo | 409 runner_inactive; 503 busy | MEMINFO submit, sentinel $0505, waits, then 200 | 1 s |
+| adv (GET) | none | 200 | none |
+| adv/meminfo | 409 runner_inactive only | MEMINFO submit, sentinel $0603, waits, then 200 | 1 s |
+| adv/jump | 409 runner_inactive; 409 wrong_hook; 411; 415; 422 bad_json or unprocessable (address); 400 bad_request (parse, range, odd) | slot 17 = address, JUMP record, sentinel $0604, 202 | none |
+| adv/load | 7.3.6 | 7.3.6 | per chunk, 1 s |
+| reset | 409 runner_inactive only | RESET record, sentinel $0601, relaunch at now + 3000 ms, 202 | none |
+
+[READ HS:1570-1695, 1712-1865, 1878-1917, 1931-1991, 2004-2107, 2149-2209, 2240-2311, 2583-2630, 2639-2659, 2800-2856, 2872-2893]. The cached basepage written for exec is the one stored by the last successful load; the unload 200 body reports the basepage that was loaded before the unload [READ HS:1899-1904, 1952-1953, 1989-1991].
+
+The "busy" and "program_already_loaded" tests read the RP's flags only; they never ask the ST. The wrong_hook test reads the vector id recorded from DONE_HELLO: it is satisfied only by id 0 (VBL), so an unknown id (no HELLO since the last session reset, or advanced not installed) fails it [READ HS:2246-2252, 2452-2457; READ RC:143-169].
+
+adv status: `installed` is true only when the runner is active and DONE_HELLO reported advanced installed; `hook_vector` is `vbl` for id 0, `etv_timer` for id 1 and `unknown` for anything else, and is `unknown` whenever `installed` is false [READ HS:2639-2659].
+
+#### 7.3.4 Waits and their expiry
+
+- A wait is a loop in the HTTP handler that pumps the cartridge ring (so ST frames are processed) until its flag changes or its time runs out. Nothing else runs in the RP's HTTP server meanwhile [READ HS:364-372, 1824-1842].
+- **load** waits for busy to clear, up to 10,000,000 microseconds. **unload** waits for busy to clear, up to 5,000,000. **meminfo, adv/meminfo and adv/load's snapshot fetch** wait for meminfo pending to clear, up to 1,000,000. **adv/load** waits per chunk for the chunk acknowledgement, up to 1,000,000 [READ HS:1711, 1930, 2216, 2339-2340].
+- Because the load and unload waits are on busy, any frame that clears busy ends them, not only their own DONE: for example a hook $0586 arriving during a load ends the load wait early, the handler then finds no load errno and answers 200 `{"ok":true,"loaded":true,"basepage":0}` [INFERRED from READ HS:1829-1873 and READ EM:420-429].
+- Expiry answers are **504 with code `gateway_timeout`** for all four waits; there is no code `timeout`. The state the RP is left in is the table "Records the RP makes itself when a wait expires" in 5.3. The sentinel is not cleared, so the ST may still act on the command and its late DONE frame is applied normally [READ HS:1837-1840, 1965-1968, 2528-2535, 2599-2606, 2825-2832, 2405-2413].
+- After a wait ends in time:
+  - load: when the load errno flag is set (a failed Pexec, or a d3 of 0), 422 pexec_failed with `gemdos_errno` = that value; otherwise 200 `{"ok":true,"loaded":true,"basepage":<n>}` [READ HS:1844-1873];
+  - unload: when the load errno flag is set, 422 mfree_failed with `gemdos_errno`; otherwise 200 `{"ok":true,"unloaded":true,"basepage":<n>}` where n is the basepage before the unload [READ HS:1976-1991];
+  - meminfo and adv/meminfo: 200 with `ok`, `membottom`, `memtop`, `phystop`, `screenmem`, `basepage`, `bank0_kb`, `bank1_kb` as unsigned integers, then `decoded`, true when either bank value is non-zero. The struct fields map as in 5.2 (`basepage` is the `_run` field) [READ HS:2837-2856, 2610-2630; READ RC:97-123].
+
+#### 7.3.5 Busy, reset, jump and the hook endpoints
+
+- adv/meminfo makes **a full MEMINFO submit** although it has no busy check: busy becomes true and last_command MEMINFO. Its $0586 clears busy again, so against a running program it ends with busy false while the program still runs. adv/load's own snapshot fetch behaves identically, and only runs when it has no usable cached snapshot (7.3.6) [READ HS:2583-2630, 2516-2541; READ EM:411-429].
+- adv/jump and adv/load records (JUMP and LOAD) set both times to now and leave busy as it was. adv/jump records before the ST has acted, adv/load records after its last chunk is acknowledged, so a failed adv/load leaves the state unchanged [READ HS:2306-2308, 2422-2431; READ EM:196-216].
+- reset: the RESET record sets last_command RESET, started = finished = now, clears the exit code, last_path, the cd errno, cwd and the saved previous cwd, and **forces busy false**. It does not clear the res errno, load errno, basepage, snapshot, adv fields or meminfo pending. It then writes sentinel $0601 and arms the relaunch for now + 3000 ms. It does not require the hook vector to be VBL, nor that advanced is installed; the active flag is the only check [READ HS:2872-2893; READ EM:196-216].
+- A DONE_HELLO later clears most of what reset left (5.3).
+
+#### 7.3.6 adv/load
+
+The handler is the streaming special case; every check that fails answers before any chunk is sent. Order [READ HS:2445-2556]:
+
+1. 409 runner_inactive; 409 wrong_hook.
+2. 411 length_required when there is no Content-Length or it is 0; 413 payload_too_large when it is above 4,194,304 (exactly 4 MiB is allowed).
+3. Query `address`: absent, empty, or longer than 23 bytes after percent-decoding is 400 bad_request (all "missing"); then the parse, 24-bit and even rules of 7.3.2 (400 bad_request).
+4. Query `size`, if present and non-empty: unparsable is 400 bad_request; 0 is 400 bad_request; otherwise the byte count is the smaller of `size` and Content-Length. Surplus body bytes are read and thrown away.
+5. Snapshot: a MEMINFO fetch (submit, sentinel $0603, 1 s wait) is made only when meminfo is pending or no snapshot has ever been stored since the last session reset; any stored snapshot is used as it is, however old, and the all-zero struct from an earlier timeout counts as stored. A timeout here is 504 gateway_timeout (and stores the zero struct, 5.3).
+6. 400 ram_overflow when address < snapshot membot, or address + byte count wraps, or address + byte count > snapshot phystop. With a stored all-zero snapshot every request fails here.
+7. Chunks: 8192 bytes each, the last one shorter; the target address advances by each chunk's length. A chunk timeout is 504 gateway_timeout and ends the transfer; bytes of earlier chunks are already in ST RAM.
+8. Success: 200 `{"ok":true,"loaded":true,"address":<start, decimal>,"bytes":<byte count used>}` after the last chunk is acknowledged, followed by the LOAD record (5.3). `address` and `bytes` are unsigned decimal integers.
+
+[READ HS:2339-2440, 2445-2556]
 
 ## 8. Breakpoint sites
 
@@ -1110,6 +1275,15 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
      ST never sends FRENAME (section 10).
    - Fdatime's test treats the time pointer as a path.
    - Dgetpath with drive 0 does not check the current drive.
+   - Runner state and HTTP, added in the runner pass (the emulator can copy each and should name it):
+     - Every done record clears busy and stores its value without checking what is in flight. A hook meminfo ($0603) taken during a running program clears the busy flag that run or exec set, and the program's later DONE_EXECUTE or DONE_EXEC is then stored under last_command MEMINFO (5.5, 7.3.5).
+     - adv/meminfo, and adv/load's snapshot fetch, have no busy check yet make a full MEMINFO submit: busy is set, last_command becomes MEMINFO, last_path is cleared; a concurrently running command's busy is therefore also cleared by their $0586 (5.3, 7.3.5).
+     - A meminfo wait that expires stores an all-zero struct as a present snapshot. adv/load never refetches once any snapshot is stored, so after such a timeout every adv/load answers 400 ram_overflow until a DONE_HELLO resets the session; a stale snapshot is likewise used indefinitely (5.3, 7.3.6).
+     - A load wait that expires clears busy and the basepage and stores load errno 0, though the ST may still be loading; its late DONE_LOAD then stores a basepage nobody asked about. No expiry clears the sentinel, so the ST may still act on the command (5.3, 7.3.4).
+     - The load and unload waits end on any frame that clears busy, not only their own, so a load can answer 200 with basepage 0 (7.3.4).
+     - The cmdline length test (400 bad_request) is dead code: the JSON scanner refuses a 128-byte cmdline first with 422 bad_json. A 127-byte path is cut to 126 bytes when staged for the ST (7.3.2).
+     - The 500 no_snapshot answers of meminfo, adv/meminfo and adv/load cannot be reached (7.3.3, 7.3.6).
+     - The state endpoint writes cwd and last_path into the JSON without escaping (7.3.1).
 4. **Timing.** The loop-count-to-seconds figures are estimates. In Hatari the emulator now holds the ST inside the wait-loop breakpoint while the host works (section 10); before that, each wait ran for one to three frames of emulated time, which let TOS 1.04's timer C overwrite the AUTO runner's basepage. How long a real RP takes to answer, and so how often that overwrite happens on a real ST, is not measured.
 5. **Hatari capabilities not checked.**
    - Whether Hatari's debugger can break on data reads in $FBFF00-$FBFFFF (needed for the debug window).
@@ -1125,3 +1299,11 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
 8. **Resolutions.** Medium-resolution rendering of the setup screen is inferred, not checked. The runner's RES result codes (-1 mono, -2 bad rez) come from runner.s and api.md together.
 9. **TOS version.** GEMDRIVE Pexec(0) relies on Pexec mode 6 (TOS 1.04 or later). Behaviour on TOS 1.00/1.02 under this firmware is not analysed beyond section 10: there TOS clears GEMDRIVE when it loads any AUTO program, so no D: call from an AUTO program was seen on TOS 1.00. TOS 1.02 was not run.
 10. **Sentinel during Pexec.** The sentinel keeps $0502 for the whole program run. The adv hook ignores it ($05xx is masked out). Programs that read $FA2800 themselves are not considered.
+11. **Runner pass: not determined or not read.**
+   - Nothing in 5.3, 5.5 and 7.3 was run; it is all from reading emul.c, runner.c and http_server.c. The wait results (7.3.4) and the interleaving cases marked [INFERRED] were not exercised against a real RP or ST.
+   - Whether two HTTP requests can really overlap a spin-wait. The firmware says the server is single-threaded and the waits pump only the cartridge ring [READ HS:51-56, 364-372]; I did not read the lwIP service path to confirm that no second handler can start.
+   - How a late $0586, $0587, $0589 or hook frame is ordered against an HTTP handler that is mid-wait; the RP applies each frame as it is pumped, so the order is that of arrival, but arrival timing was not measured.
+   - Header-level parsing beyond what 7.3.0 lists: Content-Length is read with a plain integer conversion, so a negative or malformed value was not analysed. The idle-connection sweeper and a client that sends fewer body bytes than it promised (adv/load) were not read.
+   - The adv/load per-segment drain code was read only for its chunk accounting; a request whose body arrives in many small segments was not traced for off-by-one at chunk boundaries.
+   - The jail folder name comes from an aconfig setting (default `/devops`); the setting's other values and its validation were not read.
+   - How the ST reacts to a sentinel the RP leaves set after a timeout was not read in this pass beyond 5.2 and 5.5.
