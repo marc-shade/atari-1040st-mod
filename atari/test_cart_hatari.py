@@ -13,6 +13,8 @@ Cases (default: all):
   wipe100, wipe104     test_gemdrive_wiped_by_auto_load under TOS 1.00 or 1.04: assert a reproduced defect
   dlist104             test_d_lists_card_folder under TOS 1.04 (fastload bit set)
   rccheck104           test_rccheck_from_a_passes under TOS 1.04 (fastload bit set)
+  runner100, runner104 test_runner_load_exec under TOS 1.00 or 1.04
+  run100, run104       test_runner_run_on_tos100_reports_minus_32 under TOS 1.00 or 1.04
 test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
@@ -56,6 +58,14 @@ test_rccheck_from_a_passes: an A: image (scripts/stdisk.py) with RCCHECK.TOS (fr
   included) with seen=1 and big=ok; CHECK.BIG and CHECK.TMP must be gone; no FRENAME ($0456) frame may have come
   (lead ruling 17: RCCHECK writes CHECK.OUT in place, since the ST never sends a Frename on D:, task 3 finding 2);
   cart.log must hold an FOPEN write frame whose bytes start with D:\\REMOTE\\CHECK.IN and a NUL; no cart error event.
+test_runner_load_exec and test_runner_run_on_tos100_reports_minus_32 (runner_session): serve --cart devops from the
+  blank floppy, NOP0.TOS (/data/retro/build/nop, the Pterm0 program: exit code 0) at D:\\TOOLS on the card, U once the
+  HELLO is in, the runner's DONE_HELLO awaited (emu.py runner adv: hook_vector vbl); requests go through emu.py runner
+  (lead ruling 24). load then exec: load 200 with DONE_LOAD's basepage, exec 202, then busy false, last_command exec,
+  last_exit_code 0, the program still loaded, runner frames DONE_HELLO, DONE_LOAD, DONE_EXEC and nothing else. run:
+  202, then busy false and last_exit_code -32 under TOS 1.00 (GEMDRIVE turns the runner's Pexec(0) into a mode 6,
+  which TOS 1.00 does not have, P 4.7; the real ST measured -32 on 2026-11-23) and 0 under TOS 1.04, GEMDRIVE's PEXEC
+  frame carrying mode 0, runner frames DONE_HELLO and DONE_EXECUTE. No cart error event and no bus error in any.
 dlist104 and rccheck104 (lead ruling 16): the fastload bit on the floppy copies keeps TOS 1.04 from clearing
   GEMDRIVE (see the wipe cases); each PASS line says so, and a pass there does not show that a program without the
   bit (RCCHECK.TOS and DLIST.TOS as built have flags 0) works.
@@ -907,10 +917,162 @@ def test_gemdrive_wiped_by_auto_load(work, check, tos, fastload=False):
 
 test_gemdrive_wiped_by_auto_load.__test__ = False
 
+NOP0 = "/data/retro/build/nop/NOP0.TOS"
+NOP0_TEXT = bytes.fromhex("42674e41")     # clr.w -(sp); trap #1: Pterm0, so the program's own exit code is 0
+NOP0_EXIT = 0
+U_SCANCODE = "16"
+RUNNER_SITE = "runner-ram"
+
+
+def runner_req(s, request, *fields):
+    """emu.py runner REQUEST KEY=VALUE...: -> the emu_runner event (or what came instead)"""
+    return s.short("runner", request, *fields, timeout=40)[1]
+
+
+def runner_state(s):
+    return runner_req(s, "state").get("body") or {}
+
+
+def runner_session(work, name, tos, steps):
+    """serve --cart devops booting TOS from the blank floppy with NOP0.TOS at D:\\TOOLS; U once the HELLO is in; the
+    runner's DONE_HELLO awaited (GET adv: hook_vector vbl); then steps(serve, problems, seen). Every case also needs no
+    cart error event and no bus error. -> check's value, or None when skipped"""
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
+        print(f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent", flush=True)
+        return None
+    if not os.path.isfile(NOP0):
+        print(f"SKIP {name}: {NOP0} is absent", flush=True)
+        return None
+    with open(NOP0, "rb") as f:
+        nop0 = f.read()
+    if nop0[28:32] != NOP0_TEXT:
+        return name, False, f"{NOP0} is not the Pterm0 program this case expects (text {nop0[28:32].hex()})"
+    os.makedirs(work, exist_ok=True)
+    problems, seen = [], []
+    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, card={"TOOLS/NOP0.TOS": nop0})
+    try:
+        if not s.running():
+            return name, False, f"serve --cart never reached running: {s.events()[-3:]}"
+        if not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
+            return name, False, "the cartridge saw no HELLO within 30 s"
+        time.sleep(1.0)
+        code, ev = s.short("tap", U_SCANCODE)
+        if code:
+            return name, False, f"tap U: {code} {ev}"
+        if not wait_until(lambda: (runner_req(s, "adv").get("body") or {}).get("hook_vector") == "vbl", 30, step=0.5):
+            return name, False, f"no DONE_HELLO with the VBL hook within 30 s of U: {runner_req(s, 'adv')}"
+        steps(s, problems, seen)
+        s.shot("after")
+        errors = s.events("cart", "error")
+        if errors:
+            problems.append(f"cart error events: {errors[:3]}")
+    finally:
+        stop = s.stop()
+    if stop[1] != 0:
+        problems.append(f"serve exit {stop}")
+    faults = bus_errors(s)
+    if faults:
+        problems.append(f"bus errors: {faults[:3]}")
+    log = cart_log(s)
+    seen.append(f"commands {json.dumps(command_counts(log), sort_keys=True)}; logs and after.png in {s.work}")
+    return name, not problems, "; ".join(problems + seen)
+
+
+def wait_idle(s, seconds=30):
+    """the runner's state once busy is false again (the DONE frame came), or the last state seen"""
+    got = [{}]
+
+    def idle():
+        got[0] = runner_state(s)
+        return got[0].get("busy") is False
+    wait_until(idle, seconds, step=0.5)
+    return got[0]
+
+
+def test_runner_load_exec(work, check, tos):
+    """P 5.2 LOAD then EXEC of D:\\TOOLS\\NOP0.TOS (from /data/retro/build/nop): load answers 200 with the basepage
+    DONE_LOAD carried, exec answers 202 and the program's own exit code (0, Pterm0) comes with DONE_EXEC; afterwards
+    the runner is idle (busy false), its last command exec, the program still loaded (P 5.3: only an UNLOAD clears
+    it)."""
+    name = f"runner{tos.replace('.', '')}"
+
+    def steps(s, problems, seen):
+        ld = runner_req(s, "load", "path=/TOOLS/NOP0.TOS")
+        body = ld.get("body") or {}
+        if ld.get("status") != 200 or not body.get("loaded") or not (body.get("basepage") or 0) > 0:
+            problems.append(f"load: {ld}")
+            return
+        base = body["basepage"]
+        seen.append(f"load 200, basepage ${base:X}")
+        ex = runner_req(s, "exec")
+        if ex.get("status") != 202:
+            problems.append(f"exec: {ex}")
+            return
+        st = wait_idle(s)
+        want = {"busy": False, "last_command": "exec", "last_exit_code": NOP0_EXIT, "loaded_basepage": base}
+        got = {k: st.get(k) for k in want}
+        if got != want:
+            problems.append(f"after exec the state is {got}, want {want}")
+        seen.append(f"exec 202, then the state {got}")
+        log = [e for e in cart_log(s) if not e["dup"]]
+        done = [(e["cmd"], e["d3"]) for e in log if e["site"] == RUNNER_SITE]
+        want_frames = [("0x0584", "0x00000001"), ("0x0587", f"0x{base:08x}"), ("0x0588", f"0x{NOP0_EXIT:08x}")]
+        if done != want_frames:
+            problems.append(f"runner frames {done}, want {want_frames}")
+        seen.append(f"runner frames {done}")
+    name, ok, detail = runner_session(work, name, tos, steps) or (name, None, None)
+    if ok is None:
+        return None
+    return check(name, ok, detail)
+
+
+test_runner_load_exec.__test__ = False
+
+
+def test_runner_run_on_tos100_reports_minus_32(work, check, tos):
+    """P 5.2 EXECUTE (run) of D:\\TOOLS\\NOP0.TOS: GEMDRIVE handles the runner's Pexec(0) itself and hands TOS a
+    Pexec mode 6, which TOS 1.04 has and TOS 1.00 does not (P 4.7), so under TOS 1.00 the run ends with
+    last_exit_code -32 (EINVFN; the real ST measured -32 on 2026-11-23) and under TOS 1.04 with the program's own exit
+    code (0). The fidelity check of the brief."""
+    name = f"run{tos.replace('.', '')}"
+    want_code = -32 if tos == "1.00" else NOP0_EXIT
+
+    def steps(s, problems, seen):
+        r = runner_req(s, "run", "path=/TOOLS/NOP0.TOS")
+        if r.get("status") != 202:
+            problems.append(f"run: {r}")
+            return
+        st = wait_idle(s)
+        want = {"busy": False, "last_command": "run", "last_exit_code": want_code}
+        got = {k: st.get(k) for k in want}
+        if got != want:
+            problems.append(f"after run the state is {got}, want {want}")
+        seen.append(f"run 202, then the state {got}")
+        log = [e for e in cart_log(s) if not e["dup"]]
+        pexec = [e for e in log if e["cmd"] == "0x044b"]
+        if not pexec or pexec[0]["buf"][16:20] != "0000":
+            problems.append(f"no PEXEC mode 0 frame from GEMDRIVE: {pexec[:1]}")
+        done = [(e["cmd"], e["d3"]) for e in log if e["site"] == RUNNER_SITE]
+        want_frames = [("0x0584", "0x00000001"), ("0x0582", f"0x{want_code & 0xFFFFFFFF:08x}")]
+        if done != want_frames:
+            problems.append(f"runner frames {done}, want {want_frames}")
+        seen.append(f"runner frames {done}")
+    name, ok, detail = runner_session(work, name, tos, steps) or (name, None, None)
+    if ok is None:
+        return None
+    return check(name, ok, detail)
+
+
+test_runner_run_on_tos100_reports_minus_32.__test__ = False
+
 CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_setup_then_g_reaches_desktop, "1.04"),
          "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04"),
          "wipe100": (test_gemdrive_wiped_by_auto_load, "1.00"), "wipe104": (test_gemdrive_wiped_by_auto_load, "1.04"),
-         "dlist104": (test_d_lists_card_folder, "1.04"), "rccheck104": (test_rccheck_from_a_passes, "1.04")}
+         "dlist104": (test_d_lists_card_folder, "1.04"), "rccheck104": (test_rccheck_from_a_passes, "1.04"),
+         "runner100": (test_runner_load_exec, "1.00"), "runner104": (test_runner_load_exec, "1.04"),
+         "run100": (test_runner_run_on_tos100_reports_minus_32, "1.00"),
+         "run104": (test_runner_run_on_tos100_reports_minus_32, "1.04")}
 
 
 def main(argv):

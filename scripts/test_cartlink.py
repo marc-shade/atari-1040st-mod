@@ -151,6 +151,47 @@ class FeedTests(LinkTestCase):
         self.assertEqual([(c.site, c.buffer) for c in got],
                          [("runner-ram", b"RUNNER"), ("gemdrive-ram", b"GEMDRIVE-BYTES")])
 
+    def test_the_hook_interrupting_a_runner_send_in_the_same_copy(self):
+        """Review focus (b): the runner's DONE frames and its interrupt hook's frames come from the same code copy
+        (P 8.2, runner-ram). With adv/meminfo posted while a foreground command finishes (P 7.2: no busy check), the
+        VBL hook can send $0586 between the foreground's send dump and its wait dump. The two nest: each command is
+        paired with its own send and answered with its own token (the wait dump's d2)."""
+        r = SITE["runner-ram"]
+        fg_send = dump(r.send, [0x585, 4, 0, 0xFFFFFFFE, 0, 0, 0, 0])               # DONE_RES, d3 = -2
+        with open(os.path.join(self.run_dir, "cart-buf-runner-ram.bin"), "wb") as f:
+            f.write(b"I" * 24)                                                  # the hook's savebin
+        isr_send = dump(r.wsend, [0x586, 0, 0, 0, 0, 0, 24, 0])
+        isr_wait = dump(r.wait[1], [0, 0, 0xAAAA0001, 0, 0, 0, 0x6FFFF, 0])
+        fg_wait = dump(r.wait[0], [0, 0, 0xBBBB0002, 0, 0, 0, 0, 0x6FFFF])
+        got = feed_all(self.link, fg_send + isr_send + isr_wait + fg_wait)
+        self.assertEqual([(c.site, c.cmd, c.token, c.write) for c in got],
+                         [("runner-ram", 0x586, 0xAAAA0001, True), ("runner-ram", 0x585, 0xBBBB0002, False)])
+        self.assertEqual(got[0].buffer, b"I" * 24)
+        self.assertEqual(got[1].regs["d3"], 0xFFFFFFFE)
+
+    def test_two_write_frames_nested_in_the_same_copy_keep_their_own_buffers(self):
+        """a foreground MEMINFO ($0586, write variant) interrupted by the hook's own $0586: Hatari saves each buffer
+        at its send entry (the savebin runs before the register dump), so the inner one's file must not replace the
+        outer one's bytes"""
+        r = SITE["runner-ram"]
+        buf = os.path.join(self.run_dir, "cart-buf-runner-ram.bin")
+        with open(buf, "wb") as f:
+            f.write(b"O" * 24)
+        got = feed_all(self.link, dump(r.wsend, [0x586, 0, 0, 0, 0, 0, 24, 0]))
+        with open(buf, "wb") as f:
+            f.write(b"I" * 24)
+        got += feed_all(self.link, dump(r.wsend, [0x586, 0, 0, 0, 0, 0, 24, 0]) +
+                        dump(r.wait[1], [0, 0, 0x11, 0, 0, 0, 0, 0]) + dump(r.wait[1], [0, 0, 0x22, 0, 0, 0, 0, 0]))
+        self.assertEqual([(c.token, c.buffer) for c in got], [(0x11, b"I" * 24), (0x22, b"O" * 24)])
+
+    def test_wsend_files_save_the_buffer_before_the_register_dump(self):
+        """so the buffer file is complete when the link sees the dump (the nested case above relies on it)"""
+        for s in INFO.sites:
+            with open(os.path.join(self.run_dir, cartlink.wsend_file(s.copy))) as f:
+                body = f.read().splitlines()
+            self.assertTrue(body[0].startswith("savebin "), s.copy)
+            self.assertEqual(body[1], "r", s.copy)
+
     def test_a_retry_replaces_the_pending_send_of_its_copy(self):
         g = SITE["gemdrive-ram"]
         first = dump(g.send, [0x43E, 2, 0, 7, 0, 0, 0, 0])
@@ -260,7 +301,9 @@ class HoldTests(LinkTestCase):
                 line = [l for l in script.splitlines() if f"pc & $ffffff = ${addr:x} " in l + " "][0]
                 with open(line.split(":file ", 1)[1]) as f:
                     body = f.read().splitlines()
-                self.assertEqual(body[0], "r", line)                  # the dump comes out before Hatari blocks
+                self.assertIn("r", body, line)
+                if waits:                                             # the dump comes out before Hatari blocks
+                    self.assertEqual(body[0], "r", line)
                 self.assertEqual(f"parse {hold}" in body, waits, line)
                 if waits:
                     self.assertEqual(body[-1], f"parse {hold}", "nothing runs after the release")

@@ -72,6 +72,15 @@ Short verbs (one result event, then exit):
   eject [--drive a|b]             {"ev":"emu_eject","ok":true,"drive","file"}
   reset [--cold]                  {"ev":"emu_reset","ok":true,"cold":bool}
   view [--cols C] [--rows R] [--style quad|braille|half]   the cell grid serve renders (C 20..256, R 8..128)
+  runner REQUEST [KEY=VALUE ...] [--data FILE]
+                                  with --cart: one request to the emulated cartridge's runner (cartemu.Cartridge
+                                  .runner_post; REQUEST is the path below /api/v1/runner, e.g. state, run, load, exec,
+                                  unload, cd, res, reset, meminfo, adv, adv/meminfo, adv/jump, adv/load; KEY=VALUE are
+                                  its JSON fields as strings, e.g. path=/TOOLS/NOP0.TOS cmdline=..., rez=low,
+                                  address=0x...; --data the adv/load body). load, unload, meminfo and adv requests that
+                                  wait for the ST are answered once its frame is in or their wait is over (at most 20 s):
+                                  {"ev":"emu_runner","ok":status<400,"request","status","body","headers"}; exit 3 when
+                                  the status is 400 or more
 Exit: 0 ok; 2 no emulator is running; 3 the emulator or the accessory refused or timed out; 4 bad arguments.
 
 Files: run folder $ATARI_HOME/emu/run (0700: lock, state.json, ctl.sock, fifo, trace, hd/C, hd/D/REMOTE, home,
@@ -91,7 +100,8 @@ one, answers reach it at fifo granularity (one write every FIFO_GAP_S, then Hata
 written to the fifo can land after an answer released through the hold; a command
 the ST sends after an answer landed between two of its attempts carries the new token and is applied again;
 cart.log is rotated to cart.log.1 at CART_LOG_MAX (at most two files); restarting serve restarts the cartridge (the
-setup screen and its countdown); the runner and the HTTP interface are not emulated yet (only the acknowledgement).
+setup screen and its countdown); the runner verb is this file's way to reach the runner until the cartridge's HTTP
+interface is emulated (not yet).
 """
 import base64
 import contextlib
@@ -1000,6 +1010,7 @@ class Serve:
         self.cart_n = 0                   # commands seen, the muted ones included
         self.cart_log = None
         self.cart_img = None              # cart.img, open for writing: kept in step with every cartridge write
+        self.runner_waits = []            # [(client, request, ticket)]: runner requests waiting for the ST's frame
 
     # ---- lifecycle
 
@@ -1256,6 +1267,36 @@ class Serve:
         if writes:
             self.cart_answer(writes, now)
 
+    def op_runner(self, c, req):
+        """Lead ruling 24: one runner request to the cartridge (Cartridge.runner_post), answered with what the
+        cartridge's HTTP interface would answer; its writes for the ST go out at once (cart_poll). A request answered
+        only once the ST's frame is in waits in runner_waits (runner_replies)."""
+        if not self.cart:
+            raise EmuError(REFUSED, "no emulated cartridge: the runner needs serve --cart devops")
+        request, args = req.get("request"), req.get("args", {})
+        if not isinstance(request, str) or not isinstance(args, dict) or "request" in args:
+            raise EmuError(BAD_ARGS, "runner takes a request name and an object of its arguments")
+        args = dict(args)
+        if "data" in req:
+            try:
+                args["data"] = base64.b64decode(req["data"], validate=True)
+            except (TypeError, ValueError) as e:
+                raise EmuError(BAD_ARGS, f"runner data is not base64: {e}") from None
+        res = self.cart.runner_post(request, **args)
+        self.cart_poll(time.monotonic())
+        if res.get("pending"):
+            self.runner_waits.append((c, request, res["ticket"]))
+        else:
+            self.reply(c, {"ok": True, "request": request, **res})
+
+    def runner_replies(self):
+        for item in list(self.runner_waits):
+            c, request, ticket = item
+            res = self.cart.runner_result(ticket)
+            if res is not None:
+                self.runner_waits.remove(item)
+                self.reply(c, {"ok": True, "request": request, **res})
+
     def cart_answer(self, writes, due):
         """writes into cart.img at once (Hatari reloads that file on a cold reset, and the RP keeps what it wrote
         across any ST reset) and into the ST's memory through the fifo once due, after every earlier answer"""
@@ -1335,6 +1376,7 @@ class Serve:
             self.next_hz = now + STATUS_EVERY_S
         if self.cart:
             self.cart_poll(now)
+            self.runner_replies()
         self.flush(now)
         if self.log_waits:
             self.check_log(now)
@@ -1763,6 +1805,8 @@ class Serve:
             self.op_insert(c, req)
         elif op == "eject":
             self.op_eject(c, req)
+        elif op == "runner":
+            self.op_runner(c, req)
         elif op == "stop":
             self.reply(c, {"ok": True})
             self.end("stop", OK)
@@ -2031,7 +2075,33 @@ def verb_stop():
 
 
 VERBS = ("serve", "status", "stop", "key", "tap", "type", "move", "click", "dclick", "drag", "shot", "insert", "eject",
-         "reset", "view")
+         "reset", "view", "runner")
+RUNNER_TIMEOUT_S = 20.0         # the client's wait: the longest wait of a runner request is load's 10 s
+
+
+def runner_fields(rest):
+    """runner REQUEST [KEY=VALUE ...] [--data FILE] -> (request, {key: value}, the file's bytes in base64 or None)"""
+    usage = "usage: emu.py runner REQUEST [KEY=VALUE ...] [--data FILE]"
+    if not rest or rest[0].startswith("-") or "=" in rest[0]:
+        raise EmuError(BAD_ARGS, usage)
+    fields, data, i = {}, None, 1
+    while i < len(rest):
+        if rest[i] == "--data":
+            if i + 1 >= len(rest):
+                raise EmuError(BAD_ARGS, usage)
+            try:
+                with open(rest[i + 1], "rb") as f:
+                    data = base64.b64encode(f.read()).decode()
+            except OSError as e:
+                raise EmuError(BAD_ARGS, f"--data {rest[i + 1]}: {e.strerror or e}") from None
+            i += 2
+            continue
+        k, eq, v = rest[i].partition("=")
+        if not eq or not k:
+            raise EmuError(BAD_ARGS, f"{usage} ({rest[i]!r} is not KEY=VALUE)")
+        fields[k] = v
+        i += 1
+    return rest[0], fields, data
 
 
 def run_verb(verb, rest):
@@ -2106,6 +2176,13 @@ def run_verb(verb, rest):
         res = request("view", **fields)
         emit("emu_view", ok=True, cols=res["cols"], rows=res["rows"], style=res["style"])
         return OK
+    if verb == "runner":
+        name, fields, data = runner_fields(rest)
+        res = request("runner", timeout=RUNNER_TIMEOUT_S, request=name, args=fields,
+                      **({"data": data} if data is not None else {}))
+        ok = res["status"] < 400
+        emit("emu_runner", ok=ok, request=name, status=res["status"], body=res["body"], headers=res["headers"])
+        return OK if ok else REFUSED
     raise EmuError(BAD_ARGS, f"unknown verb {verb}")
 
 

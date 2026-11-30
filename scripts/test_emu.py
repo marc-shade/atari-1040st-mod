@@ -597,6 +597,117 @@ class CartHoldTest(unittest.TestCase):
         self.assertEqual(len(self.written), 1, "the answer is not lost")
 
 
+class CartRunnerOpTest(unittest.TestCase):
+    """Lead ruling 24: the runner op forwards a request to Cartridge.runner_post inside serve's own loop and replies
+    with what it answers; the writes it leaves for the ST go out at once through the fifo; a request the interface
+    answers only once the ST's frame came (meminfo here) is replied to when that frame is in."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-runner-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def serve(self, cart=True):
+        o = emu.parse_serve(["--cart", "devops"] if cart else [])
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", card=os.path.join(self.tmp, "card"),
+                 cart_rom=synthetic(), font=FONT)
+        s = emu.Serve(o, None)
+        s.run = self.tmp
+        self.replies = []
+        s.reply = lambda c, obj: self.replies.append((c, obj))
+        if not cart:
+            return s
+        s.start_cart()
+        self.addCleanup(s.cart_img.close)
+        self.addCleanup(s.cart_log.close)
+        self.frames = []
+        s.link.feed = lambda line: self.frames.pop(0) if line == "frame" else None
+        self.written = []
+        s.fifo_write = lambda data: self.written.append(data) or True
+        return s
+
+    def give(self, s, c):
+        self.frames.append(c)
+        s.on_cart_line("frame")
+
+    def fifo_lines(self):
+        out = []
+        for data in self.written:
+            for line in data.split("\n"):
+                with open(line.split("hatari-debug parse ", 1)[1]) as f:
+                    out += f.read().split("\n")[:-1]
+        return out
+
+    def test_runner_op_forwards_a_request_and_its_writes_go_out(self):
+        s = self.serve()
+        s.handle("c1", {"op": "runner", "request": "state"})
+        c, r = self.replies[-1]
+        self.assertEqual((c, r["ok"], r["request"], r["status"], r["body"]["active"]), ("c1", True, "state", 200, False))
+        s.handle("c2", {"op": "runner", "request": "run", "args": {"path": "/X.TOS"}})
+        self.assertEqual((self.replies[-1][1]["status"], self.replies[-1][1]["body"]["code"]), (409, "runner_inactive"))
+        os.makedirs(os.path.join(self.tmp, "card"), exist_ok=True)
+        with open(os.path.join(self.tmp, "card", "X.TOS"), "wb") as f:
+            f.write(b"\x60\x1a")
+        self.give(s, hello(token=0x10101010))
+        self.give(s, key(ord("u"), 0x16, token=0x20202020))
+        self.assertEqual(s.cart.mode, "runner")
+        s.flush(time.monotonic() + 1)
+        self.written.clear()
+        s.handle("c3", {"op": "runner", "request": "run", "args": {"path": "/X.TOS", "cmdline": "hi"}})
+        self.assertEqual(self.replies[-1], ("c3", {"ok": True, "request": "run", "status": 202,
+                                                   "body": {"ok": True, "accepted": True}, "headers": {}}))
+        s.flush(time.monotonic() + 2)                                  # past the fifo gap the first flush left
+        lines = self.fifo_lines()
+        self.assertEqual(lines[-1], "w l $fa2800 $502", "the cells, then the sentinel, at once (P 5.2)")
+        self.assertTrue(any(l.startswith("loadbin ") and l.endswith("$fa4300") for l in lines), lines)
+
+    def test_a_waiting_request_is_replied_to_when_its_frame_is_in(self):
+        s = self.serve()
+        self.give(s, hello(token=0x10101010))
+        self.give(s, key(ord("u"), 0x16, token=0x20202020))
+        s.handle("c1", {"op": "runner", "request": "meminfo"})
+        self.assertEqual(self.replies, [], "no reply before the ST's frame")
+        s.runner_replies()
+        self.assertEqual(self.replies, [])
+        done = cartemu.Command("runner-ram", True, 0x0586, 24, {"d0": 0x586, "d1": 0, "d3": 0, "d4": 0, "d5": 0,
+                                                                "d6": 24, "a4": 0},
+                               struct.pack(">IIIIIHH", 0xA000, 0xF4000, 0x100000, 0xF8000, 0, 512, 512), 0x30303030)
+        self.give(s, done)
+        s.runner_replies()
+        c, r = self.replies[-1]
+        self.assertEqual((c, r["status"], r["body"]["phystop"], r["body"]["bank0_kb"]), ("c1", 200, 0x100000, 512))
+        self.assertEqual(s.runner_waits, [])
+
+    def test_adv_load_data_is_base64_and_bad_requests_are_refused(self):
+        s = self.serve()
+        s.handle("c1", {"op": "runner", "request": "adv/load", "args": {"address": "0x1000"},
+                        "data": base64.b64encode(b"ab").decode()})
+        self.assertEqual(self.replies[-1][1]["body"]["code"], "runner_inactive")
+        for req in ({"op": "runner"}, {"op": "runner", "request": 5}, {"op": "runner", "request": "run", "args": []},
+                    {"op": "runner", "request": "run", "args": {"request": "x"}},
+                    {"op": "runner", "request": "adv/load", "data": "!!not base64"}):
+            with self.assertRaises(emu.EmuError, msg=req) as cm:
+                s.handle("c", req)
+            self.assertEqual(cm.exception.code, emu.BAD_ARGS, req)
+        with self.assertRaises(emu.EmuError) as cm:
+            self.serve(cart=False).handle("c", {"op": "runner", "request": "state"})
+        self.assertEqual(cm.exception.code, emu.REFUSED)
+        self.assertIn("--cart", str(cm.exception))
+
+    def test_runner_verb_arguments(self):
+        self.assertEqual(emu.runner_fields(["load", "path=/A B.TOS", "cmdline=x=y"]),
+                         ("load", {"path": "/A B.TOS", "cmdline": "x=y"}, None))
+        data = os.path.join(self.tmp, "blob.bin")
+        with open(data, "wb") as f:
+            f.write(b"\x00\xff")
+        self.assertEqual(emu.runner_fields(["adv/load", "address=0x1000", "--data", data]),
+                         ("adv/load", {"address": "0x1000"}, base64.b64encode(b"\x00\xff").decode()))
+        for bad in ([], ["run", "path"], ["run", "=x"], ["adv/load", "--data", os.path.join(self.tmp, "none")],
+                    ["run", "--data"]):
+            with self.assertRaises(emu.EmuError, msg=bad) as cm:
+                emu.runner_fields(bad)
+            self.assertEqual(cm.exception.code, emu.BAD_ARGS, bad)
+
+
 class ArgsTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="emu-args-")
@@ -615,6 +726,7 @@ class ArgsTest(unittest.TestCase):
                      ("view", "--cols", "19"), ("view", "--rows", "129"), ("view", "--style", "ascii"),
                      ("move", "1"), ("click", "1", "2", "--button", "middle"), ("drag", "1", "2", "3"),
                      ("insert",), ("eject", "--drive", "c"), ("reset", "--hot"), ("type",),
+                     ("runner",), ("runner", "run", "path"),
                      ("serve", "--fps", "0"), ("serve", "--fps", "16"), ("serve", "--mem", "3"),
                      ("serve", "--monitor", "tv"), ("serve", "--boot", "floppy"), ("serve", "--style", "x"),
                      ("serve", "--cols", "300"), ("serve", "--frobnicate")):
@@ -627,7 +739,8 @@ class ArgsTest(unittest.TestCase):
         with open(img, "wb") as f:
             f.write(bytes(737280))
         for args in (("key", "1e", "d"), ("tap", "1e"), ("type", "hi"), ("move", "1", "2"), ("shot",),
-                     ("insert", img), ("eject",), ("reset",), ("view", "--cols", "40"), ("stop",)):
+                     ("insert", img), ("eject",), ("reset",), ("view", "--cols", "40"), ("stop",),
+                     ("runner", "state")):
             code, ev = run_main(*args, env=self.env)
             self.assertEqual(code, 2, args)
             self.assertIn("no emulator is running", ev[-1]["error"], args)

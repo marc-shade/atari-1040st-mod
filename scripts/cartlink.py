@@ -5,7 +5,11 @@ dumps) into complete commands and turns the host's writes into debugger files Ha
 How a command is seen (protocol reference P 2.6 and 8): the ST code reads its token from $FA2808 at the send entry, so
 the send-entry dump (d0, d1, d3-d6, a4; for the write variant also the buffer a4 points at, saved to run/cart-buf-<copy>.bin)
 is held per code copy. The wait-loop dump (the "clear d0" instruction, d2 = the token) completes the command; d3-d6 are
-not trusted there. Copies are kept apart because the runner's interrupt can send while the GEMDRIVE copy waits.
+not trusted there. Copies are kept apart because the runner's interrupt can send while the GEMDRIVE copy waits. Within
+one copy the sends nest (at most NEST_MAX): the runner's copy sends both its DONE frames and its interrupt hook's
+frames (P 8.2), so the hook can send between a DONE frame's send dump and its wait dump; a wait dump completes the
+innermost open send of its copy. The write variant's buffer is saved by its breakpoint before the register dump and
+read when the dump comes, so a nested send of the same copy, which saves to the same file, cannot replace it.
 
 The answer is a debugger file of `w` writes (and `loadbin` for blocks), results first and the token cell last (P 2.4).
 The ST is held while the host works it out: each wait-loop breakpoint's file ends with `parse <run>/cart-hold`, a fifo,
@@ -21,6 +25,9 @@ The hold relies on two things seen with Hatari 2.6.1 only: its parse of a fifo b
 breakpoint's register dump reaches serve's pipe before Hatari blocks. A signal that interrupted Hatari's open of the
 hold would let the ST run on unanswered (Hatari prints "Interrupted system call"); serve then reports the failed
 release and sends the answer through the fifo.
+Reading a write variant's buffer at its send dump relies on Hatari 2.6.1 running a breakpoint file's lines in order
+(savebin done before r prints); write frames from GEMDRIVE and the runner were paired that way in the task 4 runs. A
+hook frame nested inside a DONE frame of the same copy is covered by unit tests only: no Hatari run provoked one.
 """
 import errno
 import os
@@ -40,6 +47,10 @@ SEND_FILE = "cart-r.ini"                                   # the send entries: r
 WAIT_FILE = "cart-wait.ini"                                # the wait loops: registers, then the hold
 HOLD = "cart-hold"                                         # the fifo the wait loops' parse blocks on
 HOLD_OPEN_S = 5.0                                          # how long a release waits for Hatari to open the hold
+# sends of one code copy that can be open at once: a foreground send and one interrupt hook's send nested inside it
+# (the runner's copy sends both its DONE frames and its hook's frames, P 8.2; the hook sits at one vector, P 5.5)
+NEST_MAX = 2
+BROKEN = object()                                          # a write send whose buffer could not be read
 
 
 def wsend_file(copy):
@@ -59,8 +70,10 @@ def trace_files(info, run):
     that copy's own file."""
     files = {os.path.join(run, SEND_FILE): "r\n", os.path.join(run, WAIT_FILE): f"r\nparse {os.path.join(run, HOLD)}\n"}
     for s in info.sites:
+        # the buffer first: Hatari runs the lines in order, so the file is complete before the dump reaches the link,
+        # which reads it at the dump (a nested send of the same copy writes the same file next)
         files[os.path.join(run, wsend_file(s.copy))] = (
-            f'r\nsavebin {os.path.join(run, buf_name(s.copy))} "a4" "d6 & $ffff"\n')
+            f'savebin {os.path.join(run, buf_name(s.copy))} "a4" "d6 & $ffff"\nr\n')
     return files
 
 
@@ -116,19 +129,23 @@ class Link:
         if kind in ("wait", "wwait"):
             self._held = True             # set before anything can raise: a held ST must always be released
         if kind in ("send", "wsend"):
-            self._pending[copy] = (kind == "wsend", {k: regs.get(k, 0) for k in KEPT})
+            sent = {k: regs.get(k, 0) for k in KEPT}
+            stack = self._pending.setdefault(copy, [])
+            stack.append((kind == "wsend", sent, BROKEN))
+            del stack[:-NEST_MAX]                     # an older send whose wait never came (an ST reset mid-send)
+            # the write variant's buffer, saved by the breakpoint before its dump, is read now; when it cannot be,
+            # the entry stays marked so that its own wait dump fails rather than pair with a send it interrupted
+            stack[-1] = (stack[-1][0], sent, self._buffer(copy, sent["d6"] & 0xFFFF) if kind == "wsend" else None)
             return None
         write = kind == "wwait"
-        held = self._pending.pop(copy, None)
-        if held is None or held[0] != write:
+        stack = self._pending.get(copy) or []
+        if not stack or stack[-1][0] != write:
             raise CartError(f"wait-loop dump of {copy} without its {'write-' if write else ''}send-entry dump")
-        sent = held[1]
+        _, sent, buf = stack.pop()
+        if buf is BROKEN:
+            raise CartError(f"wait-loop dump of {copy}: its send-entry buffer could not be read")
         cmd = sent["d0"] & 0xFFFF
-        if write:
-            size = sent["d6"] & 0xFFFF
-            buf = self._buffer(copy, size)
-        else:
-            size, buf = sent["d1"] & 0xFFFF, None
+        size = sent["d6"] & 0xFFFF if write else sent["d1"] & 0xFFFF
         return Command(copy, write, cmd, size, sent, buf, regs.get("d2", 0))
 
     def take_hold(self):
