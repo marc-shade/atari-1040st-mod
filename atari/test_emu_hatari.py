@@ -151,15 +151,15 @@ def blobs(img, x0, y0, x1, y1, lo=16, hi=48, ink=None):
     for p in sorted(black, key=lambda q: (q[1], q[0])):
         if p in seen:
             continue
-        part, todo = [], [p]
+        part, stack = [], [p]
         seen.add(p)
-        while todo:
-            x, y = todo.pop()
+        while stack:
+            x, y = stack.pop()
             part.append((x, y))
             for q in ((x + dx, y + dy) for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
                 if q in black and q not in seen:
                     seen.add(q)
-                    todo.append(q)
+                    stack.append(q)
         xs, ys = [q[0] for q in part], [q[1] for q in part]
         b = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
         if lo <= b[2] - b[0] <= hi and lo <= b[3] - b[1] <= hi:
@@ -252,7 +252,7 @@ class Emu:
                 os.symlink(os.path.abspath(src), p)
         shutil.copy(os.path.join(tools, "REMOTE.ACC"), os.path.join(self.home, "tools", "REMOTE.ACC"))
         base = "/dev/shm" if os.path.isdir("/dev/shm") else work
-        self.frames = frames or os.path.join(base, f"atari-emu-test-{os.getuid()}-{os.path.basename(work)}")
+        self.frames = frames or os.path.join(base, f"atari-emu-test-{os.getuid()}-{os.getpid()}-{os.path.basename(work)}")
         self.env = dict(os.environ, ATARI_HOME=self.home, ATARI_EMU_FRAMES=self.frames)
         self.run = os.path.join(self.home, "emu", "run")
         self.lines = []

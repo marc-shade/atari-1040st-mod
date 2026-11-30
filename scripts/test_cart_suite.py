@@ -1,0 +1,205 @@
+"""Tests of the decisions in atari/test_cart_hatari.py (the Hatari cart suite) that need no Hatari: when a failed first
+AUTO boot is the known ST-side start fault (task 3d), how auto_boot redoes it, and the cap on how many a run may
+have. The cart.log entries are shaped like the real ones (task 3c lead run, task 3d k285). Importing the suite module
+starts nothing and collects no Hatari case (only the names below are imported)."""
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "atari"))
+sys.path.insert(0, HERE)
+import test_cart_hatari as suite  # noqa: E402
+
+
+def entry(n, cmd, site="gemdrive-ram", dup=False):
+    return {"n": n, "t": 1796009921.0 + n, "site": site, "cmd": cmd, "write": False, "size": 0, "token": "0x0",
+            "d3": "0x0000a936", "d4": "0x00000000", "d5": "0x00000000", "muted": False, "dup": dup, "mode": "gemdrive"}
+
+
+BOOT = [entry(1, "0x0001", "main-ram"), entry(2, "0x0450", "main-ram"), entry(3, "0x0401", "gemdrive-ram")]
+
+
+def lead_shape():
+    """the lead's failing run: LOCK/UNLOCK pairs, the log ends at an UNLOCK (bus error PC $FC60E0 followed)"""
+    return BOOT + [entry(4, "0x0403"), entry(5, "0x0404"), entry(6, "0x0403"), entry(7, "0x0404")]
+
+
+def k285_shape():
+    """k285: the log ends at a LOCK (bus error PC $FC9378 followed)"""
+    return BOOT + [entry(4, "0x0403"), entry(5, "0x0404"), entry(6, "0x0403")]
+
+
+class Decision(unittest.TestCase):
+    def test_lead_shape_ending_at_unlock_is_a_fault(self):
+        self.assertTrue(suite.auto_start_fault("1.04", True, lead_shape(), []))
+
+    def test_k285_shape_ending_at_lock_is_a_fault(self):
+        self.assertTrue(suite.auto_start_fault("1.04", True, k285_shape(), []))
+
+    def test_never_ran_with_no_bus_error_is_a_fault(self):
+        # the decision does not look at hatari.log: a run with no bus error line is the same input
+        self.assertTrue(suite.auto_start_fault("1.04", True, k285_shape(), []))
+
+    def test_reason_says_what_was_checked(self):
+        why = suite.auto_start_fault("1.04", True, k285_shape(), [])
+        self.assertIn("2 LOCK", why)
+        self.assertIn("no GEMDRIVE file command", why)
+
+    def test_tos_100_is_not(self):
+        self.assertIsNone(suite.auto_start_fault("1.00", True, lead_shape(), []))
+
+    def test_a_file_command_is_not(self):
+        log = lead_shape() + [entry(8, "0x043d")]
+        self.assertIsNone(suite.auto_start_fault("1.04", True, log, []))
+
+    def test_a_repeated_file_command_does_not_count(self):
+        log = lead_shape() + [entry(8, "0x043d", dup=True)]
+        self.assertTrue(suite.auto_start_fault("1.04", True, log, []))
+
+    def test_a_cart_error_event_is_not(self):
+        err = {"ev": "cart", "state": "error", "why": "release failed"}
+        self.assertIsNone(suite.auto_start_fault("1.04", True, lead_shape(), [err]))
+
+    def test_another_outcome_is_not(self):
+        self.assertIsNone(suite.auto_start_fault("1.04", False, lead_shape(), []))
+
+    def test_no_lock_from_gemdrive_ram_is_not(self):
+        log = BOOT + [entry(4, "0x0403", "main-ram"), entry(5, "0x0404", "main-ram")]
+        self.assertIsNone(suite.auto_start_fault("1.04", True, log, []))
+        self.assertIsNone(suite.auto_start_fault("1.04", True, BOOT, []))
+
+
+class Cap(unittest.TestCase):
+    def test_one_fault_is_within_the_known_rate(self):
+        self.assertIsNone(suite.auto_fault_cap([("dlist104", "no bus error", "retried")]))
+
+    def test_two_faults_exceed_it(self):
+        msg = suite.auto_fault_cap([("dlist104", "no bus error", "retried"), ("rccheck104", "x", "retried")])
+        self.assertIn("2 in 855", msg)
+        self.assertIn("hold", msg)
+
+    def test_main_exits_non_zero_with_every_case_passed(self):
+        with mock.patch.object(suite, "AUTO_FAULTS", [("a", "no bus error", "retried"), ("b", "no bus error", "retried")]), \
+                mock.patch.object(suite, "CASES", {"fake": (lambda w, check, tos: check("fake", True, "ok"), "1.04")}), \
+                mock.patch.object(suite.shutil, "which", return_value="/usr/bin/hatari"), \
+                mock.patch.object(suite, "LEDGER", []):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(suite.main(["x", "--work", d, "fake"]), 1)
+
+    def test_main_exits_zero_with_one_fault(self):
+        with mock.patch.object(suite, "AUTO_FAULTS", [("a", "no bus error", "retried")]), \
+                mock.patch.object(suite, "CASES", {"fake": (lambda w, check, tos: check("fake", True, "ok"), "1.04")}), \
+                mock.patch.object(suite.shutil, "which", return_value="/usr/bin/hatari"), \
+                mock.patch.object(suite, "LEDGER", []):
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(suite.main(["x", "--work", d, "fake"]), 0)
+
+
+class Frames(unittest.TestCase):
+    def test_two_suite_processes_get_different_folders_for_the_same_case(self):
+        # two runs with different --work folders whose last component and case name agree (task 3d concern 3)
+        with mock.patch.object(suite.os, "getpid", return_value=111):
+            a = suite.frames_folder("/dev/shm", "/x/one/dlist104", "dlist104")
+        with mock.patch.object(suite.os, "getpid", return_value=222):
+            b = suite.frames_folder("/dev/shm", "/y/two/dlist104", "dlist104")
+        self.assertNotEqual(a, b)
+
+    def test_cases_of_one_process_stay_apart(self):
+        self.assertNotEqual(suite.frames_folder("/dev/shm", "/x/dlist104", "dlist104"),
+                            suite.frames_folder("/dev/shm", "/x/dlist104", "dlist104-retry"))
+
+
+class FakeServe:
+    """stands in for Serve: a run folder holding the cart.log and hatari.log that boot number n should leave"""
+    boots = []          # one dict per boot, taken in order: {"log": [...], "bus": [...], "errors": [...], "done": bool}
+    made = []
+
+    def __init__(self, work, name, *args, card=None, env=None):
+        self.name = name
+        self.spec = FakeServe.boots[len(FakeServe.made)]
+        FakeServe.made.append(self)
+        self.run = tempfile.mkdtemp(prefix="fakeserve")
+        self.card = self.run
+        with open(os.path.join(self.run, "cart.log"), "w") as f:
+            for e in self.spec["log"]:
+                f.write(json.dumps(e) + "\n")
+        with open(os.path.join(self.run, "hatari.log"), "w") as f:
+            for line in self.spec["bus"]:
+                f.write(line + "\n")
+        self.finished = False
+
+    def running(self, seconds=30):
+        return {"ev": "emu", "state": "running"}
+
+    def events(self, ev=None, state=None):
+        return [e for e in self.spec["errors"] if (ev is None or e["ev"] == ev) and (state is None or e.get("state") == state)]
+
+    def short(self, *a, timeout=60):
+        return 0, {}
+
+    def stop(self):
+        return 0, 0
+
+
+def run_boot(tos, boots):
+    FakeServe.boots, FakeServe.made = boots, []
+    suite.AUTO_FAULTS.clear()
+    suite.BOOT_FAULTS.clear()
+    with tempfile.TemporaryDirectory() as work, mock.patch.object(suite, "Serve", FakeServe), \
+            mock.patch.object(suite.time, "sleep", lambda s: None):
+        prg = os.path.join(work, "X.PRG")
+        with open(prg, "wb") as f:
+            f.write(b"\x60\x1a" + bytes(40))
+        out = suite.auto_boot(work, "dlist104", tos, [(prg, "X.PRG")], {}, lambda s: s.spec["done"], seconds=0.2)
+    return out[1], len(FakeServe.made)
+
+
+BAD = {"log": k285_shape(), "bus": ["WARN : Bus Error writing at address $fc936e, PC=$fc9378 addr_e3=fc9378"],
+       "errors": [], "done": False}
+GOOD = {"log": lead_shape() + [entry(8, "0x043d")], "bus": [], "errors": [], "done": True}
+
+
+class AutoBoot(unittest.TestCase):
+    def test_fault_then_good_boot_passes_and_is_counted(self):
+        why, boots = run_boot("1.04", [BAD, GOOD])
+        self.assertIsNone(why)
+        self.assertEqual(boots, 2)
+        self.assertEqual(suite.AUTO_FAULTS, [("dlist104", "WARN : Bus Error writing at address $fc936e, PC=$fc9378 addr_e3=fc9378",
+                                              "retried")])
+
+    def test_fault_with_no_bus_error_says_so(self):
+        quiet = dict(BAD, bus=[])
+        why, boots = run_boot("1.04", [quiet, GOOD])
+        self.assertIsNone(why)
+        self.assertEqual(suite.AUTO_FAULTS[0][1], "no bus error")
+
+    def test_two_faults_fail_with_retry_failed_and_no_third_boot(self):
+        why, boots = run_boot("1.04", [BAD, BAD])
+        self.assertIn("never came", why)
+        self.assertEqual(boots, 2)
+        self.assertEqual([r[2] for r in suite.AUTO_FAULTS], ["retried", "retry failed"])
+
+    def test_tos_100_bus_error_that_is_not_known_is_not_redone(self):
+        why, boots = run_boot("1.00", [BAD, GOOD])
+        self.assertIn("bus error", why)
+        self.assertEqual(boots, 1)
+        self.assertEqual(suite.AUTO_FAULTS, [])
+
+    def test_a_good_first_boot_records_nothing(self):
+        why, boots = run_boot("1.04", [GOOD])
+        self.assertIsNone(why)
+        self.assertEqual((boots, suite.AUTO_FAULTS), (1, []))
+
+    def test_a_cart_error_event_is_not_redone(self):
+        err = dict(BAD, errors=[{"ev": "cart", "state": "error"}])
+        why, boots = run_boot("1.04", [err, GOOD])
+        self.assertIn("bus error", why)
+        self.assertEqual(boots, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

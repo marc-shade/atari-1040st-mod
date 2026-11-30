@@ -65,8 +65,20 @@ The AUTO boots (auto_boot): a TOS 1.00 boot that took the suite's known bus erro
 Fixed 2026-11-29 (task 3b): on TOS 1.04 the AUTO program often never started. The ST ran on in GEMDRIVE's wait loops
   while the host answered (a frame or more of emulated time each), the timer C interrupt saved its registers there on
   the AUTO process's stack, which lies inside its own basepage, and overwrote p_defdrv; Fsfirst then failed (-34) or
-  Pexec returned at once. The ST is now held at each wait loop until its answer is in (cartlink: the hold); an AUTO
-  program that does not start on TOS 1.04 is a regression.
+  Pexec returned at once. The ST is now held at each wait loop until its answer is in (cartlink: the hold).
+Still there (task 3d, the real firmware plus the real TOS 1.04, no answer latency): GEMDRIVE's trap handler and the
+  nested GEMDOS call of its drive test run on that same in-basepage stack, down to $A8D2, and an interrupt (VBL or
+  timer C) arriving there writes its frame over basepage cells, in the caught run over GEMDOS's saved-context pointer,
+  so GEMDOS returns into ROM and the 68000 halts (or TOS's path code takes a bus error). Rate: 2 in 855 dlist104 runs
+  in Hatari. The emulated cartridge is not changed to hide it. The suite recognises it (auto_start_fault): a TOS 1.04
+  boot whose result never came, with no GEMDRIVE file command in cart.log, at least one LOCK from GEMDRIVE's RAM copy
+  and no cart error event from serve; a bus error line (PC $FC9378, $FC60E0 or none) may or may not be there. Such a
+  boot is redone once (AUTOFAULT line, counted in the summary as "AUTO start faults"); if the second boot also gives no
+  result the case fails and the record says "retry failed". More than one such fault in one suite run fails the run
+  even when every case passed (auto_fault_cap): the known rate does not explain it, so the hold (task 3b) is the first
+  thing to check. Any other AUTO program that does not start on TOS 1.04 is a regression.
+The picture folder of each serve (ATARI_EMU_FRAMES) carries the suite's process id, so two suite runs at once do not
+  share one.
 
 --work defaults to $ATARI_HOME/build/cart-test. Needs hatari. A case whose TOS image or the cartridge image is absent
 is SKIPPED with the reason.
@@ -76,7 +88,11 @@ that are not emulated are covered by scripts/test_cartemu.py, not here; nothing 
 menu bar (drive D: has no desktop icon without a DESKTOP.INF that names it). Only 1 MB is run, so the wipe range is
 the 1 MB one; nothing here was run on a real ST, so the wipe on hardware is inferred from TOS and the ROM image
 behaving the same there. No case runs RCCHECK.TOS or DLIST.TOS without the fastload bit to completion: from
-A:\\AUTO they cannot get there on this firmware (wipe cases); a start from the desktop is not run.
+A:\\AUTO they cannot get there on this firmware (wipe cases); a start from the desktop is not run. The AUTO start
+fault was measured in Hatari only (not run on a real ST); the $FC60E0 landing of it was not caught under a watch, so
+that it is the same mechanism as the $FC9378 one is inferred; the recognition does not check which cell was
+overwritten, so a different defect that gives the same log (no file command, a GEMDRIVE LOCK, no cart error) on TOS
+1.04 would also be redone once, and counted, and fails the run if there are two.
 """
 import contextlib
 import json
@@ -112,6 +128,12 @@ def cart_rom():
     return os.path.join(home, "cart", "devops.rom")
 
 
+def frames_folder(base, work, name):
+    """the picture folder (ATARI_EMU_FRAMES) of one serve: unique per suite process (task 3d: two suite runs at once,
+    whose work folders end alike, shared one folder and 7 of 60 failed), uid, work folder and case"""
+    return os.path.join(base, f"atari-cart-test-{os.getuid()}-{os.getpid()}-{os.path.basename(work)}-{name}")
+
+
 class Serve:
     """emu.py serve in its own ATARI_HOME under work; stdout events collected"""
 
@@ -141,7 +163,7 @@ class Serve:
                     os.symlink(os.path.abspath(src), p)
         base = "/dev/shm" if os.path.isdir("/dev/shm") else self.work
         self.env = dict(os.environ, ATARI_HOME=self.home,
-                        ATARI_EMU_FRAMES=os.path.join(base, f"atari-cart-test-{os.getuid()}-{os.path.basename(work)}-{name}"),
+                        ATARI_EMU_FRAMES=frames_folder(base, work, name),
                         **(env or {}))
         self.run = os.path.join(self.home, "emu", "run")
         self.lines = []
@@ -500,6 +522,41 @@ def bus_errors(s):
 
 
 BOOT_FAULTS = []          # (case, first bus error line, what was done)
+AUTO_FAULTS = []          # (case, first bus error line or "no bus error", what was done): the TOS 1.04 AUTO start fault
+KNOWN_AUTO_FAULT_RATE = "2 in 855 runs"   # task 3d: dlist104 in Hatari
+GEMDRIVE_SITE = "gemdrive-ram"
+LOCK, UNLOCK = "0x0403", "0x0404"
+
+
+def file_commands(log):
+    """the GEMDRIVE file commands in cart.log entries (P 4.2 ids 0x04xx outside QUIET, not a repeat of a frame)"""
+    return [e for e in log if e["cmd"].startswith("0x04") and e["cmd"] not in QUIET and not e["dup"]]
+
+
+def auto_start_fault(tos, never_came, log, cart_errors):
+    """Is this failed first boot the known ST-side AUTO start fault (task 3d)? A pure decision. tos: the TOS the case
+    boots ("1.04"); never_came: the outcome is "the AUTO program's result never came within N s of G" (not no HELLO, a
+    failed tap or a serve exit code); log: the cart.log entries; cart_errors: serve's cart error events of the run.
+    A fault when all hold: TOS 1.04; no result; no GEMDRIVE file command in the log; at least one LOCK from
+    GEMDRIVE's RAM copy (GEMDRIVE was installed and the AUTO runner reached a GEMDOS call); no cart error event (the
+    hold did not fail). A bus error line may or may not be there, so it is not an input.
+    -> why it is recognised, or None"""
+    if tos != "1.04" or not never_came or cart_errors or file_commands(log):
+        return None
+    locks = sum(1 for e in log if e["cmd"] == LOCK and e["site"] == GEMDRIVE_SITE and not e["dup"])
+    if not locks:
+        return None
+    return (f"TOS 1.04, no result, no GEMDRIVE file command, {locks} LOCK from {GEMDRIVE_SITE}, no cart error event: "
+            f"the known ST-side AUTO start fault of task 3d")
+
+
+def auto_fault_cap(faults):
+    """-> a line to print when a suite run recognised more than one AUTO start fault (the known rate does not explain
+    that), else None"""
+    if len(faults) <= 1:
+        return None
+    return (f"{len(faults)} AUTO start faults in one run: more than the known ST-side rate ({KNOWN_AUTO_FAULT_RATE}) "
+            f"explains; check the hold (task 3b) first")
 
 
 def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hatari=None):
@@ -536,6 +593,7 @@ def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hat
         s = Serve(work, case if attempt == 1 else f"{case}-retry", "--cart", "devops", "--boot", "floppy", "--tos",
                   tos, "--image", img, card=card, env={"ATARI_HATARI": hatari} if hatari else None)
         why = None
+        never_came = False
         try:
             if not s.running():
                 why = f"serve --cart never reached running: {s.events()[-3:]}"
@@ -548,6 +606,7 @@ def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hat
                     why = f"tap G: {code} {ev}"
                 elif not wait_until(lambda: done(s), seconds, step=1.0):
                     why = f"the AUTO program's result never came within {seconds} s of G"
+                    never_came = True
         finally:
             stop = s.stop()
         if why is None and stop[1] != 0:
@@ -558,6 +617,16 @@ def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hat
             if known:
                 BOOT_FAULTS.append((case, known[0], "boot went on"))
             return s, None
+        # the TOS 1.04 AUTO start fault (task 3d), decided before any bus error ends the case
+        auto = auto_start_fault(tos, never_came, cart_log(s), s.events("cart", "error")) if why else None
+        if auto:
+            line = faults[0] if faults else "no bus error"
+            if attempt == 2:
+                AUTO_FAULTS.append((case, line, "retry failed"))
+                return s, why
+            AUTO_FAULTS.append((case, line, "retried"))
+            print(f"AUTOFAULT {case}: {line} ({auto}); booting once more", flush=True)
+            continue
         if faults and not known:
             return s, f"{why}; bus error: {faults[0]}"
         if not known or attempt == 2:
@@ -576,7 +645,7 @@ def diagnosis(s):
     """why an AUTO program gave no result, from cart.log and hatari.log (findings of 2026-11-29, see auto_boot and the
     task-3 report): no GEMDRIVE file command at all means TOS's Pexec never started the program"""
     log = cart_log(s)
-    files = [e for e in log if e["cmd"].startswith("0x04") and e["cmd"] not in QUIET and not e["dup"]]  # P 4.2 ids
+    files = file_commands(log)
     hellos_seen = sum(1 for e in log if e["cmd"] == "0x0450")
     if not files:
         return f"no GEMDRIVE file command came: the AUTO program never ran ({hellos_seen} HELLO)"
@@ -889,9 +958,15 @@ def main(argv):
         check("leftovers", False, f"processes still running after the cases (killed now): {left}")
     for case, fault, what in BOOT_FAULTS:
         print(f"BOOTFAULT {case}: {fault} ({what})", flush=True)
+    for case, fault, what in AUTO_FAULTS:
+        print(f"AUTOFAULT {case}: {fault} ({what})", flush=True)
     print(f"cart hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip; "
-          f"{len(BOOT_FAULTS)} boot faults; {len(LEDGER)} processes started, {len(left)} left running", flush=True)
-    return 0 if results and all(results) else 1
+          f"{len(BOOT_FAULTS)} boot faults; {len(AUTO_FAULTS)} AUTO start faults; {len(LEDGER)} processes started, "
+          f"{len(left)} left running", flush=True)
+    capped = auto_fault_cap(AUTO_FAULTS)
+    if capped:
+        print(f"FAIL {capped}", flush=True)
+    return 0 if results and all(results) and not capped else 1
 
 
 if __name__ == "__main__":

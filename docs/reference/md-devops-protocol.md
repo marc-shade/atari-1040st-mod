@@ -1035,6 +1035,48 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
     started in 20 of 20 runs, and with the old timing restored (`--cart-latency 40`) it failed in 3 of 3.
   - [INFERRED] On real hardware the same overlap exists whenever the RP's answer takes long enough for a tick to
     fall inside the wait. How often that happens on a real ST is not known: the RP's answer time was not measured.
+- **TOS 1.04's AUTO start fault: an interrupt inside GEMDRIVE's trap handler** (task 3d report; the real firmware and
+  the real TOS 1.04 with no answer latency; `atari/test_cart_hatari.py` treats it as a known fault, see below):
+  - [RUN] The AUTO runner's supervisor stack lies inside its own basepage ($A852). Without an interrupt, GEMDRIVE's
+    handler, and the nested GEMDOS call it makes for its drive test, take that stack down to $A8D2 (run p1, every
+    instruction with a7 below $A930 recorded). From a LOCK send to the UNLOCK send of each of the runner's GEMDOS
+    calls is about 2,300 CPU cycles (621 of 628 one-frame stretches in 214 runs are exactly 2,324 cycles; the other 7
+    are 2,492 or 3,304 with a timer C handler inside; 14 more cross a frame boundary).
+  - [RUN] An interrupt in that window pushes its frame and saved registers below $A8D2: the VBL (IPL 4) or timer C
+    (IPL 6; this code runs at IPL 3), and a timer C nested in a VBL goes further, down to $A826. Basepage cells it
+    overwrote in the runs: p_dta (+$20), p_env (+$2C), p_defdrv (+$37, $A889), the A: current-directory index
+    (+$40, $A892), and the GEMDOS saved-context pointer at +$7C ($A8CE). Watched runs: 74 of 714 (10 %) had a stack
+    below $A8C8, 5 of them down to $A889 or lower; most changed nothing that matters (TOS re-validated the index).
+  - [RUN] The caught failure, run k285, step by step: the runner's Pexec(0) LOCK wait ended; the next frame's VBL
+    came inside TOS's GEMDOS entry for GEMDRIVE's nested drive-test call, after `move.l sp,$7C(a6)` at $FC933A had
+    stored the context pointer $A8D2 at $A8CE and before `movea.l #$1810,sp` at $FC9342. The VBL's exception frame put
+    its return PC $00FC933E over that pointer (its handler at $FC06D0, timer C nested at $FC4250, also wrote p_defdrv
+    ($A889) := $FC, the A: index ($A892) := $23, p_env ($A87E) := $16360005 and p_dta := 0). On the call's return GEMDOS restored registers and the stack
+    pointer from ROM at $FC933E, pushed into ROM, and took "Bus Error writing at address $fc936e, PC=$fc9378"; with the
+    stack pointer in ROM the bus error's own frame cannot be pushed, the 68000 halts, and Hatari's halt dialog stops its
+    main loop (it stops answering screenshot requests). cart.log ends at that LOCK (13 lines); no GEMDRIVE file
+    command came.
+  - [RUN] The injection that reproduces it: a debugger breakpoint `pc = $fc933e && a7 = $a8d2` that writes
+    `w l $a8ce $fc933e` once, with no interrupt, gives the same bus error, the same stop and a cart.log ending at the
+    LOCK, line for line. With $00FC9342 instead (the frame of an interrupt one instruction later) the bus error writes
+    at $2E7BFFFE.
+  - [RUN] The other landing, the task 3c lead run: cart.log ends at the Pexec(0) UNLOCK (n=14, d3 $A936); the drive
+    test passed, then TOS's path code at $FC6050 took p_defdrv, and at $FC60D8 `move.b $5e90,-1(a4)` with a4 = 0 took
+    "Bus Error writing at address $ffffffff, PC=$fc60e0"; Hatari then stopped answering within about 35 ms. The cell
+    and value an interrupt left there are not known, and the injections (p_defdrv with 25 values, the index, the pair
+    k285 wrote) did not reproduce this variant. It is the same mechanism [INFERRED]. p_defdrv $03 sends the call to
+    GEMDRIVE as D: instead; $04, $06 and $10 passed in a sweep; the other values gave "never ran" without a bus error.
+  - [RUN] Rate: 2 whole-case failures in 855 counted dlist104 runs (about 0.23 %; with two events the true rate could
+    be several times lower or higher), the lead's and k285. Runs were 5 or 6 at a time on a shared 8-core host.
+    No cart error event (the hold's fallback) in any of the runs.
+  - [RUN] Why it is not our code: the hold was taken and released at every wait (no emulated time inside, the
+    excursions start in the ST's own code after the wait), so the real firmware plus TOS 1.04 produce it with zero
+    answer latency. [INFERRED] On a real cartridge the same code runs with the same stack plus the RP's answer time in
+    every wait loop (the exposure of the previous item), so a real ST is at least as exposed. Not run on hardware.
+  - The emulator does not hide it (no interrupt masking, no stack move). The Hatari suite redoes a TOS 1.04 AUTO boot
+    once, and counts and prints it, when the boot gave no result, cart.log holds no GEMDRIVE file command but a LOCK
+    from GEMDRIVE's RAM copy, and serve reported no cart error; more than one such fault in one suite run fails the
+    run (the hold is then the first thing to check).
 - **Still silent**, with the emulator's choice: menu keys are accepted in both cases; V only records the choice
   and the next HELLO writes slot 16; the countdown runs from the cartridge's start; the sentinel stays 4 or 5
   across an ST reset because nothing in sections 3 or 9 clears it (whether a real cartridge shows the setup
@@ -1044,7 +1086,15 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
 
 1. **Nothing was run on hardware.**
    - Sections 0 to 9 were written without any run. Section 10 records the Hatari runs since (TOS 1.00 and 1.04, 1 MB,
-     colour); nothing was run on a real ST or a real cartridge.
+     colour); nothing was run on a real ST or a real cartridge. The AUTO start fault of section 10 (interrupt inside
+     GEMDRIVE's trap handler) was found and measured in Hatari only; whether, and how often, a real ST with a real
+     cartridge hits it is not known.
+   - Plain TOS 1.04 without the cartridge was not measured; that its saved context stays clear of +$7C is reasoning
+     from the stack depths (runner traps at a7 $A93C to $A946), not a run.
+   - The $FC60E0 landing of that fault was not caught under a watch or reproduced by injection; only the $FC9378
+     landing was. Interrupt sources other than the VBL and timer C (ACIA, FDC) were not seen in the windows and not
+     ruled out. The double fault after the bus error was not traced (the halt step rests on Hatari's message and the
+     stack pointer being in ROM).
    - Every RAM breakpoint address for a running system is computed, not observed. They depend on Physbase and slot 10.
    - The 1 MB figures assume Physbase = $F8000.
 2. **Byte order of RP writes comes from reading the code.** The rule that RP byte k appears at ST byte k XOR 1 comes from chandler.h's layout comments and the firmware's own pre-swap comments (HS:1519-1523, GC:153-159). I did not re-read the PIO/DMA code in this pass.
