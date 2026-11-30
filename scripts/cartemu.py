@@ -29,26 +29,29 @@ answers differently from what its ST side expects, the RP's behaviour is copied 
 command gets the acknowledgement alone. A frame that repeats the last command taken from its
 code copy, token included, is a retry and is dropped (Cartridge.repeat; P 2.5, P 9 item 8).
 
-The runner (P 5): Cartridge.runner_post takes the requests of the runner's HTTP interface (P 7.2: state, run, load,
-exec, unload, cd, res, reset, meminfo, adv, adv/meminfo, adv/jump, adv/load) and answers with the status and body that
-interface gives; the cells and the sentinel a request writes (P 1.5, 5.2, 5.5) are handed to the ST by the next poll.
-The frames ($0582-$0589, $0680, $0681; Cartridge._frames) update the state of P 5.3 (runner_state) and set the
-sentinel back to 0 ahead of the acknowledgement; load, unload, meminfo, adv/meminfo and adv/load are answered once
-their frame is in (runner_result), or 504 when the interface's wait (10 s, 5 s, 1 s, 1 s a chunk) is over. A GEMDRIVE
-HELLO with the runner active clears busy and cwd and arms the relaunch ticker (P 5.4: sentinel 5 at +200 ms, then every
-500 ms, checked at each poll, until DONE_HELLO; the reset request arms it at +3 s). The debug window (P 6) is not
-emulated (debug_info, debug_log: zero counters, an empty stream). Where P 7.2 names a field or a code but not its
-form, this module's choice is named at the place: the 202 body {"ok":true,"accepted":true} (P gives it for reset), the
-504 code "timeout", "runner_inactive" for every 409 of an inactive runner (P gives it for reset), last_command the
-request's name, last_path null for a request without a path, cwd "/" plus the card path with "/" (cleared: "/"),
-times in ms since the cartridge started, meminfo's "decoded" true when either bank is non-zero, an adv/load address
-held to adv/jump's rules (even, at most $FFFFFF), 413 "payload_too_large", and the busy flag cleared by any $0586
-frame (P 5.3: each DONE clears busy; the hook's $0586 is the same frame as MEMINFO's DONE).
+The runner (P 5, 7.3): Cartridge.runner_post takes the requests of the runner's HTTP interface (state, run, load,
+exec, unload, cd, res, reset, meminfo, adv, adv/meminfo, adv/jump, adv/load) and answers with the status and body the
+interface gives, checking in P 7.3.3's order with P 7.3.2's argument rules; the cells and the sentinel a request writes
+(P 1.5, 5.2, 5.5) are handed to the ST by the next poll. The state is P 5.3's (submit records, done records, the
+records a wait's expiry makes) and runner_state renders it as P 7.3.1 does. As on the RP, one handler runs at a time:
+a handler that waits (load and unload on busy, meminfo, adv/meminfo and adv/load's snapshot fetch on meminfo pending,
+adv/load's chunks on the chunk acknowledgement; P 7.3.4) holds the interface until its flag changes, checked after each
+frame, or its time is over, checked at each poll; requests posted meanwhile are served after it, in order
+(runner_result). A GEMDRIVE HELLO with the runner active clears busy, cwd and the cd errno and arms the relaunch ticker
+(P 5.4: sentinel 5 at +200 ms, then every 500 ms until DONE_HELLO; the reset request arms it at +3 s). The debug window
+(P 6) is not emulated (debug_info, debug_log: zero counters, an empty stream). The RP-side defects of the runner that
+P's Gaps item 3 lists are copied and named in QUIRKS.
 
 Gaps / not covered: the image's contents past the ROM and the preset cells are the protocol reference's, never compared
-with a real cartridge; the HTTP interface itself (routing, 411, 415, 422 bad_json, Content-Length) is not here, only the
-answers of runner_post; 500 no_snapshot (P 7.2) is never given: a $0586 frame always records a snapshot; the relaunch
-ticker is checked at each poll (serve: at most every 0.1 s), not every 10 ms as on the RP; DTA_EXIST is answered with the
+with a real cartridge; the HTTP layer of P 7.3.0 and 7.3.2 (Host, chunked bodies, the 256-byte body limit, 411 and 415
+of the JSON endpoints, the JSON scanner's escapes and its bad_json for a body that is not an object, 405, 503
+no_sd_card, the headers, the line feed after a body, the unescaped cwd and path in the state body) is not here, only
+the handlers: their arguments arrive decoded; that one handler at a time holds the interface rests on the firmware's
+own comment (P Gaps item 11); a reset ends a load or unload wait because a GEMDRIVE HELLO clears busy (P 5.3 with
+7.3.4, composed here, not stated there), and the 500 no_snapshot of a meminfo wait needs a DONE_HELLO inside its 1 s;
+the adv/load size query is read with the address's C number rules (P 7.3.6 says only "unparsable"); whether the
+relaunch ticker runs while a handler waits is not in P (here it does); the ticker is checked at each poll (serve: at
+most every 0.1 s), not every 10 ms as on the RP; DTA_EXIST is answered with the
 acknowledgement alone (P does not give the value the ST reads at $FA402C); the GEMDRIVE answers were checked against
 P and in Hatari under TOS 1.04 only for the commands DLIST.TOS and RCCHECK.TOS make; the menu keys
 are taken whatever their case (P 3.3 does not say how the RP compares them); a retry that reaches the ST after an
@@ -140,15 +143,17 @@ SENT_ADV_RESET, SENT_ADV_MEMINFO, SENT_ADV_JUMP, SENT_ADV_LOAD = 0x0601, 0x0603,
 (DONE_EXECUTE, DONE_CD, DONE_HELLO, DONE_RES, DONE_MEMINFO, DONE_LOAD, DONE_EXEC, DONE_UNLOAD) = range(0x0582, 0x058A)
 ADV_JUMP_DONE, ADV_CHUNK_DONE = 0x0680, 0x0681
 ADV_CHUNK = 8192                          # P 5.5: adv/load chunks, staged at $FA6B00
-BODY_MAX = 4 * 1024 * 1024                # P 7.2: adv/load takes at most 4 MB
+BODY_MAX = 4 * 1024 * 1024                # P 7.3.6: adv/load takes at most 4 MiB (exactly 4 MiB allowed)
 RELAUNCH_HELLO_S, RELAUNCH_RESET_S, RELAUNCH_EVERY_S = 0.2, 3.0, 0.5       # P 5.4
-WAIT_LOAD_S, WAIT_UNLOAD_S, WAIT_MEMINFO_S, WAIT_CHUNK_S = 10.0, 5.0, 1.0, 1.0   # P 7.2, 5.5
-HOOK_NAMES = {0: "vbl", 1: "etv_timer"}   # P 5.1 step 3.4: DONE_HELLO's vector id; any other: "unknown" (P 7.2)
+WAIT_LOAD_S, WAIT_UNLOAD_S, WAIT_MEMINFO_S, WAIT_CHUNK_S = 10.0, 5.0, 1.0, 1.0   # P 7.3.4
+HOOK_NAMES = {0: "vbl", 1: "etv_timer"}   # P 5.1 step 3.4: DONE_HELLO's vector id; any other: "unknown" (P 7.3.3)
 DEBUG_RING = 8192                         # P 6: the debug byte ring is 8 KB
-# P 7.2's GET /api/v1/runner body, in its order ("ok" first); runner_state() adds P 5.3's other fields after these
+# P 7.3.1's GET /api/v1/runner body, in its order ("ok" first); runner_state() adds P 5.3's other fields after these
 RUNNER_FIELDS = ("active", "busy", "cwd", "last_command", "last_path", "last_exit_code", "last_cd_errno",
                  "last_res_errno", "loaded_basepage", "last_load_errno", "last_started_at_ms", "last_finished_at_ms")
-_NUMBER_ARG = re.compile(r"0[xX][0-9a-fA-F]+|[0-9]+")
+ACCEPTED = {"ok": True, "accepted": True}            # P 7.3.0: the 202 body
+SNAPSHOT_FIELDS = ("membottom", "memtop", "phystop", "screenmem", "basepage", "bank0_kb", "bank1_kb")   # P 5.2, 7.3.4
+ZERO_SNAPSHOT = dict.fromkeys(SNAPSHOT_FIELDS, 0)     # P 5.3: what a meminfo wait's expiry stores
 
 # Lead rulings 2 and 5: where the reference records a probable defect on the cartridge (RP) side, the model behaves as
 # the firmware does. Each such case: key -> (P section, what is copied). Defects of the ST-side code are not here: that
@@ -171,8 +176,24 @@ QUIRKS = {
     "drive_prefix_absolute": ("4.3", "'X:rest' is taken from the folder's root, not from the current path"),
     "short_name_13": ("4.4", "a name with no FAT short name is cut at 13 characters before the extension is split "
                              "off: longfilename.txt lists as LONGFI~1, no extension"),
-    "busy_empty_body": ("7.2", "the runner's 503 busy answer has an empty body (with Retry-After: 1), where the "
-                               "interface's documentation gives it a JSON body"),
+    "busy_empty_body": ("7.3.0", "the runner's 503 busy answer has an empty body (with Retry-After: 1), where the "
+                                 "interface's documentation gives it a JSON body"),
+    # the runner's state and HTTP side (P Gaps item 3, runner pass)
+    "done_clears_busy_unchecked": ("5.5", "every done record clears busy and stores its value whatever is in flight: "
+                                          "a hook $0586 during a running program clears the busy flag run or exec "
+                                          "set, and the program's DONE_EXECUTE or DONE_EXEC is then stored under "
+                                          "last_command MEMINFO"),
+    "adv_meminfo_full_submit": ("7.3.5", "adv/meminfo and adv/load's snapshot fetch have no busy check, yet make a "
+                                         "full MEMINFO submit: busy set, last_command MEMINFO, last_path cleared"),
+    "meminfo_timeout_zero_snapshot": ("7.3.6", "a meminfo wait that expires stores an all-zero snapshot as present; "
+                                               "adv/load never refetches a stored snapshot, so every adv/load is "
+                                               "ram_overflow until a DONE_HELLO"),
+    "load_timeout_records": ("7.3.4", "a load wait that expires records LOAD done with 0 (busy and the basepage "
+                                      "cleared, load errno 0) and an unload wait UNLOAD done with -1, though the ST "
+                                      "may still act; no expiry clears the sentinel, and a late DONE is stored"),
+    "wait_ends_on_any_busy_clear": ("7.3.4", "the load and unload waits end on anything that clears busy, not only "
+                                             "their own DONE: a load can answer 200 with basepage 0"),
+    "path_cut_to_126": ("7.3.2", "a 127-byte path is cut to 126 bytes when it is staged for the ST"),
 }
 
 
@@ -190,18 +211,37 @@ def _refusal(status, code, message, **extra):
     return _response(status, {"ok": False, "code": code, "message": message, **extra})
 
 
-def _st_address(v):
-    """an address argument (P 7.2 adv/jump: "decimal or 0x string"; an int is taken as it is) -> int, or None when it
-    does not parse, lies above $FFFFFF or is odd"""
-    if isinstance(v, bool):
+def _c_number(raw):
+    """P 7.3.2: text read as C's strtoul does with base 0 on the RP (32-bit unsigned long): leading white space, an
+    optional sign, then "0x" hex, a leading "0" octal, or decimal; a minus wraps, an overflow saturates at
+    $FFFFFFFF. -> int, or None when no digits were read or anything is left after them"""
+    i, n = 0, len(raw)
+    while i < n and raw[i] in b" \t\n\v\f\r":
+        i += 1
+    neg = False
+    if i < n and raw[i] in b"+-":
+        neg = raw[i] == 0x2D
+        i += 1
+    base, digits = 10, b"0123456789"
+    if raw[i:i + 2].lower() == b"0x" and i + 2 < n and raw[i + 2] in b"0123456789abcdefABCDEF":
+        base, digits = 16, b"0123456789abcdefABCDEF"
+        i += 2
+    elif raw[i:i + 1] == b"0":
+        base, digits = 8, b"01234567"
+    j = i
+    while j < n and raw[j] in digits:
+        j += 1
+    if j == i or j != n:
         return None
-    if isinstance(v, int):
-        n = v
-    elif isinstance(v, str) and _NUMBER_ARG.fullmatch(v.strip()):
-        n = int(v.strip(), 0) if v.strip()[:2].lower() == "0x" else int(v.strip(), 10)
-    else:
-        return None
-    return n if 0 <= n <= 0xFFFFFF and n % 2 == 0 else None
+    value = min(int(raw[i:j], base), 0xFFFFFFFF)
+    return (-value) & 0xFFFFFFFF if neg and value != 0xFFFFFFFF else value
+
+
+def _st_address(raw):
+    """P 7.3.2 address (adv/jump, adv/load): bytes parsed by _c_number -> int, or None when it does not parse, lies
+    above $FFFFFF (a minus wraps there) or is odd"""
+    v = _c_number(raw)
+    return v if v is not None and v <= 0xFFFFFF and v % 2 == 0 else None
 
 
 @dataclass(frozen=True)
@@ -373,11 +413,11 @@ class Cartridge:
         # the runner (P 5): its state (P 5.3), the relaunch ticker (P 5.4: 0 when not armed), the writes runner_post
         # leaves for the ST (handed over by poll), the requests waiting for a frame and the results not yet taken
         self._run = self._runner_clean()
-        self._run.update(last_command=None, last_path=None, last_exit_code=None, last_started_at_ms=None,
-                         last_finished_at_ms=None)
         self._relaunch = 0.0
         self._out = []
-        self._waits = {}                  # ticket -> {"kind", "deadline", ...}
+        self._handler = None              # the request whose handler waits (P 7.3.4): {"ticket", "until", ...}
+        self._queue = []                  # [(ticket, request, args)] posted while a handler waits
+        self._serving = None              # the ticket of the handler running now
         self._results = {}                # ticket -> response
         self._ticket = 0
         self._frames = {
@@ -494,8 +534,8 @@ class Cartridge:
         screen, phystop, kb = c.regs.get("d3", 0), c.regs.get("d4", 0), c.regs.get("d5", 0)
         self._hello = (screen, phystop, kb)
         self._reset_gem(c)                # Review Focus 4: an ST reset starts a clean GEMDRIVE session
-        if self.active:                   # P 5.3 / 5.4: busy and cwd cleared, the relaunch armed at +200 ms
-            self._run.update(busy=False, cwd="/")
+        if self.active:                   # P 5.3 / 5.4: busy, cwd and the cd errno cleared, the relaunch armed
+            self._run.update(busy=False, cwd="", cwd_prev="", cd_errno=None)
             self._relaunch = self.clock() + RELAUNCH_HELLO_S
         reloc = (screen - 0x4000) & 0xFFFFFFFC
         return [(slot(10), _long(reloc)), (slot(11), _long(reloc)), (slot(16), _long(HOOKS[self._hook][1])),
@@ -564,6 +604,7 @@ class Cartridge:
             writes += self._screen_writes(full=True)
         elif self._mode == "setup":
             writes += self._screen_writes()
+        self._check_wait()                          # P 7.3.4: a waiting handler sees the frame's effect at once
         return writes + self._ack(c.token)
 
     # ---- GEMDRIVE (P 4): each handler returns the result writes of its command (P 1.4, 4.2-4.8)
@@ -905,43 +946,71 @@ class Cartridge:
         return [(R_FDATIME_TIME, _word(c.regs.get("d5", 0))), (R_FDATIME_DATE, _word(c.regs.get("d6", 0))),
                 (R_FDATIME, _long(0))]
 
-    # ---- the runner (P 5, 7.2)
+    # ---- the runner (P 5, 7.3)
 
     @staticmethod
     def _runner_clean():
-        """the fields DONE_HELLO clears (P 5.3), as they are before the runner's first DONE_HELLO"""
-        return {"busy": False, "cwd": "/", "cwd_before": "/", "last_cd_errno": None, "last_res_errno": None,
-                "loaded_basepage": None, "last_load_errno": None, "meminfo": None, "adv_installed": False,
-                "hook_vector": "unknown"}
+        """the runner state (P 5.3) at power-on: busy, cwd ("" when never set or cleared) and the saved previous cwd,
+        the last command (None before any) and its path ("" when cleared), the exit code and the cd, res and load
+        errnos (None while their flag is clear), the loaded basepage (0: none), the times (ms; finished 0 while a
+        command is in flight), the MEMINFO snapshot (None: none present) and meminfo pending, the chunk
+        acknowledgement, and the advanced fields from DONE_HELLO (vector id None before one)"""
+        return {"busy": False, "cwd": "", "cwd_prev": "", "cmd": None, "path": "", "exit": None, "cd_errno": None,
+                "res_errno": None, "basepage": 0, "load_errno": None, "started": 0, "finished": 0, "snapshot": None,
+                "pending": False, "chunk_ack": False, "adv": False, "vector": None}
 
     def _ms(self):
-        """the RP's uptime in ms (from the cartridge's start)"""
-        return int((self.clock() - self._start) * 1000)
+        """the RP's uptime in ms (from the cartridge's start), as an unsigned 32-bit count (P 5.3)"""
+        return int((self.clock() - self._start) * 1000) & 0xFFFFFFFF
+
+    def _state_body(self):
+        """P 7.3.1: GET /api/v1/runner, in its key order"""
+        r = self._run
+        return {"ok": True, "active": self.active, "busy": r["busy"], "cwd": r["cwd"], "last_command": r["cmd"],
+                "last_path": r["path"] or None, "last_exit_code": r["exit"], "last_cd_errno": r["cd_errno"],
+                "last_res_errno": r["res_errno"], "loaded_basepage": r["basepage"] or None,
+                "last_load_errno": r["load_errno"],
+                "last_started_at_ms": None if r["cmd"] is None else r["started"],
+                "last_finished_at_ms": None if r["cmd"] is None or not r["finished"] else r["finished"]}
+
+    def _adv_body(self):
+        """P 7.3.3 adv status: installed only while active; the vector named only while installed"""
+        installed = self.active and self._run["adv"]
+        return {"ok": True, "active": self.active, "installed": installed,
+                "hook_vector": HOOK_NAMES.get(self._run["vector"], "unknown") if installed else "unknown"}
 
     def runner_state(self):
-        """P 5.3: the RP's runner state. The first fields are P 7.2's GET /api/v1/runner body (RUNNER_FIELDS, null
-        when unset); meminfo (the last MEMINFO snapshot), adv_installed and hook_vector ("vbl" | "etv_timer" |
-        "unknown", from DONE_HELLO) follow."""
-        st = {k: self._run.get(k) for k in RUNNER_FIELDS}
-        st["active"] = self.active
-        st.update(meminfo=None if self._run["meminfo"] is None else dict(self._run["meminfo"]),
-                  adv_installed=self._run["adv_installed"], hook_vector=self._run["hook_vector"])
+        """P 5.3: the RP's runner state. The fields of P 7.3.1's GET /api/v1/runner body (RUNNER_FIELDS, rendered as
+        there), then meminfo (the stored MEMINFO snapshot as meminfo answers it, None when none is present),
+        adv_installed and hook_vector (as adv status gives them)."""
+        st = {k: v for k, v in self._state_body().items() if k != "ok"}
+        snap = self._run["snapshot"]
+        adv = self._adv_body()
+        st.update(meminfo=None if snap is None else self._snapshot_body(snap), adv_installed=adv["installed"],
+                  hook_vector=adv["hook_vector"])
         return st
 
     def runner_post(self, request, **args):
-        """One request of the runner's HTTP interface (P 7.2), by its path below /api/v1/runner: "state" (GET
+        """One request of the runner's HTTP interface (P 7.2, 7.3), by its path below /api/v1/runner: "state" (GET
         /api/v1/runner), "run", "load", "exec", "unload", "cd", "res", "reset", "meminfo", "adv", "adv/meminfo",
-        "adv/jump", "adv/load". args are the request's JSON fields (path, cmdline, rez, address), and for adv/load
-        the query's address and size and the raw body as data (bytes).
+        "adv/jump", "adv/load". args are the decoded values of the request's JSON keys (path, cmdline, rez, address:
+        strings), and for adv/load the query's address and size (strings) and the raw body as data (bytes).
         -> {"status", "body", "headers"}: what the interface answers (body None: an empty body, as the 503 busy
-        answer has). A request the real interface answers only once the ST's frame is in (load, unload, meminfo,
-        adv/meminfo, adv/load) -> {"status": None, "pending": True, "ticket"}: its answer comes from runner_result
-        once that frame came, or 504 after the interface's wait (checked by poll). The writes the ST must get (cells,
-        then the sentinel) are handed over by the next poll()."""
-        handler = self._requests.get(request)
-        if handler is None:
-            return _refusal(404, "not_found", f"no runner request {request!r}")
-        return handler(args)
+        answer has). The RP's HTTP server runs one handler at a time and a handler that waits (load, unload,
+        meminfo, adv/meminfo, adv/load) holds it until its flag changes or its time is over (P 7.3.4): such a
+        request, and any request posted while one waits, -> {"status": None, "pending": True, "ticket"}; its answer
+        comes from runner_result once its handler has run. The writes the ST must get (cells, then the sentinel) are
+        handed over by the next poll()."""
+        self._ticket += 1
+        ticket = self._ticket
+        if self._handler is not None:
+            self._queue.append((ticket, request, args))
+            return {"status": None, "pending": True, "ticket": ticket}
+        res = self._serve(ticket, request, args)
+        if res is None:
+            return {"status": None, "pending": True, "ticket": ticket}
+        self._drain()
+        return res
 
     def runner_result(self, ticket):
         """the answer to a pending runner_post once it is there (handed over once), else None"""
@@ -958,350 +1027,493 @@ class Cartridge:
         """P 7.2 GET /api/v1/debug/log: the debug byte stream, empty here (the debug window is not emulated, P 6)"""
         return b""
 
+    # the one handler at a time (P 7.3.4)
+
+    def _serve(self, ticket, request, args):
+        """run one request's handler: its answer, or None when the handler waits (self._handler)"""
+        handler = self._requests.get(request)
+        if handler is None:
+            return _refusal(404, "not_found", f"no runner request {request!r}")
+        self._serving = ticket
+        try:
+            return handler(args)
+        finally:
+            self._serving = None
+
+    def _wait(self, until, then, expire, seconds):
+        """the handler waits until until() holds (then() answers, or waits again) or seconds pass (expire()
+        answers); -> None, the handler's "no answer yet\""""
+        self._handler = {"ticket": self._serving, "until": until, "then": then, "expire": expire,
+                         "deadline": self.clock() + seconds}
+        return None
+
+    def _check_wait(self, now=None):
+        """end the waiting handler when its flag has changed (checked after each frame, as the RP's wait pumps the
+        cartridge ring) or, given now, when its time is over; then serve the requests queued behind it"""
+        h = self._handler
+        if h is None:
+            return
+        if h["until"]():
+            step = h["then"]
+        elif now is not None and now >= h["deadline"]:
+            step = h["expire"]
+        else:
+            return
+        self._handler = None
+        self._serving = h["ticket"]
+        try:
+            res = step()
+        finally:
+            self._serving = None
+        if res is not None:
+            self._results[h["ticket"]] = res
+        self._drain()
+
+    def _drain(self):
+        while self._handler is None and self._queue:
+            ticket, request, args = self._queue.pop(0)
+            res = self._serve(ticket, request, args)
+            if res is not None:
+                self._results[ticket] = res
+
+    # checks (P 7.3.2, 7.3.3)
+
     def _gate(self, busy_check=True):
-        """P 7.2: 409 when the runner is not active; 503 with an empty body and Retry-After: 1 while a submitted
-        command has not sent its DONE (QUIRKS busy_empty_body); None when the request may go on"""
+        """409 runner_inactive when the runner is not active; with busy_check, 503 with an empty body and
+        Retry-After: 1 while busy (QUIRKS busy_empty_body); None when the request may go on"""
         if not self.active:
             return _refusal(409, "runner_inactive", "the runner is not active (U or the countdown starts it)")
         if busy_check and self._run["busy"]:
             return _response(503, None, {"Retry-After": "1"})
         return None
 
-    def _pending(self, kind, seconds, **more):
-        self._ticket += 1
-        self._waits[self._ticket] = {"kind": kind, "deadline": self.clock() + seconds, **more}
-        return {"status": None, "pending": True, "ticket": self._ticket}
-
-    def _resolve(self, kind, response):
-        for t in [t for t, w in self._waits.items() if w["kind"] == kind]:
-            self._results[t] = response if not callable(response) else response(self._waits[t])
-            del self._waits[t]
-
-    def _submit(self, name, path, sentinel, cells):
-        """P 5.3: a submit sets busy and records the command and its time; P 5.2: the cells, then the sentinel"""
-        self._run.update(busy=True, last_command=name, last_path=path, last_started_at_ms=self._ms())
-        self._out += cells + [(SENTINEL, _long(sentinel))]
-
     @staticmethod
-    def _cell(text):
-        return text.encode("latin-1").ljust(RUN_CELL, b"\0")
+    def _scan(args, key, limit):
+        """P 7.3.2's JSON scanner for one string key: -> its bytes (UTF-8, as the body carries them), None when the
+        key is missing or not a string, or 422 bad_json when the value does not fit the key's buffer (limit bytes)"""
+        v = args.get(key)
+        if not isinstance(v, str):
+            return None
+        raw = v.encode("utf-8", "surrogateescape")
+        if len(raw) > limit:
+            return _refusal(422, "bad_json", f"{key} is {len(raw)} bytes; its buffer holds {limit}")
+        return raw
 
-    def _st_cwd(self):
-        return self._run["cwd"].replace("/", "\\")
+    def _resolve_path(self, raw):
+        """P 7.3.2 path steps 1 to 3: the join to the cwd, the percent-decoding, the normalisation. -> the normalised
+        path ("/" or "/SEG/SEG") or a refusal"""
+        if not raw.startswith(b"/"):
+            cwd = self._run["cwd"].encode("latin-1")
+            raw = (b"/" if cwd in (b"", b"/") else cwd + b"/") + raw
+        if len(raw) + 1 > RUN_CELL:
+            return _refusal(400, "name_too_long", f"the path joined to the cwd is {len(raw)} bytes")
+        out, i = bytearray(), 0
+        while i < len(raw):
+            if raw[i] == 0x25:                                    # '%'
+                h = raw[i + 1:i + 3]
+                if len(h) < 2 or not all(c in b"0123456789abcdefABCDEF" for c in h) or h == b"00":
+                    return _refusal(400, "bad_path", "an invalid percent escape")
+                out.append(int(h, 16))
+                i += 3
+            else:
+                out.append(raw[i])
+                i += 1
+        if any(c < 0x20 or c > 0x7F for c in out):
+            return _refusal(400, "bad_path", "a byte below $20 or above $7F")
+        segs = []
+        for seg in bytes(out).split(b"/"):
+            if seg in (b"", b"."):
+                continue
+            if seg == b"..":
+                return _refusal(400, "bad_path", "a '..' segment")
+            segs.append(seg.decode("ascii").upper())
+        return "/" + "/".join(segs)
 
-    def _path_arg(self, args, kind):
-        """P 7.2: the JSON path, resolved against the cwd for checking (kind "file": a file must be there; "dir": a
-        folder). -> (ST form as given with / changed to \\, its components) or a refusal response"""
-        p = args.get("path")
-        if not isinstance(p, str) or not p:
-            return _refusal(422, "unprocessable", "the JSON body needs a path string")
-        st = p.replace("/", "\\")
+    def _card_stat(self, norm):
+        """P 7.3.2 step 4 and 7.3.3: the normalised path on the card -> "file", "dir" or a refusal (404 not_found,
+        500 disk_error)"""
+        parts = [p for p in norm.split("/") if p]
         try:
-            raw = st.encode("latin-1")
-        except UnicodeEncodeError:
-            return _refusal(400, "bad_path", f"{p!r} has characters the ST cannot name")
-        if len(raw) >= RUN_CELL:
-            return _refusal(400, "name_too_long", f"{p!r} is longer than {RUN_CELL - 1} bytes")
-        try:
-            parts = cartfs.st_parts(st, self._st_cwd())
             host = cartfs.host_path(self.card, parts)
-        except cartfs.Refused as e:
-            return _refusal(400, "bad_path", str(e))
-        if not os.path.lexists(host):
-            return _refusal(404, "not_found", f"{p!r} is not on the card")
-        if kind == "file" and os.path.isdir(host):
-            return _refusal(404, "is_directory", f"{p!r} is a folder")
-        if kind == "dir" and not os.path.isdir(host):
-            return _refusal(404, "not_found", f"{p!r} is not a folder on the card")
-        return st, parts
+        except cartfs.Refused:
+            return _refusal(404, "not_found", f"{norm} is not on the card")
+        try:
+            st = os.stat(host)
+        except (FileNotFoundError, NotADirectoryError):
+            return _refusal(404, "not_found", f"{norm} is not on the card")
+        except OSError as e:
+            return _refusal(500, "disk_error", f"{norm}: {e.strerror or e}")
+        return "dir" if stat.S_ISDIR(st.st_mode) else "file"
 
     @staticmethod
-    def _cmdline_arg(args):
-        cmd = args.get("cmdline", "")
-        if not isinstance(cmd, str):
-            return _refusal(422, "unprocessable", "cmdline must be a string")
-        try:
-            raw = cmd.encode("latin-1")
-        except UnicodeEncodeError:
-            return _refusal(400, "bad_request", "cmdline has characters the ST cannot take")
-        if len(raw) > RUN_CELL - 1:
-            return _refusal(400, "bad_request", f"cmdline is {len(raw)} bytes; at most {RUN_CELL - 1}")
-        return (bytes([len(raw)]) + raw).ljust(RUN_CELL, b"\0")      # P 1.5: TOS form, the length byte first
+    def _st_cell(raw):
+        """P 7.3.2: the path as typed, each / as \\, at most 126 bytes (QUIRKS path_cut_to_126), NUL-padded"""
+        return raw.replace(b"/", b"\\")[:RUN_CELL - 2].ljust(RUN_CELL, b"\0")
 
     def _program(self, args):
-        """run and load: the checks they share. -> (path cell, cmdline cell) or a refusal"""
-        got = self._path_arg(args, "file")
-        if isinstance(got, dict):
-            return got
-        cmd = self._cmdline_arg(args)
+        """run and load after their gate (P 7.3.3) -> (path cell, cmdline cell, normalised path) or a refusal"""
+        raw = self._scan(args, "path", RUN_CELL - 1)
+        if raw is None:
+            return _refusal(422, "unprocessable", "the JSON body needs a path string")
+        if isinstance(raw, dict):
+            return raw
+        cmd = self._scan(args, "cmdline", RUN_CELL - 1)
         if isinstance(cmd, dict):
             return cmd
-        return [(R_RUN_PATH, self._cell(got[0])), (R_RUN_CMDLINE, cmd)]
+        cmd = cmd or b""
+        norm = self._resolve_path(raw)
+        if isinstance(norm, dict):
+            return norm
+        if norm == "/":
+            return _refusal(400, "bad_path", "the path names the root")
+        kind = self._card_stat(norm)
+        if isinstance(kind, dict):
+            return kind
+        if kind == "dir":
+            return _refusal(404, "is_directory", f"{norm} is a folder")
+        cmd_cell = (bytes([len(cmd)]) + cmd).ljust(RUN_CELL, b"\0")      # P 1.5: TOS form, the length byte first
+        return [(R_RUN_PATH, self._st_cell(raw)), (R_RUN_CMDLINE, cmd_cell)], norm
+
+    # records (P 5.3)
+
+    def _submit(self, cmd, sentinel, cells, path=None, clear_exit=True, **more):
+        """a submit record (busy set, the command, started now and finished 0; the exit code cleared unless
+        clear_exit is False; last_path the normalised path, "" to clear it, None to leave it), then the cells and
+        the sentinel for the ST"""
+        r = self._run
+        r.update(busy=True, cmd=cmd, started=self._ms(), finished=0, **more)
+        if clear_exit:
+            r["exit"] = None
+        if path is not None:
+            r["path"] = path
+        self._out += cells + [(SENTINEL, _long(sentinel))]
+
+    def _record(self, cmd):
+        """the generic command record (RESET, JUMP, adv LOAD): both times now, the exit code and the path cleared"""
+        now = self._ms()
+        self._run.update(cmd=cmd, started=now, finished=now, exit=None, path="")
+
+    def _meminfo_submit(self, sentinel):
+        self._submit("MEMINFO", sentinel, [], path="", clear_exit=False, pending=True)
+
+    def _done(self, **fields):
+        """a done record: busy cleared, finished now, the fields stored"""
+        self._run.update(busy=False, finished=self._ms(), **fields)
+
+    def _load_done(self, r):
+        if r > 0:
+            self._done(basepage=r, load_errno=None)
+        else:
+            self._done(basepage=0, load_errno=r)
+
+    def _unload_done(self, r):
+        if r == 0:
+            self._done(basepage=0, load_errno=None)
+        else:
+            self._done(load_errno=r)
+
+    def _meminfo_done(self, snap):
+        self._done(snapshot=snap, pending=False)
+
+    @staticmethod
+    def _snapshot_body(snap):
+        """P 7.3.4: the meminfo fields, then decoded (either bank non-zero)"""
+        return {**snap, "decoded": (snap["bank0_kb"], snap["bank1_kb"]) != (0, 0)}
+
+    # handlers (P 7.3.3)
 
     def _req_state(self, args):
-        st = self.runner_state()
-        return _response(200, {"ok": True, **{k: st[k] for k in RUNNER_FIELDS}})
+        return _response(200, self._state_body())
+
+    def _req_adv(self, args):
+        return _response(200, self._adv_body())
 
     def _req_run(self, args):
-        """P 5.2 EXECUTE: path and cmdline, then sentinel $0502; 202 (the exit code comes with DONE_EXECUTE)"""
-        cells = self._gate() or self._program(args)
-        if isinstance(cells, dict):
-            return cells
-        self._submit("run", args["path"], SENT_EXECUTE, cells)
-        return _response(202, {"ok": True, "accepted": True})
+        """EXECUTE: the ST path and cmdline, the submit, sentinel $0502; 202 (no wait)"""
+        got = self._gate() or self._program(args)
+        if isinstance(got, dict):
+            return got
+        cells, norm = got
+        self._submit("EXECUTE", SENT_EXECUTE, cells, path=norm)
+        return _response(202, ACCEPTED)
 
     def _req_load(self, args):
-        """P 5.2 LOAD: path and cmdline, sentinel $0506; the answer waits up to 10 s for DONE_LOAD"""
-        cells = self._gate()
-        if cells is None and self._run["loaded_basepage"] is not None:
-            cells = _refusal(409, "program_already_loaded",
-                             f"a program is loaded at ${self._run['loaded_basepage']:X}; unload it first")
-        cells = cells or self._program(args)
-        if isinstance(cells, dict):
-            return cells
-        self._submit("load", args["path"], SENT_LOAD, cells)
-        return self._pending("load", WAIT_LOAD_S)
+        """LOAD: 409 program_already_loaded while a basepage is stored, then as run; sentinel $0506; waits for busy
+        to clear (10 s)"""
+        got = self._gate()
+        if got is None and self._run["basepage"]:
+            got = _refusal(409, "program_already_loaded", f"a program is loaded at ${self._run['basepage']:X}")
+        got = got or self._program(args)
+        if isinstance(got, dict):
+            return got
+        cells, norm = got
+        self._submit("PEXEC_LOAD", SENT_LOAD, cells, path=norm, load_errno=None)
+        return self._wait(lambda: not self._run["busy"], self._load_answer, self._load_expired, WAIT_LOAD_S)
+
+    def _load_answer(self):
+        r = self._run
+        if r["load_errno"] is not None:
+            return _refusal(422, "pexec_failed", f"Pexec(3) gave {r['load_errno']}", gemdos_errno=r["load_errno"])
+        return _response(200, {"ok": True, "loaded": True, "basepage": r["basepage"]})
+
+    def _load_expired(self):
+        self._load_done(0)                    # QUIRKS load_timeout_records: the made-up LOAD done with 0
+        return _refusal(504, "gateway_timeout", "no DONE_LOAD within 10 s")
 
     def _loaded(self):
-        if self._run["loaded_basepage"] is None:
+        if not self._run["basepage"]:
             return _refusal(409, "no_program_loaded", "no program is loaded (load one first)")
         return None
 
     def _req_exec(self, args):
-        """P 5.2 EXEC: the loaded basepage at $FA4494, sentinel $0507; 202"""
+        """EXEC: the cached basepage at $FA4494, the submit, sentinel $0507; 202"""
         refused = self._gate() or self._loaded()
         if refused:
             return refused
-        self._submit("exec", None, SENT_EXEC, [(R_RUN_BASEPAGE, _long(self._run["loaded_basepage"]))])
-        return _response(202, {"ok": True, "accepted": True})
+        self._submit("PEXEC_EXEC", SENT_EXEC, [(R_RUN_BASEPAGE, _long(self._run["basepage"]))])
+        return _response(202, ACCEPTED)
 
     def _req_unload(self, args):
-        """P 5.2 UNLOAD: the basepage at $FA4494, sentinel $0508; the answer waits up to 5 s for DONE_UNLOAD"""
+        """UNLOAD: the basepage remembered and written, the submit, sentinel $0508; waits for busy to clear (5 s)"""
         refused = self._gate() or self._loaded()
         if refused:
             return refused
-        base = self._run["loaded_basepage"]
-        self._submit("unload", None, SENT_UNLOAD, [(R_RUN_BASEPAGE, _long(base))])
-        return self._pending("unload", WAIT_UNLOAD_S, basepage=base)
+        base = self._run["basepage"]
+        self._submit("PEXEC_UNLOAD", SENT_UNLOAD, [(R_RUN_BASEPAGE, _long(base))], load_errno=None)
+
+        def answer():
+            e = self._run["load_errno"]
+            if e is not None:
+                return _refusal(422, "mfree_failed", f"Mfree gave {e}", gemdos_errno=e)
+            return _response(200, {"ok": True, "unloaded": True, "basepage": base})
+
+        def expired():
+            self._unload_done(-1)             # the made-up UNLOAD done with -1 (P 5.3)
+            return _refusal(504, "gateway_timeout", "no DONE_UNLOAD within 5 s")
+        return self._wait(lambda: not self._run["busy"], answer, expired, WAIT_UNLOAD_S)
 
     def _req_cd(self, args):
-        """P 5.2 CD / 7.2: the path (a folder on the card), sentinel $0503; the cwd changes at once and is put back
-        when DONE_CD carries a non-zero result (P 5.3)"""
-        got = self._gate() or self._path_arg(args, "dir")
-        if isinstance(got, dict):
-            return got
-        st, parts = got
-        self._run["cwd_before"] = self._run["cwd"]
-        self._run["cwd"] = "/" + "/".join(parts)
-        self._submit("cd", args["path"], SENT_CD, [(R_RUN_PATH, self._cell(st))])
-        return _response(202, {"ok": True, "accepted": True})
+        """CD: the path (a folder; "/" not checked), the ST path, the submit (the cwd changes at once, the previous
+        one saved), sentinel $0503; 202"""
+        refused = self._gate()
+        if refused:
+            return refused
+        raw = self._scan(args, "path", RUN_CELL - 1)
+        if raw is None:
+            return _refusal(422, "unprocessable", "the JSON body needs a path string")
+        if isinstance(raw, dict):
+            return raw
+        norm = self._resolve_path(raw)
+        if isinstance(norm, dict):
+            return norm
+        if norm != "/":
+            kind = self._card_stat(norm)
+            if isinstance(kind, dict):
+                return kind
+            if kind != "dir":
+                return _refusal(400, "bad_path", f"{norm} is not a folder")
+        r = self._run
+        self._submit("CD", SENT_CD, [(R_RUN_PATH, self._st_cell(raw))], path=norm, clear_exit=False, cd_errno=None,
+                     cwd_prev=r["cwd"], cwd=norm)
+        return _response(202, ACCEPTED)
 
     def _req_res(self, args):
-        """P 5.2 RES / 7.2: rez "low" (0) or "med" (1) as the word at $FA4490 (the word after it 0), sentinel $0504"""
+        """RES: rez "low" (0) or "med" (1) as the word at $FA4490 (the word after it 0), sentinel $0504; 202"""
         refused = self._gate()
         if refused:
             return refused
-        rez = args.get("rez")
-        if not isinstance(rez, str):
+        rez = self._scan(args, "rez", 7)
+        if rez is None:
             return _refusal(422, "unprocessable", 'the JSON body needs rez: "low" or "med"')
-        if rez not in ("low", "med"):
-            return _refusal(400, "bad_request", f'rez is "low" or "med", not {rez!r}')
-        self._submit("res", None, SENT_RES, [(R_RUN_REZ, struct.pack(">HH", ("low", "med").index(rez), 0))])
-        return _response(202, {"ok": True, "accepted": True})
+        if isinstance(rez, dict):
+            return rez
+        if rez not in (b"low", b"med"):
+            return _refusal(400, "bad_request", 'rez is "low" or "med"')
+        self._submit("RES", SENT_RES, [(R_RUN_REZ, struct.pack(">HH", (b"low", b"med").index(rez), 0))], path="",
+                     clear_exit=False, res_errno=None)
+        return _response(202, ACCEPTED)
 
     def _req_reset(self, args):
-        """P 7.2 reset: sentinel $0601 (the hook resets the ST, P 5.5), the relaunch at +3 s (P 5.4), RESET recorded
-        (busy and cwd cleared); no busy check"""
+        """reset: the RESET record (busy forced false, cwd, the previous cwd and the cd errno cleared), sentinel
+        $0601, the relaunch at now + 3 s (P 5.4); no busy check, no hook check (P 7.3.5)"""
         refused = self._gate(busy_check=False)
         if refused:
             return refused
-        self._run.update(busy=False, cwd="/", last_command="reset", last_path=None, last_started_at_ms=self._ms())
+        self._record("RESET")
+        self._run.update(busy=False, cwd="", cwd_prev="", cd_errno=None)
         self._out.append((SENTINEL, _long(SENT_ADV_RESET)))
         self._relaunch = self.clock() + RELAUNCH_RESET_S
-        return _response(202, {"ok": True, "accepted": True})
+        return _response(202, ACCEPTED)
+
+    def _meminfo_wait(self):
+        def answer():
+            snap = self._run["snapshot"]
+            if snap is None:                  # P 7.3.3: written in the handler; only a DONE_HELLO inside the wait
+                return _refusal(500, "no_snapshot", "no MEMINFO snapshot")
+            return _response(200, {"ok": True, **self._snapshot_body(snap)})
+        return self._wait(lambda: not self._run["pending"], answer, self._meminfo_expired, WAIT_MEMINFO_S)
+
+    def _meminfo_expired(self):
+        self._meminfo_done(dict(ZERO_SNAPSHOT))   # QUIRKS meminfo_timeout_zero_snapshot
+        return _refusal(504, "gateway_timeout", "no MEMINFO frame within 1 s")
 
     def _req_meminfo(self, args):
-        """P 5.2 MEMINFO: sentinel $0505; the answer waits up to 1 s for the $0586 frame"""
+        """MEMINFO: the submit, sentinel $0505; waits for meminfo pending to clear (1 s)"""
         refused = self._gate()
         if refused:
             return refused
-        self._submit("meminfo", None, SENT_MEMINFO, [])
-        return self._pending("meminfo", WAIT_MEMINFO_S)
-
-    def _req_adv(self, args):
-        return _response(200, {"ok": True, "active": self.active, "installed": self._run["adv_installed"],
-                               "hook_vector": self._run["hook_vector"]})
+        self._meminfo_submit(SENT_MEMINFO)
+        return self._meminfo_wait()
 
     def _req_adv_meminfo(self, args):
-        """P 5.5 MEMINFO from the hook: sentinel $0603, no busy check; waits up to 1 s for $0586"""
+        """P 7.3.5: no busy check and no hook check, yet a full MEMINFO submit (QUIRKS adv_meminfo_full_submit);
+        sentinel $0603; waits as meminfo does"""
         refused = self._gate(busy_check=False)
         if refused:
             return refused
-        self._out.append((SENTINEL, _long(SENT_ADV_MEMINFO)))
-        return self._pending("meminfo", WAIT_MEMINFO_S)
+        self._meminfo_submit(SENT_ADV_MEMINFO)
+        return self._meminfo_wait()
 
     def _vbl_hook(self):
         """P 5.5: adv/jump and adv/load are refused unless DONE_HELLO reported vector id 0 (VBL)"""
-        if self._run["hook_vector"] != "vbl":
-            return _refusal(409, "wrong_hook", f"the advanced hook is {self._run['hook_vector']}, not vbl")
+        if self._run["vector"] != 0:
+            return _refusal(409, "wrong_hook", f"the advanced hook is {self._adv_body()['hook_vector']}, not vbl")
         return None
 
     def _req_adv_jump(self, args):
-        """P 5.5 JUMP: slot 17 = the address, then sentinel $0604; 202"""
+        """JUMP: slot 17 = the address, the JUMP record (busy untouched), sentinel $0604; 202; no RAM range check"""
         refused = self._gate(busy_check=False) or self._vbl_hook()
         if refused:
             return refused
-        addr = _st_address(args.get("address"))
+        raw = self._scan(args, "address", 23)
+        if raw is None:
+            return _refusal(422, "unprocessable", "the JSON body needs an address string")
+        if isinstance(raw, dict):
+            return raw
+        addr = _st_address(raw)
         if addr is None:
-            return _refusal(400, "bad_request", f"address {args.get('address')!r}: a decimal or 0x number, even, at "
-                                                f"most $FFFFFF")
+            return _refusal(400, "bad_request", "address: decimal, 0x hex or 0 octal, even, at most $FFFFFF")
         self._out += [(slot(17), _long(addr)), (SENTINEL, _long(SENT_ADV_JUMP))]
-        return _response(202, {"ok": True, "accepted": True})
+        self._record("JUMP")
+        return _response(202, ACCEPTED)
 
     def _req_adv_load(self, args):
-        """P 5.5 / 7.2 adv/load: the bytes (size caps them) must lie in [membot, phystop) of the cached MEMINFO
-        snapshot, or of a fresh one ($0603) when there is none; then 8192-byte chunks at $FA6B00, each with slot 18 =
-        its target and slot 19 = its length and sentinel $0605, each waited for ($0681, up to 1 s)"""
+        """P 7.3.6 in its order: the gate and the hook, the body (411, 413), the query's address and size, the
+        snapshot (fetched only when none is stored or one is pending), the RAM range, then 8192-byte chunks at
+        $FA6B00 (slot 18 the target, slot 19 the length, sentinel $0605), each waited for (1 s); 200, then the LOAD
+        record"""
         refused = self._gate(busy_check=False) or self._vbl_hook()
         if refused:
             return refused
-        data = args.get("data")
-        if not isinstance(data, (bytes, bytearray)):
-            return _refusal(400, "bad_request", "adv/load needs the bytes to load as its body")
+        data = args.get("data") or b""
+        if not data:
+            return _refusal(411, "length_required", "adv/load needs a body")
         if len(data) > BODY_MAX:
             return _refusal(413, "payload_too_large", f"the body is {len(data)} bytes; at most {BODY_MAX}")
-        addr = _st_address(args.get("address"))
+        text = args.get("address")
+        raw = text.encode("utf-8", "surrogateescape") if isinstance(text, str) else b""
+        if not raw or len(raw) > 23:
+            return _refusal(400, "bad_request", "the query needs an address of at most 23 bytes")
+        addr = _st_address(raw)
         if addr is None:
-            return _refusal(400, "bad_request", f"address {args.get('address')!r}: a decimal or 0x number, even, at "
-                                                f"most $FFFFFF")
+            return _refusal(400, "bad_request", "address: decimal, 0x hex or 0 octal, even, at most $FFFFFF")
         size = args.get("size")
-        if size is not None:
-            size = int(size) if isinstance(size, str) and size.isdigit() else size
-            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-                return _refusal(400, "bad_request", f"size {args.get('size')!r} is not a byte count")
-        data = bytes(data[:size] if size is not None else data)
-        if not data:
-            return _refusal(400, "bad_request", "nothing to load: the body (or size) is empty")
-        job = {"address": addr, "data": data, "sent": 0}
-        if self._run["meminfo"] is not None:
-            refused = self._ram_check(job)
-            if refused:
-                return refused
-            self._out += self._chunk(job)
-            return self._pending("adv_load", WAIT_CHUNK_S, **job)
-        self._out.append((SENTINEL, _long(SENT_ADV_MEMINFO)))
-        return self._pending("adv_load", WAIT_MEMINFO_S, snapshot=True, **job)
+        count = len(data)
+        if isinstance(size, str) and size:
+            n = _c_number(size.encode("utf-8", "surrogateescape"))
+            if not n:
+                return _refusal(400, "bad_request", f"size {size!r} is not a byte count above 0")
+            count = min(n, count)
+        job = {"address": addr, "data": bytes(data[:count]), "sent": 0}
+        if self._run["pending"] or self._run["snapshot"] is None:
+            self._meminfo_submit(SENT_ADV_MEMINFO)
 
-    def _ram_check(self, job):
-        m = self._run["meminfo"]
-        if not m["membottom"] <= job["address"] or job["address"] + len(job["data"]) > m["phystop"]:
+            def fetched():
+                if self._run["snapshot"] is None:
+                    return _refusal(500, "no_snapshot", "no MEMINFO snapshot")
+                return self._adv_load_go(job)
+            return self._wait(lambda: not self._run["pending"], fetched, self._meminfo_expired, WAIT_MEMINFO_S)
+        return self._adv_load_go(job)
+
+    def _adv_load_go(self, job):
+        m = self._run["snapshot"]
+        end = job["address"] + len(job["data"])
+        if job["address"] < m["membottom"] or end > 0xFFFFFFFF or end > m["phystop"]:
             return _refusal(400, "ram_overflow", f"${job['address']:X}+{len(job['data'])} lies outside "
-                                                 f"[${m['membottom']:X}, ${m['phystop']:X})")
-        return None
+                                                 f"[${m['membottom']:X}, ${m['phystop']:X}]")
+        return self._adv_chunk(job)
 
-    def _chunk(self, job):
-        """the next chunk's writes (P 5.5); job["sent"] advanced past it"""
+    def _adv_chunk(self, job):
+        """the next chunk: the acknowledgement cleared, the writes, the wait; after the last one, 200 and the LOAD
+        record"""
+        if job["sent"] >= len(job["data"]):
+            self._record("LOAD")
+            return _response(200, {"ok": True, "loaded": True, "address": job["address"], "bytes": len(job["data"])})
         part = job["data"][job["sent"]:job["sent"] + ADV_CHUNK]
         target = job["address"] + job["sent"]
         job["sent"] += len(part)
-        return [(R_ADV_BUF, part), (slot(18), _long(target)), (slot(19), _long(len(part))),
-                (SENTINEL, _long(SENT_ADV_LOAD))]
+        self._run["chunk_ack"] = False
+        self._out += [(R_ADV_BUF, part), (slot(18), _long(target)), (slot(19), _long(len(part))),
+                      (SENTINEL, _long(SENT_ADV_LOAD))]
+        return self._wait(lambda: self._run["chunk_ack"], lambda: self._adv_chunk(job),
+                          lambda: _refusal(504, "gateway_timeout", "no $0681 within 1 s"), WAIT_CHUNK_S)
 
-    # frames from the runner (P 5.2, 5.5): each sets the sentinel back to 0 ahead of the acknowledgement (P 9 item 2)
-
-    def _done(self, **fields):
-        """P 5.3: a DONE clears busy and records the result and the time"""
-        self._run.update(busy=False, last_finished_at_ms=self._ms(), **fields)
-        return [(SENTINEL, _long(0))]
+    # frames from the runner (P 5.2, 5.5): each done record also sets the sentinel back to 0 ahead of the
+    # acknowledgement (P 5.2); none looks at what is in flight (QUIRKS done_clears_busy_unchecked)
 
     def _done_execute(self, c):
-        return self._done(last_exit_code=_signed(c.regs.get("d3", 0)))
+        self._done(exit=_signed(c.regs.get("d3", 0)))
+        return [(SENTINEL, _long(0))]
 
     def _done_exec(self, c):
-        return self._done(last_exit_code=_signed(c.regs.get("d3", 0)))
+        self._done(exit=_signed(c.regs.get("d3", 0)))
+        return [(SENTINEL, _long(0))]
 
     def _done_cd(self, c):
         r = _signed(c.regs.get("d3", 0))
-        if r:                                         # P 5.3: the cwd reverted on a non-zero result
-            self._run["cwd"] = self._run["cwd_before"]
-        return self._done(last_cd_errno=r)
+        if r:                                         # P 5.3: the cwd back to the saved one on a non-zero result
+            self._run["cwd"] = self._run["cwd_prev"]
+        self._done(cd_errno=r)
+        return [(SENTINEL, _long(0))]
 
     def _done_res(self, c):
-        return self._done(last_res_errno=_signed(c.regs.get("d3", 0)))
+        self._done(res_errno=_signed(c.regs.get("d3", 0)))
+        return [(SENTINEL, _long(0))]
 
     def _done_load(self, c):
-        r = _signed(c.regs.get("d3", 0))
-        if r > 0:
-            out = self._done(loaded_basepage=r)
-            self._resolve("load", _response(200, {"ok": True, "loaded": True, "basepage": r}))
-        else:
-            out = self._done(last_load_errno=r)
-            self._resolve("load", _refusal(422, "pexec_failed", f"Pexec(3) returned {r}", gemdos_errno=r))
-        return out
+        self._load_done(_signed(c.regs.get("d3", 0)))
+        return [(SENTINEL, _long(0))]
 
     def _done_unload(self, c):
-        r = _signed(c.regs.get("d3", 0))
-        if r == 0:
-            out = self._done(loaded_basepage=None)
-            self._resolve("unload", lambda w: _response(200, {"ok": True, "unloaded": True,
-                                                              "basepage": w["basepage"]}))
-        else:
-            out = self._done(last_load_errno=r)
-            self._resolve("unload", _refusal(422, "mfree_failed", f"Mfree returned {r}", gemdos_errno=r))
-        return out
+        self._unload_done(_signed(c.regs.get("d3", 0)))
+        return [(SENTINEL, _long(0))]
 
     def _done_hello(self, c):
-        """P 5.3: everything DONE_HELLO clears, then the hook as reported (bit 0 installed, bits 8-15 the vector id,
-        $FF when not installed), the relaunch ticker cancelled, the sentinel 0"""
+        """P 5.3: the session reset (the last command, its path, the exit code and the times kept), then the hook
+        as reported (bit 0 installed, bits 8-15 the vector id, $FF when not installed), the relaunch ticker
+        cancelled, the sentinel 0"""
         d3 = c.regs.get("d3", 0)
-        self._run.update(self._runner_clean())
+        keep = {k: self._run[k] for k in ("cmd", "path", "exit", "started", "finished")}
+        self._run = {**self._runner_clean(), **keep}
         installed = bool(d3 & 1)
-        self._run.update(adv_installed=installed,
-                         hook_vector=HOOK_NAMES.get(d3 >> 8 & 0xFF, "unknown") if installed else "unknown")
+        self._run.update(adv=installed, vector=(d3 >> 8 & 0xFF) if installed else 0xFF)
         self._relaunch = 0.0
         return [(SENTINEL, _long(0))]
 
     def _done_meminfo(self, c):
-        """$0586 (P 5.2 MEMINFO and P 5.5's hook alike): the 24-byte struct recorded as the snapshot"""
+        """$0586 (P 5.2 MEMINFO and P 5.5's hook alike): the 24-byte struct becomes the snapshot"""
         buf = self._buffer(c, 24)
         if len(buf) < 24:
             raise CartError(f"MEMINFO frame carries {len(buf)} bytes, not 24")
-        vals = struct.unpack(">IIIIIHH", buf)
-        snap = dict(zip(("membottom", "memtop", "phystop", "screenmem", "basepage", "bank0_kb", "bank1_kb"), vals))
-        snap["decoded"] = (snap["bank0_kb"], snap["bank1_kb"]) != (0, 0)
-        out = self._done(meminfo=snap)
-        self._resolve("meminfo", _response(200, {"ok": True, **snap}))
-        for t, w in list(self._waits.items()):        # an adv/load that waited for a snapshot goes on
-            if w["kind"] == "adv_load" and w.get("snapshot"):
-                refused = self._ram_check(w)
-                if refused:
-                    self._results[t] = refused
-                    del self._waits[t]
-                    continue
-                w.update(snapshot=False, deadline=self.clock() + WAIT_CHUNK_S)
-                out = self._chunk(w)
-        return out
+        self._meminfo_done(dict(zip(SNAPSHOT_FIELDS, struct.unpack(">IIIIIHH", buf))))
+        return [(SENTINEL, _long(0))]
 
     def _adv_jump_done(self, c):
         return [(SENTINEL, _long(0))]
 
     def _adv_chunk_done(self, c):
-        """$0681: the chunk is in; the next one goes out (instead of sentinel 0), or the load is answered"""
-        for t, w in list(self._waits.items()):
-            if w["kind"] == "adv_load" and not w.get("snapshot"):
-                if w["sent"] < len(w["data"]):
-                    w["deadline"] = self.clock() + WAIT_CHUNK_S
-                    return self._chunk(w)
-                self._results[t] = _response(200, {"ok": True, "loaded": True, "address": w["address"],
-                                                   "bytes": len(w["data"])})
-                del self._waits[t]
+        self._run["chunk_ack"] = True
         return [(SENTINEL, _long(0))]
-
-    def _expire(self, now):
-        for t, w in list(self._waits.items()):
-            if now >= w["deadline"]:
-                self._results[t] = _refusal(504, "timeout", f"no answer from the ST for {w['kind']} in time")
-                del self._waits[t]
 
     def _ack(self, token):
         s = token & 0xFFFFFFFF
@@ -1312,15 +1524,16 @@ class Cartridge:
         return [(SEED_CELL, _long(n)), (TOKEN_CELL, _long(s))]
 
     def poll(self, now):
-        """What the RP does on its own (P 9): first the writes runner_post left for the ST; the countdown, redrawn once
-        a second, at 0 the same as U (items 4, 5); the relaunch ticker (item 6, P 5.4: sentinel 5 once its time has
-        passed, then again every 500 ms while the runner is active); the 504 of a runner request whose wait is over."""
+        """What the RP does on its own (P 9): the end of a runner handler whose wait is over (P 7.3.4); the writes
+        the runner's handlers left for the ST; the countdown, redrawn once a second, at 0 the same as U (items 4, 5);
+        the relaunch ticker (item 6, P 5.4: sentinel 5 once its time has passed, then again every 500 ms while the
+        runner is active)."""
+        self._check_wait(now)
         writes, self._out = self._out, []
         writes += self._countdown(now)
         if self.active and self._relaunch and now >= self._relaunch:
             writes.append((SENTINEL, _long(SENT_START_RUNNER)))
             self._relaunch = now + RELAUNCH_EVERY_S
-        self._expire(now)
         return writes
 
     def _countdown(self, now):

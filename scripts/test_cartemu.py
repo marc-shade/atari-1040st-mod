@@ -637,8 +637,9 @@ def meminfo_struct(membot=0x0A000, memtop=0xF4000, phystop=0x100000, screen=0xF8
 
 
 class RunnerTests(unittest.TestCase):
-    """P 5 and 7.2: the runner requests (runner_post), the frames that answer them, the state (runner_state), the
-    relaunch ticker (P 5.4), the advanced hook (P 5.5) and the debug window that is not emulated (P 6)"""
+    """P 5 and 7.3: the runner requests (runner_post), the frames that answer them, the state records of P 5.3 and its
+    rendering (P 7.3.1), the waits (P 7.3.4), the relaunch ticker (P 5.4), the advanced hook (P 5.5, 7.3.5, 7.3.6) and
+    the debug window that is not emulated (P 6)"""
 
     def setUp(self):
         self.now = 1000.0
@@ -650,11 +651,15 @@ class RunnerTests(unittest.TestCase):
         rom, info = synthetic()
         self.cart = cartemu.Cartridge(rom, info, self.card, clock=lambda: self.now)
 
+    def ms(self):
+        return int((self.now - 1000.0) * 1000)
+
     def runner(self, hook=0):
         """HELLO, U, then the runner's DONE_HELLO (P 5.1 step 3.4): installed, vector id hook (0 VBL, 1 etv_timer)"""
         self.cart.command(hello())
         self.assertEqual(sentinel_writes(self.cart.command(key(ord("u"), 0x16))), [5])
         self.answer(frame(DONE_HELLO, 1 | hook << 8))
+        self.now += 1.0                                                # times in ms are non-zero from here
 
     def answer(self, c):
         """the writes ahead of the acknowledgement, which is checked: the seed, then the token, last (P 2.4)"""
@@ -668,196 +673,253 @@ class RunnerTests(unittest.TestCase):
         r = self.cart.runner_post(request, **args)
         return r, self.cart.poll(self.now)
 
+    def result(self, r):
+        return self.cart.runner_result(r["ticket"])
+
+    def state(self, *keys):
+        st = self.cart.runner_state()
+        return tuple(st[k] for k in keys) if keys else st
+
     def assert_done_resets_sentinel(self, writes):
         """P 5.2: the RP sets the sentinel back to 0 before it acknowledges"""
         self.assertEqual(sentinel_writes(writes), [0])
 
+    def assert_refused(self, r, w, status, code, what=None):
+        self.assertEqual((r["status"], r["body"]["ok"], r["body"]["code"], w), (status, False, code, []), what)
+
     def test_load_then_exec_reports_exit_code(self):
         self.runner()
-        r, w = self.post("load", path="/TOOLS/NOP0.TOS")
+        r, w = self.post("load", path="/tools/nop0.tos")
         self.assertTrue(r["pending"])
-        self.assertEqual(at(w, RUN_PATH), [b"\\TOOLS\\NOP0.TOS".ljust(128, b"\0")])   # written as given, / as \
+        self.assertEqual(at(w, RUN_PATH), [b"\\tools\\nop0.tos".ljust(128, b"\0")])   # P 7.3.2: as typed, / as \
         self.assertEqual(at(w, RUN_CMDLINE), [bytes(128)])                            # length byte 0
         self.assertEqual(sentinel_writes(w), [S_LOAD])
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["last_command"], st["last_path"]), (True, "load", "/TOOLS/NOP0.TOS"))
-        self.assertIsNone(self.cart.runner_result(r["ticket"]))                      # still waiting
+        self.assertEqual(self.state("busy", "last_command", "last_path", "last_started_at_ms", "last_finished_at_ms"),
+                         (True, "PEXEC_LOAD", "/TOOLS/NOP0.TOS", 1000, None))         # P 5.3 submit, P 7.3.1
+        self.assertIsNone(self.result(r))                                             # still waiting
+        self.now += 0.25
         self.assert_done_resets_sentinel(self.answer(frame(DONE_LOAD, 0x7A000)))
-        self.assertEqual(self.cart.runner_result(r["ticket"]),
+        self.assertEqual(self.result(r),
                          {"status": 200, "body": {"ok": True, "loaded": True, "basepage": 0x7A000}, "headers": {}})
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["loaded_basepage"]), (False, 0x7A000))
+        self.assertEqual(self.state("busy", "loaded_basepage", "last_finished_at_ms"), (False, 0x7A000, 1250))
         r, w = self.post("exec")
-        self.assertEqual(r["status"], 202)
+        self.assertEqual((r["status"], r["body"]), (202, {"ok": True, "accepted": True}))
         self.assertEqual(at(w, RUN_BASEPAGE), [struct.pack(">I", 0x7A000)])
         self.assertEqual(sentinel_writes(w), [S_EXEC])
-        self.assertTrue(self.cart.runner_state()["busy"])
+        self.assertEqual(self.state("busy", "last_command", "last_path", "last_exit_code"),
+                         (True, "PEXEC_EXEC", "/TOOLS/NOP0.TOS", None))   # P 5.3: path left, exit code cleared
         self.assert_done_resets_sentinel(self.answer(frame(DONE_EXEC, 7)))
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["last_exit_code"], st["last_command"]), (False, 7, "exec"))
-        self.assertEqual(st["loaded_basepage"], 0x7A000)              # P 5.3: only DONE_UNLOAD with 0 clears it
+        self.assertEqual(self.state("busy", "last_exit_code", "loaded_basepage"), (False, 7, 0x7A000))
         self.post("exec")
         self.answer(frame(DONE_EXEC, -32))
-        self.assertEqual(self.cart.runner_state()["last_exit_code"], -32)  # a signed 32-bit exit code
+        self.assertEqual(self.state("last_exit_code"), (-32,))                       # a signed 32-bit exit code
 
-    def test_load_failures(self):
+    def test_load_failures_and_the_load_wait_expiry(self):
         self.runner()
         r, _ = self.post("load", path="/TOOLS/NOP0.TOS")
         self.answer(frame(DONE_LOAD, -33))
-        self.assertEqual(self.cart.runner_result(r["ticket"])["status"], 422)
-        body = self.cart.runner_result(r["ticket"]) or {}
-        self.assertEqual(body, {}, "a result is handed over once")
-        st = self.cart.runner_state()
-        self.assertEqual((st["last_load_errno"], st["loaded_basepage"], st["busy"]), (-33, None, False))
+        res = self.result(r)
+        self.assertEqual((res["status"], res["body"]["code"], res["body"]["gemdos_errno"]), (422, "pexec_failed", -33))
+        self.assertIsNone(self.result(r), "a result is handed over once")
+        self.assertEqual(self.state("last_load_errno", "loaded_basepage", "busy"), (-33, None, False))
         r, _ = self.post("load", path="/TOOLS/NOP0.TOS")
-        self.now += 10.5                                               # P 7.2: load waits up to 10 s
-        self.cart.poll(self.now)
-        self.assertEqual(self.cart.runner_result(r["ticket"])["status"], 504)
-        self.answer(frame(DONE_LOAD, 0x7A000))                         # late: the state still takes it
+        self.answer(frame(DONE_LOAD, 0))                               # P 5.3: a d3 of 0 is stored as errno 0
+        self.assertEqual(self.result(r)["body"]["gemdos_errno"], 0)
         r, _ = self.post("load", path="/TOOLS/NOP0.TOS")
-        self.assertEqual((r["status"], r["body"]["code"]), (409, "program_already_loaded"))
-
-    def test_load_failure_answer_carries_the_gemdos_errno(self):
-        self.runner()
-        r, _ = self.post("load", path="/TOOLS/NOP0.TOS")
-        self.answer(frame(DONE_LOAD, -39))
-        res = self.cart.runner_result(r["ticket"])
-        self.assertEqual((res["status"], res["body"]["ok"], res["body"]["code"], res["body"]["gemdos_errno"]),
-                         (422, False, "pexec_failed", -39))
+        self.now += 10.5                                               # P 7.3.4: load waits up to 10 s
+        w = self.cart.poll(self.now)
+        self.assert_refused(self.result(r), [], 504, "gateway_timeout")
+        self.assertEqual(sentinel_writes(w), [], "an expiry leaves the sentinel as the handler set it")
+        self.assertEqual(self.state("busy", "loaded_basepage", "last_load_errno", "last_finished_at_ms"),
+                         (False, None, 0, self.ms()))                  # P 5.3: the made-up LOAD done with 0
+        self.answer(frame(DONE_LOAD, 0x7A000))                         # late: stored all the same
+        r, w = self.post("load", path="/TOOLS/NOP0.TOS")
+        self.assert_refused(r, w, 409, "program_already_loaded")
 
     def test_unload(self):
         self.runner()
-        r, _ = self.post("unload")
-        self.assertEqual((r["status"], r["body"]["code"]), (409, "no_program_loaded"))
-        r, _ = self.post("exec")
-        self.assertEqual((r["status"], r["body"]["code"]), (409, "no_program_loaded"))
+        for req in ("unload", "exec"):
+            r, w = self.post(req)
+            self.assert_refused(r, w, 409, "no_program_loaded", req)
         self.post("load", path="/TOOLS/NOP0.TOS")
         self.answer(frame(DONE_LOAD, 0x7A000))
         r, w = self.post("unload")
         self.assertEqual(at(w, RUN_BASEPAGE), [struct.pack(">I", 0x7A000)])
         self.assertEqual(sentinel_writes(w), [S_UNLOAD])
+        self.assertEqual(self.state("last_command", "last_path"), ("PEXEC_UNLOAD", "/TOOLS/NOP0.TOS"))
         self.assert_done_resets_sentinel(self.answer(frame(DONE_UNLOAD, -40)))
-        res = self.cart.runner_result(r["ticket"])
+        res = self.result(r)
         self.assertEqual((res["status"], res["body"]["code"], res["body"]["gemdos_errno"]), (422, "mfree_failed", -40))
-        self.assertEqual(self.cart.runner_state()["loaded_basepage"], 0x7A000)
+        self.assertEqual(self.state("loaded_basepage", "last_load_errno"), (0x7A000, -40))
         r, _ = self.post("unload")
         self.answer(frame(DONE_UNLOAD, 0))
-        self.assertEqual(self.cart.runner_result(r["ticket"]),
+        self.assertEqual(self.result(r),
                          {"status": 200, "body": {"ok": True, "unloaded": True, "basepage": 0x7A000}, "headers": {}})
-        self.assertIsNone(self.cart.runner_state()["loaded_basepage"])
+        self.assertEqual(self.state("loaded_basepage", "last_load_errno"), (None, None))
+        self.post("load", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_LOAD, 0x7B000))
+        r, _ = self.post("unload")
+        self.now += 5.5                                                # P 7.3.4: unload waits up to 5 s
+        self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [])
+        self.assert_refused(self.result(r), [], 504, "gateway_timeout")
+        self.assertEqual(self.state("busy", "loaded_basepage", "last_load_errno"), (False, 0x7B000, -1))
 
     def test_run_posts_the_run_request(self):
         self.runner()
+        self.post("res", rez="low")
+        self.answer(frame(DONE_RES, 0))
         r, w = self.post("run", path="/TOOLS/NOP0.TOS", cmdline="A B")
         self.assertEqual((r["status"], r["body"]), (202, {"ok": True, "accepted": True}))
         self.assertEqual(at(w, RUN_PATH), [b"\\TOOLS\\NOP0.TOS".ljust(128, b"\0")])
         self.assertEqual(at(w, RUN_CMDLINE), [b"\x03A B".ljust(128, b"\0")])   # TOS form: the length byte first
         self.assertEqual(sentinel_writes(w), [S_EXECUTE])
-        self.assertLess(w.index((0xFA2800, struct.pack(">I", S_EXECUTE))), len(w))
         self.assertEqual(w[-1][0], 0xFA2800, "the cells first, the sentinel last")
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["last_command"], st["last_path"]), (True, "run", "/TOOLS/NOP0.TOS"))
+        self.assertEqual(self.state("busy", "last_command", "last_path", "last_exit_code", "last_res_errno"),
+                         (True, "EXECUTE", "/TOOLS/NOP0.TOS", None, 0))
         self.assert_done_resets_sentinel(self.answer(frame(DONE_EXECUTE, -32)))
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["last_exit_code"]), (False, -32))
-        self.assertIsNotNone(st["last_finished_at_ms"])
+        self.assertEqual(self.state("busy", "last_exit_code"), (False, -32))
+        self.assertIsNotNone(self.state("last_finished_at_ms")[0])
 
     def test_run_checks_the_path_against_the_card(self):
+        """P 7.3.2 and 7.3.3: the scanner's limits (422), the join to the cwd, the normalisation, the card"""
+        os.makedirs(os.path.join(self.card, "D" * 60))
+        with open(os.path.join(self.card, "D" * 60, "F" * 65), "wb") as f:
+            f.write(b"\x60\x1a" + bytes(34))
         self.runner()
         for args, want in (({"path": "/TOOLS/NONE.TOS"}, (404, "not_found")),
                            ({"path": "/TOOLS"}, (404, "is_directory")),
-                           ({"path": "/" + "A" * 127}, (400, "name_too_long")),
-                           ({"path": "/../outside.tos"}, (400, "bad_path")),
-                           ({"path": "C:\\X.TOS"}, (400, "bad_path")),
-                           ({"path": "/TOOLS/NOP0.TOS", "cmdline": "x" * 128}, (400, "bad_request")),
+                           ({"path": "/"}, (400, "bad_path")),
+                           ({"path": ""}, (400, "bad_path")),                  # the cwd itself: "/" here
+                           ({"path": "C:\\X.TOS"}, (404, "not_found")),         # no drive letters: a name like any
+                           ({"path": "/" + "A" * 127}, (422, "bad_json")),      # 128 bytes: the scanner's buffer
+                           ({"path": "A" * 127}, (400, "name_too_long")),       # joined to "/": 128 + terminator
+                           ({"path": "/../X.TOS"}, (400, "bad_path")),
+                           ({"path": "/TOOLS/%zz"}, (400, "bad_path")),
+                           ({"path": "/TOOLS/%00"}, (400, "bad_path")),
+                           ({"path": "/TOOLS/\x01"}, (400, "bad_path")),
+                           ({"path": "/TOOLS/\u00e9"}, (400, "bad_path")),
+                           ({"path": "/TOOLS/NOP0.TOS", "cmdline": "x" * 128}, (422, "bad_json")),
                            ({}, (422, "unprocessable")),
                            ({"path": 5}, (422, "unprocessable"))):
             r, w = self.post("run", **args)
-            self.assertEqual((r["status"], r["body"]["ok"], r["body"]["code"]), (want[0], False, want[1]), args)
-            self.assertEqual(w, [], args)
-        self.assertFalse(self.cart.runner_state()["busy"])
-        r, w = self.post("run", path="/TOOLS/NOP0.TOS", cmdline="x" * 127)
-        self.assertEqual(r["status"], 202)
+            self.assert_refused(r, w, *want, args)
+        self.assertEqual(self.state("busy", "last_command"), (False, None))
+        for args, st_path, norm in (({"path": "/TOOLS/NOP0.TOS", "cmdline": "x" * 127}, b"\\TOOLS\\NOP0.TOS",
+                                     "/TOOLS/NOP0.TOS"),
+                                    ({"path": "/tools//./NOP0%2ETOS"}, b"\\tools\\\\.\\NOP0%2ETOS", "/TOOLS/NOP0.TOS"),
+                                    ({"path": "/" + "D" * 60 + "/" + "f" * 65},          # 127 bytes: cut to 126
+                                     (b"\\" + b"D" * 60 + b"\\" + b"f" * 65)[:126], "/" + "D" * 60 + "/" + "F" * 65)):
+            r, w = self.post("run", **args)
+            self.assertEqual(r["status"], 202, args)
+            self.assertEqual(at(w, RUN_PATH), [st_path.ljust(128, b"\0")], args)
+            self.assertEqual(self.state("last_path"), (norm,), args)
+            if "cmdline" in args:
+                self.assertEqual(at(w, RUN_CMDLINE), [b"\x7f" + b"x" * 127])
+            self.answer(frame(DONE_EXECUTE, 0))
 
     def test_cd_then_relative_run(self):
         self.runner()
-        r, w = self.post("cd", path="/TOOLS")
+        self.assertEqual(self.state("cwd"), ("",))                    # P 7.3.1: never set, the empty string
+        self.post("run", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_EXECUTE, 3))
+        r, w = self.post("cd", path="/tools")
         self.assertEqual(r["status"], 202)
-        self.assertEqual(at(w, RUN_PATH), [b"\\TOOLS".ljust(128, b"\0")])
+        self.assertEqual(at(w, RUN_PATH), [b"\\tools".ljust(128, b"\0")])
         self.assertEqual(sentinel_writes(w), [S_CD])
-        self.assertEqual(self.cart.runner_state()["cwd"], "/TOOLS")      # P 7.2: updated at once
+        self.assertEqual(self.state("cwd", "last_command", "last_path", "last_exit_code", "last_cd_errno"),
+                         ("/TOOLS", "CD", "/TOOLS", 3, None))           # at once; the exit code left as it was
         self.assert_done_resets_sentinel(self.answer(frame(DONE_CD, 0)))
-        self.assertEqual(self.cart.runner_state()["last_cd_errno"], 0)
-        r, w = self.post("run", path="NOP0.TOS")                       # checked against the cwd, written as given
+        self.assertEqual(self.state("last_cd_errno"), (0,))
+        r, w = self.post("run", path="nop0.tos")                       # checked against the cwd, written as given
         self.assertEqual(r["status"], 202)
-        self.assertEqual(at(w, RUN_PATH), [b"NOP0.TOS".ljust(128, b"\0")])
+        self.assertEqual(at(w, RUN_PATH), [b"nop0.tos".ljust(128, b"\0")])
+        self.assertEqual(self.state("last_path"), ("/TOOLS/NOP0.TOS",))
         self.answer(frame(DONE_EXECUTE, 0))
-        r, _ = self.post("cd", path="/NONE")
-        self.assertEqual((r["status"], r["body"]["code"]), (404, "not_found"))
+        for args, want in (({"path": "/NONE"}, (404, "not_found")),
+                           ({"path": "/TOOLS/NOP0.TOS"}, (400, "bad_path")),   # P 7.3.3: a file is not a folder
+                           ({"path": "A" * 121}, (400, "name_too_long"))):     # "/TOOLS/" + 121 + NUL: 129
+            r, w = self.post("cd", **args)
+            self.assert_refused(r, w, *want, args)
         self.post("cd", path="/")
-        self.assertEqual(self.cart.runner_state()["cwd"], "/")
+        self.assertEqual(self.state("cwd"), ("/",))
         self.answer(frame(DONE_CD, -34))                               # P 5.3: reverted on a non-zero result
-        st = self.cart.runner_state()
-        self.assertEqual((st["cwd"], st["last_cd_errno"]), ("/TOOLS", -34))
+        self.assertEqual(self.state("cwd", "last_cd_errno"), ("/TOOLS", -34))
 
     def test_res(self):
         self.runner()
+        self.post("run", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_EXECUTE, 3))
         r, w = self.post("res", rez="med")
         self.assertEqual(r["status"], 202)
         self.assertEqual(at(w, RUN_REZ), [struct.pack(">HH", 1, 0)])
         self.assertEqual(sentinel_writes(w), [S_RES])
+        self.assertEqual(self.state("last_command", "last_path", "last_exit_code"), ("RES", None, 3))
         self.assert_done_resets_sentinel(self.answer(frame(DONE_RES, -1)))
-        self.assertEqual(self.cart.runner_state()["last_res_errno"], -1)
-        r, _ = self.post("res", rez="low")
+        self.assertEqual(self.state("last_res_errno"), (-1,))
+        self.post("res", rez="low")
         self.answer(frame(DONE_RES, 0))
-        r, w = self.post("res", rez="high")
-        self.assertEqual((r["status"], r["body"]["code"], w), (400, "bad_request", []))
-        r, w = self.post("res")
-        self.assertEqual((r["status"], r["body"]["code"], w), (422, "unprocessable", []))
+        for args, want in (({"rez": "high"}, (400, "bad_request")), ({"rez": "lowlowlo"}, (422, "bad_json")),
+                           ({}, (422, "unprocessable"))):
+            r, w = self.post("res", **args)
+            self.assert_refused(r, w, *want, args)
 
     def test_meminfo_roundtrip(self):
         self.runner()
+        self.post("run", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_EXECUTE, 0))
         r, w = self.post("meminfo")
         self.assertTrue(r["pending"])
         self.assertEqual(sentinel_writes(w), [S_MEMINFO])
-        self.assertTrue(self.cart.runner_state()["busy"])
+        self.assertEqual(self.state("busy", "last_command", "last_path"), (True, "MEMINFO", None))
         self.assert_done_resets_sentinel(self.answer(frame(DONE_MEMINFO, buf=meminfo_struct())))
-        self.assertEqual(self.cart.runner_result(r["ticket"]),
+        self.assertEqual(self.result(r),
                          {"status": 200, "headers": {},
                           "body": {"ok": True, "membottom": 0x0A000, "memtop": 0xF4000, "phystop": 0x100000,
                                    "screenmem": 0xF8000, "basepage": 0x9F00, "bank0_kb": 512, "bank1_kb": 512,
                                    "decoded": True}})
-        st = self.cart.runner_state()
-        self.assertFalse(st["busy"])
-        self.assertEqual(st["meminfo"]["phystop"], 0x100000)
+        self.assertEqual(self.state("busy")[0], False)
+        self.assertEqual(self.state("meminfo")[0]["phystop"], 0x100000)
         r, _ = self.post("meminfo")
-        self.now += 1.1                                                # P 7.2: waits up to 1 s
-        self.cart.poll(self.now)
-        self.assertEqual(self.cart.runner_result(r["ticket"])["status"], 504)
+        self.now += 1.1                                                # P 7.3.4: waits up to 1 s
+        self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [])
+        self.assert_refused(self.result(r), [], 504, "gateway_timeout")
+        self.assertEqual(self.state("busy", "meminfo"),                # P 5.3: an all-zero struct, counted as present
+                         (False, {"membottom": 0, "memtop": 0, "phystop": 0, "screenmem": 0, "basepage": 0,
+                                  "bank0_kb": 0, "bank1_kb": 0, "decoded": False}))
+        r, w = self.post("adv/meminfo")                                # P 7.3.5: a full MEMINFO submit, sentinel $0603
+        self.assertEqual(sentinel_writes(w), [S_ADV_MEMINFO])
+        self.assertEqual(self.state("busy", "last_command"), (True, "MEMINFO"))
         self.answer(frame(DONE_MEMINFO, buf=meminfo_struct(b0=0, b1=0)))
-        r, _ = self.post("adv/meminfo")                                # P 5.5: sentinel $0603, no busy check
-        self.answer(frame(DONE_MEMINFO, buf=meminfo_struct(b0=0, b1=0)))
-        self.assertFalse(self.cart.runner_result(r["ticket"])["body"]["decoded"])
+        self.assertFalse(self.result(r)["body"]["decoded"])
+        self.assertEqual(self.state("busy"), (False,))
 
     def test_hello_resets_session(self):
-        """Review focus (a): a HELLO mid-session (the ST reset, or Hatari restarted) closes the GEMDRIVE handles, and
-        the runner goes back to the state P 5.3 gives: GEMDRIVE HELLO with the runner active clears busy and cwd and
-        arms the relaunch at +200 ms; the runner's DONE_HELLO then clears the rest and cancels the ticker"""
+        """Review focus (a): a HELLO mid-session (the ST reset, or Hatari restarted) closes the GEMDRIVE handles; with
+        the runner active it clears busy, cwd and the cd errno and arms the relaunch at +200 ms (P 5.3, 5.4); the
+        runner's DONE_HELLO then clears the rest of the session and cancels the ticker, and leaves the last command,
+        its path, the exit code and the times"""
         self.runner()
         gem = cartemu.Command("gemdrive-ram", True, 0x043D, 18, {"d0": 0x43D, "d3": 0}, b"D:\\TOOLS\\NOP0.TOS\0",
                               next(RUN_TOKENS))
         handle = struct.unpack(">i", at(self.answer(gem), 0xFA2B94)[0])[0]
         self.assertEqual(handle, 64)
-        self.post("load", path="/TOOLS/NOP0.TOS")
+        self.post("cd", path="/TOOLS")
+        self.answer(frame(DONE_CD, 0))
+        self.post("res", rez="low")
+        self.answer(frame(DONE_RES, -1))
+        self.post("load", path="NOP0.TOS")
         self.answer(frame(DONE_LOAD, 0x7A000))
+        self.post("exec")
+        self.answer(frame(DONE_EXEC, 9))
         self.post("meminfo")
         self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
-        self.post("cd", path="/TOOLS")
-        self.assertEqual(self.cart.runner_state()["busy"], True)
+        self.post("cd", path="/")
+        self.assertEqual(self.state("busy"), (True,))
+        before = self.state("last_command", "last_path", "last_exit_code", "last_started_at_ms")
         self.assertEqual(sentinel_writes(self.answer(hello(token=0x31313131))), [])
-        st = self.cart.runner_state()
-        self.assertEqual((st["active"], st["busy"], st["cwd"]), (True, False, "/"))
-        self.assertEqual(st["loaded_basepage"], 0x7A000, "P 5.3: GEMDRIVE HELLO clears busy and cwd only")
+        self.assertEqual(self.state("active", "busy", "cwd", "last_cd_errno", "last_res_errno", "loaded_basepage"),
+                         (True, False, "", None, -1, 0x7A000), "P 5.3: GEMDRIVE HELLO leaves res errno and basepage")
+        self.assertIsNotNone(self.state("meminfo")[0])
         close = cartemu.Command("gemdrive-ram", False, 0x043E, 2, {"d0": 0x43E, "d3": handle}, None, next(RUN_TOKENS))
         self.assertEqual(at(self.answer(close), 0xFA2B98), [struct.pack(">i", -37)], "the handle was closed")
         self.now += 0.1
@@ -869,20 +931,82 @@ class RunnerTests(unittest.TestCase):
         self.now += 0.25                                               # re-armed for 500 ms later
         self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [5])
         self.assert_done_resets_sentinel(self.answer(frame(DONE_HELLO, 1)))
-        st = self.cart.runner_state()
-        self.assertEqual({k: st[k] for k in ("busy", "cwd", "last_cd_errno", "last_res_errno", "loaded_basepage",
-                                             "last_load_errno", "meminfo", "adv_installed", "hook_vector")},
-                         {"busy": False, "cwd": "/", "last_cd_errno": None, "last_res_errno": None,
-                          "loaded_basepage": None, "last_load_errno": None, "meminfo": None, "adv_installed": True,
-                          "hook_vector": "vbl"})
+        self.assertEqual(self.state("busy", "cwd", "last_cd_errno", "last_res_errno", "loaded_basepage",
+                                    "last_load_errno", "meminfo", "adv_installed", "hook_vector"),
+                         (False, "", None, None, None, None, None, True, "vbl"))
+        self.assertEqual(self.state("last_command", "last_path", "last_exit_code", "last_started_at_ms"), before)
         self.now += 5
         self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [], "DONE_HELLO cancelled the ticker")
+
+    def test_a_wait_across_an_st_reset_is_never_answered_by_the_next_session(self):
+        """Review finding 1. The load and unload waits poll busy and the meminfo wait polls meminfo pending (P 7.3.4);
+        a GEMDRIVE HELLO with the runner active clears busy (P 5.3), so the reset itself ends a load or unload wait:
+        load answers 200 with basepage 0 (the LOAD submit cleared the load errno), unload 200 with the basepage it
+        remembered. A meminfo wait is not ended by the GEMDRIVE HELLO and expires (504, the zero snapshot). A request
+        posted after the reset gets its own frame's answer; the earlier one is never rewritten."""
+        self.runner()
+        first, _ = self.post("load", path="/TOOLS/NOP0.TOS")
+        self.answer(hello(token=0x41414141))
+        self.assertEqual(self.result(first),
+                         {"status": 200, "body": {"ok": True, "loaded": True, "basepage": 0}, "headers": {}})
+        self.answer(frame(DONE_HELLO, 1))
+        second, _ = self.post("load", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_LOAD, 0x7A000))
+        self.assertEqual(self.result(second)["body"]["basepage"], 0x7A000)
+        self.assertIsNone(self.result(first))
+        r, _ = self.post("unload")
+        self.answer(hello(token=0x42424242))
+        self.assertEqual(self.result(r)["body"], {"ok": True, "unloaded": True, "basepage": 0x7A000})
+        self.answer(frame(DONE_UNLOAD, 0))                             # a late frame: state only, nobody answered
+        self.answer(frame(DONE_HELLO, 1))
+        r, _ = self.post("meminfo")
+        self.answer(hello(token=0x43434343))
+        self.assertIsNone(self.result(r))
+        self.now += 1.1
+        self.cart.poll(self.now)
+        self.assertEqual(self.result(r)["body"]["code"], "gateway_timeout")
+        self.answer(frame(DONE_HELLO, 1))
+        self.assertIsNone(self.state("meminfo")[0], "DONE_HELLO clears the snapshot")
+        r, _ = self.post("meminfo")                                    # DONE_HELLO inside the 1 s: no snapshot left
+        self.answer(frame(DONE_HELLO, 1))
+        self.assert_refused(self.result(r), [], 500, "no_snapshot")
+
+    def test_one_handler_at_a_time_requests_queue_behind_a_wait(self):
+        """P 7.3.4: nothing else runs in the RP's HTTP server while a handler waits, so a request posted meanwhile is
+        served once the wait is over, in order; one frame never answers two requests"""
+        self.runner()
+        r1, w = self.post("load", path="/TOOLS/NOP0.TOS")
+        r2, w2 = self.post("load", path="/TOOLS/NOP0.TOS")
+        r3, w3 = self.post("state")
+        self.assertEqual((r2["pending"], r3["pending"], w2, w3), (True, True, [], []))
+        self.assertEqual(len({r1["ticket"], r2["ticket"], r3["ticket"]}), 3)
+        self.answer(frame(DONE_LOAD, 0x7A000))
+        self.assertEqual(self.result(r1)["body"]["basepage"], 0x7A000)
+        self.assert_refused(self.result(r2), [], 409, "program_already_loaded")
+        st = self.result(r3)
+        self.assertEqual((st["status"], st["body"]["busy"], st["body"]["loaded_basepage"]), (200, False, 0x7A000))
+        r4, _ = self.post("adv/meminfo")
+        r5, w5 = self.post("exec")
+        self.assertEqual(w5, [])
+        self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
+        self.assertEqual(self.result(r4)["status"], 200)
+        self.assertEqual(self.result(r5)["status"], 202)
+        self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [S_EXEC], "the queued exec went out after it")
+
+    def test_any_frame_that_clears_busy_ends_a_load_wait(self):
+        """QUIRKS wait_ends_on_any_busy_clear (P 7.3.4): a $0586 arriving during a load ends the load wait, which
+        answers 200 with basepage 0; the done record leaves last_command as it was (P 5.3)"""
+        self.runner()
+        r, _ = self.post("load", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
+        self.assertEqual(self.result(r)["body"], {"ok": True, "loaded": True, "basepage": 0})
+        self.assertEqual(self.state("busy", "last_command"), (False, "PEXEC_LOAD"))
 
     def test_hello_before_the_runner_does_not_arm_the_ticker(self):
         self.cart.command(hello())
         self.now += 5
         self.assertEqual(self.cart.poll(self.now), [])
-        self.assertEqual(self.cart.runner_state()["active"], False)
+        self.assertEqual(self.state("active"), (False,))
 
     def test_inactive_runner_refuses(self):
         self.cart.command(hello())
@@ -891,33 +1015,42 @@ class RunnerTests(unittest.TestCase):
                           ("reset", {}), ("adv/meminfo", {}), ("adv/jump", {"address": "0x1000"}),
                           ("adv/load", {"address": "0x1000", "data": b"ab"})):
             r, w = self.post(req, **args)
-            self.assertEqual((r["status"], r["body"]["code"], w), (409, "runner_inactive", []), req)
+            self.assert_refused(r, w, 409, "runner_inactive", req)
         r, _ = self.post("state")
-        self.assertEqual((r["status"], r["body"]["active"], r["body"]["busy"]), (200, False, False))
+        self.assertEqual((r["status"], r["body"]["active"], r["body"]["busy"], r["body"]["cwd"]), (200, False, False, ""))
+        r, _ = self.post("adv")
+        self.assertEqual(r["body"], {"ok": True, "active": False, "installed": False, "hook_vector": "unknown"})
 
-    def test_state_body_names_the_fields_of_section_7_2(self):
+    def test_state_body_follows_section_7_3_1(self):
         self.runner()
         r, _ = self.post("state")
         self.assertEqual(r["status"], 200)
         self.assertEqual(list(r["body"]), ["ok", "active", "busy", "cwd", "last_command", "last_path",
                                            "last_exit_code", "last_cd_errno", "last_res_errno", "loaded_basepage",
                                            "last_load_errno", "last_started_at_ms", "last_finished_at_ms"])
+        self.assertEqual(r["body"]["cwd"], "")
         self.assertEqual([k for k, v in r["body"].items() if v is None],
                          ["last_command", "last_path", "last_exit_code", "last_cd_errno", "last_res_errno",
                           "loaded_basepage", "last_load_errno", "last_started_at_ms", "last_finished_at_ms"])
         r, _ = self.post("adv")
         self.assertEqual(r["body"], {"ok": True, "active": True, "installed": True, "hook_vector": "vbl"})
-        r, _ = self.post("nonsense")
-        self.assertEqual((r["status"], r["body"]["code"]), (404, "not_found"))
+        r, w = self.post("nonsense")
+        self.assert_refused(r, w, 404, "not_found")
 
     def test_reset_request(self):
         self.runner()
-        self.post("cd", path="/TOOLS")
-        r, w = self.post("reset")
+        self.post("res", rez="low")
+        self.answer(frame(DONE_RES, -1))
+        self.post("run", path="/TOOLS/NOP0.TOS")
+        self.answer(frame(DONE_EXECUTE, 3))
+        self.post("cd", path="/TOOLS")                                 # busy, no DONE_CD
+        self.now += 0.5
+        r, w = self.post("reset")                                      # P 7.3.5: no busy check
         self.assertEqual((r["status"], r["body"]), (202, {"ok": True, "accepted": True}))
         self.assertEqual(sentinel_writes(w), [S_ADV_RESET])
-        st = self.cart.runner_state()
-        self.assertEqual((st["busy"], st["cwd"], st["last_command"]), (False, "/", "reset"))
+        self.assertEqual(self.state("busy", "cwd", "last_command", "last_path", "last_exit_code", "last_cd_errno",
+                                    "last_res_errno", "last_started_at_ms", "last_finished_at_ms"),
+                         (False, "", "RESET", None, None, None, -1, self.ms(), self.ms()))
         self.now += 2.9
         self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [])
         self.now += 0.2                                                # P 5.4: relaunch at +3 s
@@ -926,42 +1059,56 @@ class RunnerTests(unittest.TestCase):
     def test_busy_while_command_outstanding(self):
         self.runner()
         self.post("run", path="/TOOLS/NOP0.TOS")
-        for req, args in (("run", {"path": "/TOOLS/NOP0.TOS"}), ("load", {"path": "/TOOLS/NOP0.TOS"}),
-                          ("cd", {"path": "/"}), ("res", {"rez": "low"}), ("meminfo", {})):
+        for req, args in (("run", {"path": "/TOOLS/NOP0.TOS"}), ("load", {"path": "/TOOLS/NOP0.TOS"}), ("exec", {}),
+                          ("unload", {}), ("cd", {"path": "/"}), ("res", {"rez": "low"}), ("meminfo", {})):
             r, w = self.post(req, **args)
             self.assertEqual((r["status"], r["body"], r["headers"], w), (503, None, {"Retry-After": "1"}, []), req)
-        r, w = self.post("adv/meminfo")                                # P 7.2: no busy check
+        # QUIRKS adv_meminfo_full_submit and done_clears_busy_unchecked (P 7.3.5, 5.5): no busy check, yet a full
+        # MEMINFO submit; its $0586 clears the busy flag the running program's EXECUTE set
+        r, w = self.post("adv/meminfo")
         self.assertTrue(r["pending"])
         self.assertEqual(sentinel_writes(w), [S_ADV_MEMINFO])
-        self.answer(frame(DONE_EXECUTE, 0))
+        self.assertEqual(self.state("busy", "last_command", "last_path"), (True, "MEMINFO", None))
+        self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
+        self.assertEqual(self.state("busy"), (False,))
+        self.answer(frame(DONE_EXECUTE, 5))                            # stored under last_command MEMINFO
+        self.assertEqual(self.state("last_command", "last_exit_code"), ("MEMINFO", 5))
         r, _ = self.post("run", path="/TOOLS/NOP0.TOS")
         self.assertEqual(r["status"], 202)
 
     def test_adv_load_needs_vbl_hook(self):
-        """P 5.5 / 7.2: adv/jump and adv/load are refused unless DONE_HELLO reported the VBL vector (id 0)"""
+        """P 5.5 / 7.3.3: adv/jump and adv/load are refused unless DONE_HELLO reported the VBL vector (id 0)"""
         self.cart.command(hello())
         self.cart.command(key(ord("u"), 0x16))                         # active, no DONE_HELLO yet: "unknown"
         for req, args in (("adv/jump", {"address": "0x1000"}), ("adv/load", {"address": "0x1000", "data": b"ab"})):
             r, w = self.post(req, **args)
-            self.assertEqual((r["status"], r["body"]["code"], w), (409, "wrong_hook", []), req)
+            self.assert_refused(r, w, 409, "wrong_hook", req)
         self.answer(frame(DONE_HELLO, 1 | 1 << 8))                     # etv_timer
         self.assertEqual(self.post("adv")[0]["body"]["hook_vector"], "etv_timer")
-        r, _ = self.post("adv/load", address="0x1000", data=b"ab")
-        self.assertEqual((r["status"], r["body"]["code"]), (409, "wrong_hook"))
+        r, w = self.post("adv/load", address="0x1000", data=b"ab")
+        self.assert_refused(r, w, 409, "wrong_hook")
         self.answer(frame(DONE_HELLO, 0))                              # not installed: unknown
         self.assertEqual(self.post("adv")[0]["body"], {"ok": True, "active": True, "installed": False,
                                                        "hook_vector": "unknown"})
-        r, _ = self.post("adv/jump", address="0x1000")
-        self.assertEqual((r["status"], r["body"]["code"]), (409, "wrong_hook"))
+        r, w = self.post("adv/jump", address="0x1000")
+        self.assert_refused(r, w, 409, "wrong_hook")
         self.answer(frame(DONE_HELLO, 1))                              # VBL
+        self.now += 1.0
         r, w = self.post("adv/jump", address="0x7A01C")
         self.assertEqual(r["status"], 202)
         self.assertEqual(w, [(0xFA2854, struct.pack(">I", 0x7A01C)), (0xFA2800, struct.pack(">I", S_ADV_JUMP))])
+        self.assertEqual(self.state("busy", "last_command", "last_started_at_ms", "last_finished_at_ms"),
+                         (False, "JUMP", self.ms(), self.ms()))         # P 5.3: the JUMP record, busy untouched
         self.assert_done_resets_sentinel(self.answer(frame(ADV_JUMP_DONE)))
-        for bad in ("0x7A01D", "0x1000000", "nope", "-2"):
+        for bad in ("0x7A01D", "0x1000000", "nope", "-2", "$1000", "", "0x", "12z"):
             r, w = self.post("adv/jump", address=bad)
-            self.assertEqual((r["status"], r["body"]["code"], w), (400, "bad_request", []), bad)
-        self.assertEqual(self.post("adv/jump", address="4096")[0]["status"], 202)
+            self.assert_refused(r, w, 400, "bad_request", bad)
+        for args, want in (({}, (422, "unprocessable")), ({"address": "1" * 24}, (422, "bad_json"))):
+            r, w = self.post("adv/jump", **args)
+            self.assert_refused(r, w, *want, args)
+        for text, value in (("4096", 4096), ("010000", 0o10000), ("0X1F0", 0x1F0), ("0", 0)):
+            r, w = self.post("adv/jump", address=text)
+            self.assertEqual((r["status"], at(w, 0xFA2854)), (202, [struct.pack(">I", value)]), text)
 
     def test_adv_load_streams_chunks(self):
         self.runner()
@@ -969,43 +1116,68 @@ class RunnerTests(unittest.TestCase):
         r, w = self.post("adv/load", address="0x20000", data=data)
         self.assertTrue(r["pending"])
         self.assertEqual(sentinel_writes(w), [S_ADV_MEMINFO], "no snapshot yet: a fresh one first")
-        w = self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
+        self.assertEqual(self.state("busy", "last_command"), (True, "MEMINFO"))   # P 7.3.5: a MEMINFO submit
+        self.assert_done_resets_sentinel(self.answer(frame(DONE_MEMINFO, buf=meminfo_struct())))
+        w = self.cart.poll(self.now)
         targets = []
-        while True:
-            self.assertEqual(sentinel_writes(w), [S_ADV_LOAD])
+        while sentinel_writes(w) == [S_ADV_LOAD]:
             chunk, target, n = at(w, ADV_BUF)[0], at(w, 0xFA2858)[0], at(w, 0xFA285C)[0]
             targets.append((struct.unpack(">I", target)[0], struct.unpack(">I", n)[0], chunk))
-            w = self.answer(frame(ADV_CHUNK_DONE))
-            if sentinel_writes(w) == [0]:
-                break
+            self.assert_done_resets_sentinel(self.answer(frame(ADV_CHUNK_DONE)))
+            w = self.cart.poll(self.now)
         self.assertEqual([(t, n) for t, n, _ in targets], [(0x20000, 8192), (0x22000, 8192), (0x24000, 3)])
         self.assertEqual(b"".join(c[:n] for _, n, c in targets), data)
-        self.assertEqual(self.cart.runner_result(r["ticket"]),
+        self.assertEqual(self.result(r),
                          {"status": 200, "body": {"ok": True, "loaded": True, "address": 0x20000, "bytes": len(data)},
                           "headers": {}})
-        r, w = self.post("adv/load", address="0xFFFF0", data=b"0123456789abcdefg", size=16)  # size caps it: fits
-        self.assertEqual(sentinel_writes(w), [S_ADV_LOAD], "the cached snapshot is used")
+        self.assertEqual(self.state("busy", "last_command", "last_started_at_ms", "last_finished_at_ms"),
+                         (False, "LOAD", self.ms(), self.ms()))
+        r, w = self.post("adv/load", address="0xFFFF0", data=b"0123456789abcdefg", size="16")  # ends at phystop
+        self.assertEqual(sentinel_writes(w), [S_ADV_LOAD], "the stored snapshot is used")
         self.assertEqual(at(w, 0xFA285C), [struct.pack(">I", 16)])
         self.answer(frame(ADV_CHUNK_DONE))
-        self.assertEqual(self.cart.runner_result(r["ticket"])["body"]["bytes"], 16)
-        r, w = self.post("adv/load", address="0xFFFF0", data=b"0123456789abcdefg")       # past phystop
-        self.assertEqual((r["status"], r["body"]["code"], w), (400, "ram_overflow", []))
-        r, w = self.post("adv/load", address="0x9000", data=b"ab")                       # below membot
-        self.assertEqual((r["status"], r["body"]["code"], w), (400, "ram_overflow", []))
-        r, w = self.post("adv/load", address="0x20000", data=b"")
-        self.assertEqual((r["status"], r["body"]["code"], w), (400, "bad_request", []))
-        r, w = self.post("adv/load", address="0x20000", data=bytes(4 * 1024 * 1024 + 1))
-        self.assertEqual((r["status"], r["body"]["code"], w), (413, "payload_too_large", []))
+        self.assertEqual(self.result(r)["body"]["bytes"], 16)
+        for args, want in (({"address": "0xFFFF0", "data": b"0123456789abcdefg"}, (400, "ram_overflow")),
+                           ({"address": "0x9000", "data": b"ab"}, (400, "ram_overflow")),
+                           ({"address": "0x20000", "data": b""}, (411, "length_required")),
+                           ({"address": "0x20000"}, (411, "length_required")),
+                           ({"address": "0x20000", "data": bytes(4 * 1024 * 1024 + 1)}, (413, "payload_too_large")),
+                           ({"data": b"ab"}, (400, "bad_request")),
+                           ({"address": "", "data": b"ab"}, (400, "bad_request")),
+                           ({"address": "0x" + "0" * 20 + "20000", "data": b"ab"}, (400, "bad_request")),
+                           ({"address": "0x20001", "data": b"ab"}, (400, "bad_request")),
+                           ({"address": "0x20000", "data": b"ab", "size": "0"}, (400, "bad_request")),
+                           ({"address": "0x20000", "data": b"ab", "size": "x"}, (400, "bad_request"))):
+            r, w = self.post("adv/load", **args)
+            self.assert_refused(r, w, *want, args)
+        r, w = self.post("adv/load", address="0x20000", data=b"abcd", size="")      # an empty size: not given
+        self.assertEqual(at(w, 0xFA285C), [struct.pack(">I", 4)])
 
     def test_adv_load_chunk_timeout(self):
         self.runner()
         self.post("adv/meminfo")
         self.answer(frame(DONE_MEMINFO, buf=meminfo_struct()))
+        before = self.state()
         r, w = self.post("adv/load", address="0x20000", data=b"ab")
         self.assertEqual(sentinel_writes(w), [S_ADV_LOAD])
-        self.now += 1.1                                                # P 5.5: up to 1 s for $0681
+        self.now += 1.1                                                # P 7.3.4: up to 1 s for $0681
+        self.assertEqual(sentinel_writes(self.cart.poll(self.now)), [])
+        self.assert_refused(self.result(r), [], 504, "gateway_timeout")
+        self.assertEqual(self.state(), before, "P 5.3: a chunk expiry changes no state")
+
+    def test_a_meminfo_timeout_leaves_a_zero_snapshot_that_adv_load_never_refetches(self):
+        """QUIRKS meminfo_timeout_zero_snapshot (P 5.3, 7.3.6): after it every adv/load is ram_overflow until a
+        DONE_HELLO resets the session; adv/load's own snapshot fetch expires the same way"""
+        self.runner()
+        r, _ = self.post("adv/load", address="0x20000", data=b"ab")
+        self.now += 1.1
         self.cart.poll(self.now)
-        self.assertEqual(self.cart.runner_result(r["ticket"])["status"], 504)
+        self.assert_refused(self.result(r), [], 504, "gateway_timeout")
+        r, w = self.post("adv/load", address="0x20000", data=b"ab")
+        self.assert_refused(r, w, 400, "ram_overflow")
+        self.answer(frame(DONE_HELLO, 1))
+        r, w = self.post("adv/load", address="0x20000", data=b"ab")
+        self.assertEqual(sentinel_writes(w), [S_ADV_MEMINFO])
 
     def test_debug_window_listed_as_not_emulated(self):
         """P 6: the ST emits a byte by reading $FBFF00 + c, which stock Hatari cannot watch; the P 7.2 debug endpoints

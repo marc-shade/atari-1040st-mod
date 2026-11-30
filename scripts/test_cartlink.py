@@ -169,10 +169,10 @@ class FeedTests(LinkTestCase):
         self.assertEqual(got[0].buffer, b"I" * 24)
         self.assertEqual(got[1].regs["d3"], 0xFFFFFFFE)
 
-    def test_two_write_frames_nested_in_the_same_copy_keep_their_own_buffers(self):
-        """a foreground MEMINFO ($0586, write variant) interrupted by the hook's own $0586: Hatari saves each buffer
-        at its send entry (the savebin runs before the register dump), so the inner one's file must not replace the
-        outer one's bytes"""
+    def test_a_repeated_write_send_takes_the_new_buffer_and_leaves_no_dead_entry(self):
+        """the same write command sent again from its copy before its wait dump is a retry (P 2.5), not a nested
+        frame: it replaces the first send, buffer included (each saved at its own send entry), and one wait dump
+        completes it; a second wait dump has no send left to pair with"""
         r = SITE["runner-ram"]
         buf = os.path.join(self.run_dir, "cart-buf-runner-ram.bin")
         with open(buf, "wb") as f:
@@ -181,8 +181,10 @@ class FeedTests(LinkTestCase):
         with open(buf, "wb") as f:
             f.write(b"I" * 24)
         got += feed_all(self.link, dump(r.wsend, [0x586, 0, 0, 0, 0, 0, 24, 0]) +
-                        dump(r.wait[1], [0, 0, 0x11, 0, 0, 0, 0, 0]) + dump(r.wait[1], [0, 0, 0x22, 0, 0, 0, 0, 0]))
-        self.assertEqual([(c.token, c.buffer) for c in got], [(0x11, b"I" * 24), (0x22, b"O" * 24)])
+                        dump(r.wait[1], [0, 0, 0x11, 0, 0, 0, 0, 0]))
+        self.assertEqual([(c.token, c.buffer) for c in got], [(0x11, b"I" * 24)])
+        with self.assertRaises(cartemu.CartError):
+            feed_all(self.link, dump(r.wait[1], [0, 0, 0x22, 0, 0, 0, 0, 0]))
 
     def test_wsend_files_save_the_buffer_before_the_register_dump(self):
         """so the buffer file is complete when the link sees the dump (the nested case above relies on it)"""
@@ -200,6 +202,30 @@ class FeedTests(LinkTestCase):
         got = feed_all(self.link, first + retry + wait)
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0].regs["d3"], 8)
+        with self.assertRaises(cartemu.CartError):          # the first send is gone, not buried under the retry
+            feed_all(self.link, wait)
+
+    def test_a_hello_drops_every_send_from_before_the_reset(self):
+        """an ST reset between a send dump and its wait dump: the HELLO the reset ends in (P 3.4, cmd $0450 from the
+        cartridge's main copy) clears every copy's open sends, so a later wait dump cannot pair with a dead send"""
+        g, r, m = SITE["gemdrive-ram"], SITE["runner-ram"], SITE["cart-main"]
+        feed_all(self.link, dump(g.send, [0x43E, 2, 0, 7, 0, 0, 0, 0]) + dump(r.send, [0x582, 4, 0, 0, 0, 0, 0, 0]))
+        got = feed_all(self.link, dump(m.send, [0x450, 16, 0, 0xF8000, 0x100000, 1024, 0, 0]) +
+                       dump(m.wait[0], [0, 0, 0x33, 0, 0, 0, 0, 0]))
+        self.assertEqual([(c.site, c.cmd, c.token) for c in got], [("cart-main", 0x450, 0x33)])
+        for copy, wait in (("gemdrive-ram", g.wait[0]), ("runner-ram", r.wait[0])):
+            with self.assertRaises(cartemu.CartError, msg=copy):
+                feed_all(self.link, dump(wait, [0, 0, 0x44, 0, 0, 0, 0, 0]))
+
+    def test_more_open_sends_than_nest_max_is_an_error_and_keeps_none(self):
+        """a third open send in one copy is nothing the ST does (a foreground frame and one hook frame at most):
+        an error, never a silent drop, and the copy's open sends are cleared so no wait dump pairs with them"""
+        r = SITE["runner-ram"]
+        feed_all(self.link, dump(r.send, [0x582, 4, 0, 0, 0, 0, 0, 0]) + dump(r.send, [0x680, 0, 0, 0, 0, 0, 0, 0]))
+        with self.assertRaises(cartemu.CartError):
+            feed_all(self.link, dump(r.send, [0x681, 0, 0, 0, 0, 0, 0, 0]))
+        with self.assertRaises(cartemu.CartError):
+            feed_all(self.link, dump(r.wait[0], [0, 0, 0x55, 0, 0, 0, 0, 0]))
 
     def test_a_wait_dump_with_no_send_is_an_error(self):
         g = SITE["gemdrive-ram"]

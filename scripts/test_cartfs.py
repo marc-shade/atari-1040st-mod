@@ -552,9 +552,12 @@ class QuirkTests(unittest.TestCase):
         self.assertEqual(set(cartemu.QUIRKS), {"dgetpath_pair_swapped", "fread_odd_tail", "fdatime_no_times",
                                                "fdatime_slots_in_basepage", "fsnext_end_33", "fdelete_missing_ok",
                                                "fwrite_errors_zero", "fsfirst_dot_star", "drive_prefix_absolute",
-                                               "short_name_13", "busy_empty_body"})
+                                               "short_name_13", "busy_empty_body", "done_clears_busy_unchecked",
+                                               "adv_meminfo_full_submit", "meminfo_timeout_zero_snapshot",
+                                               "load_timeout_records", "wait_ends_on_any_busy_clear",
+                                               "path_cut_to_126"})
         for key, (section, what) in cartemu.QUIRKS.items():
-            self.assertRegex(section, r"^\d+(\.\d+)?$", key)
+            self.assertRegex(section, r"^\d+(\.\d+)*$", key)
             self.assertTrue(what, key)
 
 

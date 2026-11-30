@@ -61,11 +61,12 @@ test_rccheck_from_a_passes: an A: image (scripts/stdisk.py) with RCCHECK.TOS (fr
 test_runner_load_exec and test_runner_run_on_tos100_reports_minus_32 (runner_session): serve --cart devops from the
   blank floppy, NOP0.TOS (/data/retro/build/nop, the Pterm0 program: exit code 0) at D:\\TOOLS on the card, U once the
   HELLO is in, the runner's DONE_HELLO awaited (emu.py runner adv: hook_vector vbl); requests go through emu.py runner
-  (lead ruling 24). load then exec: load 200 with DONE_LOAD's basepage, exec 202, then busy false, last_command exec,
-  last_exit_code 0, the program still loaded, runner frames DONE_HELLO, DONE_LOAD, DONE_EXEC and nothing else. run:
-  202, then busy false and last_exit_code -32 under TOS 1.00 (GEMDRIVE turns the runner's Pexec(0) into a mode 6,
-  which TOS 1.00 does not have, P 4.7; the real ST measured -32 on 2026-11-23) and 0 under TOS 1.04, GEMDRIVE's PEXEC
-  frame carrying mode 0, runner frames DONE_HELLO and DONE_EXECUTE. No cart error event and no bus error in any.
+  (lead ruling 24). load then exec: load 200 with DONE_LOAD's basepage, exec 202, then busy false, last_command
+  PEXEC_EXEC and last_path /TOOLS/NOP0.TOS (P 7.3.1), last_exit_code 0, the program still loaded, runner frames
+  DONE_HELLO, DONE_LOAD, DONE_EXEC and nothing else. run: 202, then busy false, last_command EXECUTE, last_path
+  /TOOLS/NOP0.TOS and last_exit_code -32 under TOS 1.00 (GEMDRIVE turns the runner's Pexec(0) into a mode 6, which TOS
+  1.00 does not have, P 4.7; the real ST measured -32 on 2026-11-23) and 0 under TOS 1.04, GEMDRIVE's PEXEC frame
+  carrying mode 0, runner frames DONE_HELLO and DONE_EXECUTE. No cart error event and no bus error in any.
 dlist104 and rccheck104 (lead ruling 16): the fastload bit on the floppy copies keeps TOS 1.04 from clearing
   GEMDRIVE (see the wipe cases); each PASS line says so, and a pass there does not show that a program without the
   bit (RCCHECK.TOS and DLIST.TOS as built have flags 0) works.
@@ -993,7 +994,7 @@ def wait_idle(s, seconds=30):
 def test_runner_load_exec(work, check, tos):
     """P 5.2 LOAD then EXEC of D:\\TOOLS\\NOP0.TOS (from /data/retro/build/nop): load answers 200 with the basepage
     DONE_LOAD carried, exec answers 202 and the program's own exit code (0, Pterm0) comes with DONE_EXEC; afterwards
-    the runner is idle (busy false), its last command exec, the program still loaded (P 5.3: only an UNLOAD clears
+    the runner is idle (busy false), its last command PEXEC_EXEC, the program still loaded (P 5.3: only an UNLOAD clears
     it)."""
     name = f"runner{tos.replace('.', '')}"
 
@@ -1010,7 +1011,8 @@ def test_runner_load_exec(work, check, tos):
             problems.append(f"exec: {ex}")
             return
         st = wait_idle(s)
-        want = {"busy": False, "last_command": "exec", "last_exit_code": NOP0_EXIT, "loaded_basepage": base}
+        want = {"busy": False, "last_command": "PEXEC_EXEC", "last_path": "/TOOLS/NOP0.TOS",
+                "last_exit_code": NOP0_EXIT, "loaded_basepage": base}
         got = {k: st.get(k) for k in want}
         if got != want:
             problems.append(f"after exec the state is {got}, want {want}")
@@ -1044,7 +1046,8 @@ def test_runner_run_on_tos100_reports_minus_32(work, check, tos):
             problems.append(f"run: {r}")
             return
         st = wait_idle(s)
-        want = {"busy": False, "last_command": "run", "last_exit_code": want_code}
+        want = {"busy": False, "last_command": "EXECUTE", "last_path": "/TOOLS/NOP0.TOS",
+                "last_exit_code": want_code}
         got = {k: st.get(k) for k in want}
         if got != want:
             problems.append(f"after run the state is {got}, want {want}")

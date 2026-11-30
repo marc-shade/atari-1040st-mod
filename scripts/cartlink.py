@@ -8,8 +8,11 @@ is held per code copy. The wait-loop dump (the "clear d0" instruction, d2 = the 
 not trusted there. Copies are kept apart because the runner's interrupt can send while the GEMDRIVE copy waits. Within
 one copy the sends nest (at most NEST_MAX): the runner's copy sends both its DONE frames and its interrupt hook's
 frames (P 8.2), so the hook can send between a DONE frame's send dump and its wait dump; a wait dump completes the
-innermost open send of its copy. The write variant's buffer is saved by its breakpoint before the register dump and
-read when the dump comes, so a nested send of the same copy, which saves to the same file, cannot replace it.
+innermost open send of its copy. The same command sent again from its copy before its wait dump is a retry (P 2.5): it
+replaces that send, it does not nest. A HELLO ($0450, P 3.4) means the ST was reset, so its send dump clears every
+copy's open sends first: a send cut off by the reset can never pair with a later wait dump. A third open send in one
+copy is an error and clears that copy's sends. The write variant's buffer is saved by its breakpoint before the
+register dump and read when the dump comes.
 
 The answer is a debugger file of `w` writes (and `loadbin` for blocks), results first and the token cell last (P 2.4).
 The ST is held while the host works it out: each wait-loop breakpoint's file ends with `parse <run>/cart-hold`, a fifo,
@@ -39,7 +42,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from cartemu import CartError, Command, TOKEN_CELL  # noqa: E402
+from cartemu import HELLO, CartError, Command, TOKEN_CELL  # noqa: E402
 
 REG_LINE = re.compile(r"\b([DA][0-7]) ([0-9A-Fa-f]{8})\b")
 PC_LINE = re.compile(r"^([0-9A-Fa-f]{8}) [0-9A-Fa-f]{4}\b")
@@ -93,7 +96,7 @@ class Link:
         for s in info.sites:
             for addr, kind in ((s.send, "send"), (s.wsend, "wsend"), (s.wait[0], "wait"), (s.wait[1], "wwait")):
                 self._at[addr] = (s.copy, kind)
-        self._pending = {}                # copy -> (write, regs)
+        self._pending = {}                # copy -> [(write, regs, buffer)]: its open sends, innermost last
         self._regs = {}
         self._n = 0
         self._held = False                # a wait-loop dump came: Hatari waits on the hold until release()
@@ -130,12 +133,19 @@ class Link:
             self._held = True             # set before anything can raise: a held ST must always be released
         if kind in ("send", "wsend"):
             sent = {k: regs.get(k, 0) for k in KEPT}
+            write = kind == "wsend"
+            if sent["d0"] & 0xFFFF == HELLO:
+                self._pending.clear()                 # the ST was reset: nothing sent before it gets an answer
             stack = self._pending.setdefault(copy, [])
-            stack.append((kind == "wsend", sent, BROKEN))
-            del stack[:-NEST_MAX]                     # an older send whose wait never came (an ST reset mid-send)
+            if stack and stack[-1][0] == write and stack[-1][1]["d0"] & 0xFFFF == sent["d0"] & 0xFFFF:
+                stack.pop()                           # a retry replaces the send it repeats
+            if len(stack) >= NEST_MAX:
+                stack.clear()
+                raise CartError(f"send-entry dump of {copy} with {NEST_MAX} sends of that copy already open")
             # the write variant's buffer, saved by the breakpoint before its dump, is read now; when it cannot be,
             # the entry stays marked so that its own wait dump fails rather than pair with a send it interrupted
-            stack[-1] = (stack[-1][0], sent, self._buffer(copy, sent["d6"] & 0xFFFF) if kind == "wsend" else None)
+            stack.append((write, sent, BROKEN))
+            stack[-1] = (write, sent, self._buffer(copy, sent["d6"] & 0xFFFF) if write else None)
             return None
         write = kind == "wwait"
         stack = self._pending.get(copy) or []
