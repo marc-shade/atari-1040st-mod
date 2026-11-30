@@ -1089,7 +1089,7 @@ The handler is the streaming special case; every check that fails answers before
 
 #### 7.4.1 ping
 
-GET or HEAD, no checks. 200 `{"ok":true,"version":"<RELEASE_VERSION>","uptime_s":<n>}`; `uptime_s` is whole seconds since the HTTP server's boot reference, as an unsigned integer. The version text is whatever the build was given (a build with no release version says `v0.0.1dev`); a v1.1.0 build says its own tag [READ HS:1284-1294; READ CMakeLists.txt:204-228].
+GET or HEAD, no checks. 200 `{"ok":true,"version":"<RELEASE_VERSION>","uptime_s":<n>}`; `uptime_s` is whole seconds since the HTTP server's boot reference, as an unsigned integer. The version text is whatever the build was given (a build with no release version says `v0.0.1dev`); a v1.1.0 build says its own tag [READ HS:1284-1294; READ CMakeLists.txt:204-228]. Observed on Marc's cartridge (DevOps v1.1.0) on 2026-11-23: `{"ok": true, "version": "v1.1.0", "uptime_s": 154}`, and system/health on the same run began `{"ok": true, "version": "v1.1.0", "build": "1b5788d-dirty.e5985d1", "debug": false, ...` [OBSERVED /data/retro/probes/logs/20261123-140628-run.jsonl].
 
 #### 7.4.2 system/health
 
