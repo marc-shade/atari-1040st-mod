@@ -896,7 +896,7 @@ General behaviour [READ HS:4359-4712]:
 - Every response carries `Connection: close` and `Server: md-devops/<version>`.
 - Errors are `{"ok":false,"code":...,"message":...}`.
 - A 405 carries `Allow:`.
-- Paths under /api/v1/gemdrive, /api/v1/runner/load and /api/v1/runner/run return 503 `no_sd_card` when no card is mounted.
+- Paths under /api/v1/gemdrive, /api/v1/runner/load and /api/v1/runner/run return 503 `no_sd_card` when no card is mounted. The streaming PUT of a file is dispatched before the router and so skips this test; with no card it fails later in the file system layer (7.4.5).
 - Unknown paths return 404 `not_found`.
 - HEAD is treated as GET with the body suppressed.
 
@@ -904,17 +904,17 @@ General behaviour [READ HS:4359-4712]:
 
 | Method, path | Parameters | Success | Errors | Src |
 |---|---|---|---|---|
-| GET /api/v1/ping | none | 200 `{ok,version,uptime_s}` | none | R, D API:149-168 |
-| GET /api/v1/system/health | none | 200, health fields | none | R, D API:172-248 |
-| GET /api/v1/gemdrive/volume | none | 200 `{ok,total_b,free_b,fs_type}` | 503 no_sd_card | R, D API:252-273 |
-| GET /api/v1/gemdrive/files?path= | path (default /) | 200 chunked `{ok,path,entries[{name,size,is_dir,mtime}],truncated}`, at most 1000 entries | 400 bad_path, 404 not_found, 422 is_file | R, D API:277-315 |
-| GET/HEAD /api/v1/gemdrive/files/<rel> | Range | 200/206 raw bytes | 404, 404 is_directory, 416, 503 busy | R, D API:319-354 |
-| PUT /api/v1/gemdrive/files/<rel>?overwrite=0\|1 | body (needs Content-Length; at most 4 MB) | 201 with Location, or 200; `{ok,path,size}` | 400, 404, 409, 411, 413, 503 | streaming special case HS:837-856; D API:358-397 |
-| DELETE /api/v1/gemdrive/files/<rel> | none | 204 | 400, 404, 409 | R, D API:401-417 |
-| POST /api/v1/gemdrive/files/<rel>/rename | JSON {"to"} | 200 `{ok,from,to}` | 400, 404, 409, 411, 415, 422 | R; handler tail HS:4280-4285; D API:421-448 |
-| POST /api/v1/gemdrive/folders/<rel> | none | 201 `{ok,path}` | 400, 404, 409 | R, D API:452-471 |
-| DELETE /api/v1/gemdrive/folders/<rel> | none | 204 | 400, 404 is_file, 409 | R, D API:475-492 |
-| POST /api/v1/gemdrive/folders/<rel>/rename | JSON {"to"} | 200 | as file rename, plus 422 when moving into itself | R, D API:496-511 |
+| GET /api/v1/ping | none | 200 `{ok,version,uptime_s}`; exact types in 7.4.1 | none | H HS:1284-1294 |
+| GET /api/v1/system/health | none | 200, keys and sources in 7.4.2 | 500 internal (only if the body does not fit; not reachable in practice) | H HS:2922-3027 |
+| GET /api/v1/gemdrive/volume | none | 200 `{ok,total_b,free_b,fs_type}` (7.4.3) | 503 no_sd_card, 503 insufficient_memory, 503 too_many_open_files, 500 disk_error | H HS:1306-1330 |
+| GET /api/v1/gemdrive/files?path= | path (default /) | 200 chunked `{ok,path,entries[{name,size,is_dir,mtime}],truncated}`, at most 1000 entries (7.4.4) | 400 bad_path, 404 not_found, 422 is_file; a normalised path of 48 bytes or more drops the connection with no answer (7.4.4) | H HS:3176-3392 |
+| GET/HEAD /api/v1/gemdrive/files/<rel> | Range | 200/206 raw bytes (7.4.6) | 400 bad_path/name_too_long, 404 not_found, 404 is_directory, 416 range_invalid, 503 busy (with a JSON body and Retry-After: 1) | H HS:3698-3893 |
+| PUT /api/v1/gemdrive/files/<rel>?overwrite=0\|1 | body (needs Content-Length; at most 4 MiB) | 201 with Location (new file) or 200 (overwrite); `{ok,path,size}` (7.4.5) | 400 bad_path/name_too_long/bad_query, 404 not_found, 409 conflict/is_directory, 411 length_required, 413 payload_too_large, 503 busy/no_sd_card/..., 500 disk_error | H HS:837-856, 3921-4108 |
+| DELETE /api/v1/gemdrive/files/<rel> | none | 204, no body | 400 bad_path/name_too_long, 404 not_found, 404 is_directory, 409 conflict | H HS:4112-4158 |
+| POST /api/v1/gemdrive/files/<rel>/rename | JSON {"to"} | 200 `{ok,from,to}` (7.4.7) | 400 bad_path/name_too_long, 404 not_found/is_directory, 409 conflict, 411, 415, 422 bad_json/unprocessable | H HS:4160-4278 |
+| POST /api/v1/gemdrive/folders/<rel> | none | 201 `{ok,path}` with Location (7.4.8) | 400 bad_path/name_too_long, 404 not_found, 409 conflict | H HS:3395-3458 |
+| DELETE /api/v1/gemdrive/folders/<rel> | none | 204, no body | 400, 404 not_found, 404 is_file, 409 conflict | H HS:3460-3503 |
+| POST /api/v1/gemdrive/folders/<rel>/rename | JSON {"to"} | 200 `{ok,from,to}` | as file rename, plus 422 unprocessable when moving into itself; the target's parent must exist (404 not_found) (7.4.7) | H HS:3505-3696 |
 | GET /api/v1/runner | none | 200: `ok`, `active`, `busy`, `cwd`; then `last_command`, `last_path`, `last_exit_code`, `last_cd_errno`, `last_res_errno`, `loaded_basepage`, `last_load_errno`, `last_started_at_ms`, `last_finished_at_ms`, each `null` when unset; exact rendering in 7.3.1 | none | H HS:1363-1464 |
 | POST /api/v1/runner/reset | none | 202 `{ok,accepted}`; sentinel $0601; relaunch at +3 s; records RESET (clears busy and cwd; full effect in 5.3 and 7.3.5). No busy check, no hook check, no wait | 409 runner_inactive | H HS:2872-2893 |
 | POST /api/v1/runner/run | JSON {"path", "cmdline" (optional)}; path at most 127 bytes and cmdline at most 127 bytes after JSON unescaping, one more gives 422 bad_json (7.3.2) | 202; the path is resolved against cwd for checking, but written as given with / changed to \\; last_path becomes the normalised path; no wait. Checks in order: 7.3.3 | 409 runner_inactive, 503 busy (empty body, Retry-After: 1), 411 length_required, 415 unsupported_media, 422 bad_json/unprocessable, 400 name_too_long/bad_path, 404 not_found/is_directory, 503 no_sd_card, 413 payload_too_large | H HS:1570-1695 |
@@ -928,9 +928,9 @@ General behaviour [READ HS:4359-4712]:
 | POST /api/v1/runner/adv/meminfo | none | as meminfo; sentinel $0603; no busy check and no hook check, but it records a MEMINFO submit, so it sets busy, sets last_command MEMINFO and clears last_path, and its $0586 clears busy (5.3, 7.3.5) | 409 runner_inactive, 504 gateway_timeout; 500 no_snapshot cannot be reached | H HS:2583-2630 |
 | POST /api/v1/runner/adv/jump | JSON {"address": "decimal or 0x string"} | 202; slot 17, then sentinel $0604; records JUMP (busy untouched); no wait, no RAM range check (7.3.5) | 409 runner_inactive, 409 wrong_hook, 411, 415, 422 bad_json/unprocessable (an address string of 24 bytes or more is bad_json), 400 bad_request (parse failure, above $FFFFFF, odd) | H HS:2240-2311 |
 | POST /api/v1/runner/adv/load?address=&size= | raw body (needs Content-Length; at most 4 MB); size caps the bytes used | 200 `{ok,loaded,address,bytes}` | 409 runner_inactive, 409 wrong_hook, 411 length_required, 413 payload_too_large, 400 bad_request, 400 ram_overflow (address below membot, or address plus byte count above phystop, of the cached or fresh snapshot; ending exactly at phystop is allowed), 504 gateway_timeout; 500 no_snapshot cannot be reached. Order and the snapshot rule: 7.3.6 | H HS:2339-2569 (streaming special case HS:858-875) |
-| GET /api/v1/debug | none | 200 `{ok,firmware_mode,ring_used,ring_capacity,bytes_dropped,usbcdc_attached,usbcdc_dropped}` | none | H HS:2682-2700 |
-| GET /api/v1/debug/log | none | 200 chunked octet stream | none | R, D API:1162-1185 |
-| POST /api/v1/debug/test/{panic,hardfault,hang,stall,stack-overflow,http-hang} | none | debug builds only; 202 | none | R HS:4312-4319, D API:1203-1223 |
+| GET /api/v1/debug | none | 200 `{ok,firmware_mode,ring_used,ring_capacity,bytes_dropped,usbcdc_attached,usbcdc_dropped}` (7.4.9) | none | H HS:2682-2715 |
+| GET /api/v1/debug/log | none | 200 chunked octet stream that stays open (7.4.9) | none | H HS:2723-2797 |
+| POST /api/v1/debug/test/{panic,hardfault,hang,stall,stack-overflow,http-hang} | none | debug builds only; 202 `{ok,test}` (http-hang never answers) | none | H HS:3029-3060, 4312-4319 |
 
 Notes on the 503 busy responses:
 
@@ -1053,6 +1053,131 @@ The handler is the streaming special case; every check that fails answers before
 8. Success: 200 `{"ok":true,"loaded":true,"address":<start, decimal>,"bytes":<byte count used>}` after the last chunk is acknowledged, followed by the LOAD record (5.3). `address` and `bytes` are unsigned decimal integers.
 
 [READ HS:2339-2440, 2445-2556]
+
+### 7.4 File, volume, health and debug endpoints in detail
+
+#### 7.4.0 Common to these routes
+
+- Same writers, headers, trailing line feed and error envelope as 7.3.0. Two differences from the runner: the 503 busy answer of the file routes **has** a JSON body (`{"ok":false,"code":"busy",...}`) besides `Retry-After: 1`, and the router-level checks of 7.3.0 (Host, chunked, 256-byte body cap for POST) apply to the folder and rename routes in the same way [READ HS:3698-3711, 4609-4660].
+- The server holds at most **2 connections** at once and listens on **port 80**; a third connection is aborted at accept. A debug-log tail therefore uses one of the two [READ HS:http_server.h HTTP_SERVER_PORT, HTTP_SERVER_MAX_CONNECTIONS; HS:352-368].
+- Routing [READ HS:4359-4460]:
+  - exact routes: ping, system/health, gemdrive/volume, gemdrive/files (listing), runner, debug, debug/log accept GET and HEAD; a wrong method gives 405 with `Allow: GET, HEAD`;
+  - /api/v1/gemdrive/files/<rel>: GET and HEAD download, DELETE deletes, anything else 405 with `Allow: GET, HEAD, DELETE`; an empty <rel> is 404 not_found; PUT is intercepted before the router (7.4.5); a PUT whose path ends in `/rename` is 405 with `Allow: POST`;
+  - /api/v1/gemdrive/files/<rel>/rename: POST only (else 405 `Allow: POST`);
+  - /api/v1/gemdrive/folders/<rel>: POST creates, DELETE deletes, else 405 `Allow: POST, DELETE`; <rel>/rename: POST only; an empty <rel> is 404 not_found.
+- The request path is cut to 191 bytes before routing without any error (a longer path is silently truncated) [READ HS:714-717 with the buffer size HS:56].
+- **write_fs_error**, used wherever a file system call fails unexpectedly [READ HS:4674-4695]: the result is first reported to the card layer; then, if the card is no longer mounted, 503 no_sd_card; else not-enough-core gives 503 insufficient_memory; too many open files gives 503 too_many_open_files (the ST holds its share of the shared lock table); every other failure gives 500 disk_error. None of these carries Retry-After.
+- **Path pipeline for <rel> routes** (download, delete, folder create and delete, both renames' source, PUT): the URL path text is percent-decoded once (bad escape or %00 gives 400 bad_path; `+` stays a plus), normalised as in 7.3.2 (leading slash, repeated slashes and `.` removed, `..` and bytes below $20 or above $7F give 400 bad_path, letters upper-cased, and a result that does not fit the 192-byte buffer gives 400 name_too_long), then placed under the jail folder [READ HS:919-940, 991-1075, 3366-3392]. The listing takes its path from the query (decoded by the query parser) and normalises it without a second decode (7.4.4). A rename `to` is normalised without any decode (7.4.7).
+- **Name rule** (8.3), applied by `validate_8_3_last` to the **last path component only**, and only by PUT, folder create, and the target of both renames. Earlier components, and every component of download, delete, listing, folder delete and the rename source, get only the generic normaliser checks above. Rules for the last component (after upper-casing) [READ HS:1081-1155]:
+  - empty (cannot happen after normalising a non-root path) or starting with `.` or a space, or ending with `.` or a space: 400 bad_path;
+  - more than one dot: 400 bad_path;
+  - any byte below $20 or at or above $80, or one of `" * / : < > ? \ | + , ; = [ ]`: 400 bad_path (`$7F`, space inside the name and `~ ! @ # $ % ^ & ( ) - _ ' { } `` are accepted);
+  - empty stem (a name that is only an extension): 400 bad_path;
+  - stem longer than 8, or extension longer than 3: 400 name_too_long.
+  The name is stored exactly as the upper-cased text; the file system is not asked to make a short name [INFERRED: the handlers call the file system with the normalised text and do no short-name handling; long names are not accepted by this rule anyway].
+
+#### 7.4.1 ping
+
+GET or HEAD, no checks. 200 `{"ok":true,"version":"<RELEASE_VERSION>","uptime_s":<n>}`; `uptime_s` is whole seconds since the HTTP server's boot reference, as an unsigned integer. The version text is whatever the build was given (a build with no release version says `v0.0.1dev`); a v1.1.0 build says its own tag [READ HS:1284-1294; READ CMakeLists.txt:204-228].
+
+#### 7.4.2 system/health
+
+GET or HEAD, no checks (no SD card needed). 200; keys in this order [READ HS:2922-3027; READ health.c:493-538]:
+
+| Key | Type | Source | Hardware-bound? |
+|---|---|---|---|
+| `ok` | true | | no |
+| `version`, `build` | strings | build constants | no |
+| `debug` | boolean | true only in a debug build | no |
+| `uptime_s` | unsigned integer | RP uptime in seconds | no |
+| `heap` | object `total`, `free`, `min_free`, `sbrk_high_water` (unsigned integers, bytes) | RP heap measurements | yes |
+| `stack` | object `reserved`, `high_water`, `painted` (unsigned integers), `overflow` (boolean) | RP core-0 stack measurements | yes |
+| `code_in_ram` | unsigned integer | bytes of code copied to RAM | yes |
+| `reset` | object `reason` (string: `power_on`, `reset`, `panic`, `hardfault`, `hang`, `reboot`, `unknown`), `phase` (string or null), `pc`, `lr`, `sp` (strings of the form `0x` plus 8 lower-case hex digits, or null), `crash_count` (unsigned integer), `crash_loop` (boolean) | why the RP last rebooted | yes |
+| `watchdog` | boolean | whether the watchdog is running | yes |
+| `rom3_overruns` | unsigned integer | overruns of the cartridge-bus capture ring | yes |
+| `debugcap_dropped` | unsigned integer | the debug ring's `bytes_dropped` (7.4.9) | yes |
+| `usbcdc_dropped` | unsigned integer | bytes lost on the USB serial port | yes |
+| `wifi` | object `link_up` (boolean), `power_save` (unsigned integer, or null when the radio will not say), `rejoins`, `unreachable` (unsigned integers) | Wi-Fi supervision | yes |
+
+- `reset.phase` is a string (`boot`, `main_loop`, `wifi_connect`, `http_request`, `http_wait`, `gemdrive`, `flash_write`, or `unknown`) only when reason is `hang`, else null. `pc` and `sp` are strings only for reasons `panic` and `hardfault`; `lr` only for `hardfault`; all others null.
+- A build with the network statistics option adds an `lwip` object of five `[used,max,err]` arrays after `wifi`; the comment says this is for debug builds, so a normal build has no `lwip` key [READ HS:2999-3016, 2955-2960].
+- Nothing here can be derived from the ST side; an emulator has to invent plausible values for every hardware-bound key.
+
+#### 7.4.3 volume
+
+GET or HEAD; no card gives 503 no_sd_card at the router. 200 `{"ok":true,"total_b":<n>,"free_b":<n>,"fs_type":"<s>"}` [READ HS:1306-1330]:
+- `fs_type` is one of `FAT12`, `FAT16`, `FAT32`, `EXFAT`, `UNKNOWN`;
+- `total_b` is (cluster count - 2 reserved entries) times the cluster size in bytes; `free_b` is the free-cluster count times the cluster size; both unsigned 64-bit integers, for the **whole card volume**, not the jail folder. They come from the file system's own free-space query;
+- a failure of that query goes through write_fs_error (7.4.0).
+
+#### 7.4.4 Listing (GET or HEAD /api/v1/gemdrive/files)
+
+Checks in order [READ HS:3247-3392]:
+1. No card: 503 no_sd_card (router).
+2. Query `path`: absent or empty means `/`. If the key appears in the query but its value cannot be read (a decoded value of 192 bytes or more, or a bad percent escape), 400 bad_path.
+3. Normalise and jail (no second decode; the 8.3 rule is not applied): bad bytes or `..` is 400 bad_path; a too-long result is **400 bad_path** here (not name_too_long).
+4. Stat: no such entry is 404 not_found, except for the root (`/` or empty), which proceeds; other failures go through write_fs_error; a file gives 422 is_file.
+5. Open the folder (failure through write_fs_error).
+6. The status line and headers are queued: `HTTP/1.1 200 OK`, `Server`, `Connection: close`, `Content-Type: application/json`, `Transfer-Encoding: chunked`, no Content-Length. HEAD then gets the headers and the end-of-stream marker `0\r\n\r\n` with no entries.
+7. **A normalised path of 48 bytes or more ends the request here with no answer.** The opening text of the body (`{"ok":true,"path":"` + the normalised path + `","entries":[`) is built in an 80-byte buffer; it is 32 bytes plus the path, and when it does not fit below 80 the handler closes the connection without sending a chunk. The path counted is the normalised one (leading slash, upper case), not the jail prefix. The headers of step 6 are already queued but not flushed with the close; whether a client sees them depends on how lwIP flushes on close, which I did not trace. This is a fixed buffer, and it matches the owner's measured 48 [READ HS:3336-3345; INFERRED for the flush].
+8. Body: chunked encoding, each chunk `<hex size>\r\n<bytes>\r\n`, ended by `0\r\n\r\n`. The JSON is `{"ok":true,"path":"<normalised>","entries":[ ... ],"truncated":<bool>}` plus a line feed, split across chunks wherever the 1,024-byte staging buffer fills (about 640 bytes of entries per chunk) [READ HS:3092-3245].
+9. Each entry: `{"name":"<NAME>","size":<n>,"is_dir":<bool>,"mtime":<"..."|null>}` separated by commas, keys in that order. `name` is the stored name with ASCII letters upper-cased (not JSON-escaped); `size` is an unsigned integer, 0 for folders; `mtime` is `YYYY-MM-DDTHH:MM:SS` in the card's own FAT timestamp (no zone, seconds in steps of 2, year 1980 to 2107) or null when the FAT date field is zero [READ HS:1262-1280, 3105-3156].
+10. Order is the order the file system returns entries (directory order on the card), not sorted; `.` and `..` do not appear; hidden and system entries are not filtered by the handler [READ HS:3180-3190; INFERRED for the file system's own omissions].
+11. `truncated` is true when the handler stopped at its limit of 1,000 entries. The limit is tested before the next entry is read, so **a folder holding exactly 1,000 entries also reports true** [READ HS:3165-3175].
+
+#### 7.4.5 PUT /api/v1/gemdrive/files/<rel>[?overwrite=0|1]
+
+A PUT whose path starts with the files prefix is handled before the router, so the router's no-card test and its 256-byte body cap do not apply [READ HS:837-856]. Checks in order [READ HS:3964-4108]:
+1. 503 busy (JSON body, `Retry-After: 1`) when another download, upload or adv/load body is in flight (one shared flag).
+2. A path ending in `/rename`: 405 `Allow: POST`; an empty <rel>: 404 not_found.
+3. 411 length_required when there is no Content-Length (a chunked request was already refused with 411 earlier).
+4. 413 payload_too_large when Content-Length is above 4,194,304 (exactly 4 MiB is accepted).
+5. Path pipeline of 7.4.0: 400 bad_path or name_too_long. The root: **409 conflict**. 8.3 rule on the last component: 400 bad_path or name_too_long.
+6. `overwrite`: absent means 0; the value 0 or 1; any other value is 400 bad_query. A value that cannot be decoded into 8 bytes counts as absent.
+7. Stat: an existing **folder** is 409 is_directory (whatever `overwrite` says); an existing file with overwrite 0 is 409 conflict; any other stat failure besides "no file" or "no path" goes through write_fs_error. A missing parent folder gives "no path" here, which falls through to step 8.
+8. Open for writing with create-or-truncate, **in place** (no temporary name). A missing parent gives **404 not_found**; other failures go through write_fs_error. With no card the request fails at step 7 or here, through write_fs_error (503 no_sd_card) [INFERRED].
+9. The shared body flag is taken; the bytes that arrived with the headers are written; the rest are written as they arrive, in pieces of at most 1,024 bytes. A write error answers through write_fs_error (500 disk_error unless it maps otherwise).
+10. When Content-Length bytes have been written the file is closed. A close failure gives 500 disk_error and the file is deleted. Otherwise: **201 Created** with `Location: /api/v1/gemdrive/files<normalised path>` (for example `/api/v1/gemdrive/files/GAMES/A.TOS`) when the file did not exist, or **200** with no Location when it did; body `{"ok":true,"path":"<normalised>","size":<n>}` where `size` is the number of bytes received [READ HS:3921-3962].
+- **Partial uploads.** If the connection ends before the body is complete (peer abort, error, or 20 seconds with no traffic in either direction), the half-written file is closed and **deleted**, whether or not it replaced an older file; with overwrite 1 the original is already gone because the open truncated it [READ HS:379-409, 612-660, 3921-3935].
+- Content-Length 0 creates an empty file at once.
+
+#### 7.4.6 Download (GET or HEAD /api/v1/gemdrive/files/<rel>)
+
+Checks in order [READ HS:3698-3893]:
+1. No card: 503 no_sd_card (router).
+2. Another body transfer in flight: 503 busy with a JSON body and `Retry-After: 1`.
+3. Path pipeline: 400 bad_path or name_too_long. No 8.3 check. The root: 404 not_found.
+4. Stat: 404 not_found; a folder 404 is_directory; other failures through write_fs_error.
+5. Range, when the header is present. Accepted forms: `bytes=A-B`, `bytes=A-` and `bytes=-N` (one range; a comma, a missing `bytes=` prefix or no dash is invalid). Numbers are read with a plain integer conversion. Any failure is **416** with code `range_invalid`, header `Content-Range: bytes */<size>` (headers in the order Server, Connection, Content-Range, Content-Type, Content-Length) and a JSON body. 416 is given for: an invalid form; a suffix of 0; any range on an empty file; a start at or beyond the size; a start after the end. An end beyond the last byte is clamped to the last byte; a suffix longer than the file gives the whole file [READ HS:760-800, 3739-3796].
+6. Success. A request is answered 206 only when it is a true sub-range (start not 0, or end short of the last byte). **A range covering the whole file (`bytes=0-`) gets 200 with no Content-Range.** Headers, in order: `Server`, `Connection: close`, `Accept-Ranges: bytes`, `Content-Range: bytes <start>-<end>/<size>` (206 only), `Content-Type: application/octet-stream`, `Content-Length: <bytes sent>`. The body is the raw bytes. HEAD gives the same headers and no body (the 503 flag is released at once). An empty file gives 200 with Content-Length 0 [READ HS:3798-3893].
+- The body flag is held for the whole transfer. A read error mid-body closes the connection with the answer already half sent.
+
+#### 7.4.7 Rename (files and folders)
+
+Both are POST with a JSON body {"to": "..."} [READ HS:4160-4278, 3505-3680]. Checks in order:
+1. 411 length_required (Content-Length 0); 415 unsupported_media (not application/json); the router's 413 for a body over 256 bytes.
+2. Read `to`: malformed JSON or a value of 192 bytes or more is 422 bad_json; a missing or non-string `to` is 422 unprocessable. The JSON scanner is the one of 7.3.2.
+3. Source path pipeline (7.4.0): 400 bad_path or name_too_long.
+4. Source is the root: **404 not_found for files, 409 conflict for folders**.
+5. Target: `to` is **not** percent-decoded and is always read **from the jail root** (leading slash implied), never relative to the source's folder; so `"to":"NEW.TXT"` moves the item to the root. It is normalised (400 bad_path for `..` or bad bytes, 400 name_too_long if too long), then the 8.3 rule applies to its last component (400 bad_path or name_too_long). A target that is the root is 409 conflict.
+6. Files: source stat: 404 not_found; a folder 404 is_directory. A target equal to the source answers 200 at once. A target that exists (file or folder) is 409 conflict; the target is never overwritten.
+7. Folders, instead of step 6: a target equal to the source answers **200 before the source is checked, so it succeeds for a source that does not exist**; a target below the source is 422 unprocessable (the code is not `cycle`); source stat: 404 not_found, or 404 is_file for a file; an existing target is 409 conflict.
+8. The rename call: a missing parent folder of the target gives 404 not_found; "exists" gives 409 conflict; other failures through write_fs_error. Renames may cross folders; the file system moves the entry.
+9. Success 200 `{"ok":true,"from":"<normalised source>","to":"<normalised target>"}` plus a line feed.
+- Every cause of a 422 here: `bad_json`, `unprocessable` (missing or non-string `to`; folder moved into its own subtree).
+
+#### 7.4.8 Folder create and delete, file delete
+
+- **POST folders/<rel>** [READ HS:3395-3458]: path pipeline (400); root is 409 conflict; 8.3 rule on the last component (400 name_too_long or bad_path); stat says the path exists (a folder **or a file**): 409 conflict; the make-folder call: missing parent 404 not_found, "exists" 409 conflict, other failures through write_fs_error. Success **201 Created**, `Location: /api/v1/gemdrive/folders<normalised path>`, body `{"ok":true,"path":"<normalised>"}`. The parent is never created for you.
+- **DELETE folders/<rel>** [READ HS:3460-3503]: path pipeline; root is 409 conflict; stat: 404 not_found; a file is **404 is_file**; unlink "denied" is **409 conflict**, which covers a non-empty folder, a folder the ST holds open, and a read-only attribute; success **204** with Content-Length 0 and no body.
+- **DELETE files/<rel>** [READ HS:4112-4158]: path pipeline; the root is **404 not_found**; stat: 404 not_found; a folder is **404 is_directory**; unlink "denied" (open on the ST side, or read-only) is 409 conflict; success 204 with no body.
+- 204 answers still carry `Content-Type: application/json` and `Content-Length: 0`.
+
+#### 7.4.9 Debug status and log
+
+- **GET /api/v1/debug** [READ HS:2682-2715]: 200 `{"ok":true,"firmware_mode":<bool>,"ring_used":<n>,"ring_capacity":<n>,"bytes_dropped":<n>,"usbcdc_attached":<bool>,"usbcdc_dropped":<n>}` plus a line feed; numbers are unsigned. `firmware_mode` is the one-way flag set when G, U or the countdown commits firmware mode (6). `ring_capacity` is the debug ring size (8192, 6). `bytes_dropped` is "always 0" per the handler's own description of the producer-side count.
+- **GET /api/v1/debug/log** [READ HS:2723-2797, 612-640]: 200 with headers `Server`, `Connection: close`, `Content-Type: application/octet-stream`, `Transfer-Encoding: chunked`. The connection stays open until the client leaves; each chunk is whatever the ring holds for that connection (up to 1,024 bytes), sent when new bytes appear; no empty chunk is ever sent, so the stream never ends from the server side. The reader starts at the present position, so only bytes emitted after the request arrive. HEAD gets the headers and the end marker. The idle sweeper skips this connection. It is served on the same port 80 as everything else, and it occupies one of the two connection slots.
 
 ## 8. Breakpoint sites
 
@@ -1284,6 +1409,14 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
      - The cmdline length test (400 bad_request) is dead code: the JSON scanner refuses a 128-byte cmdline first with 422 bad_json. A 127-byte path is cut to 126 bytes when staged for the ST (7.3.2).
      - The 500 no_snapshot answers of meminfo, adv/meminfo and adv/load cannot be reached (7.3.3, 7.3.6).
      - The state endpoint writes cwd and last_path into the JSON without escaping (7.3.1).
+   - File and listing routes, added in the second pass:
+     - A listing whose normalised path is 48 bytes or longer closes the connection with no answer, because of an 80-byte buffer for the opening text (7.4.4).
+     - A folder with exactly 1,000 entries reports `truncated: true` (7.4.4).
+     - A failed or interrupted PUT with overwrite 1 has already truncated the old file and then deletes the partial one, so the original is lost (7.4.5).
+     - Folder rename to itself answers 200 for a source that does not exist (7.4.7). A rename `to` is read from the jail root, not from the source's folder, and is not percent-decoded (7.4.7).
+     - A download of the whole file as `bytes=0-` answers 200, not 206 (7.4.6).
+     - The 8.3 rule is applied to the last component only, so deeper components are not checked; listing a too-long path says bad_path while every other route says name_too_long (7.4.0, 7.4.4).
+     - A request path longer than 191 bytes is truncated without error (7.4.0).
 4. **Timing.** The loop-count-to-seconds figures are estimates. In Hatari the emulator now holds the ST inside the wait-loop breakpoint while the host works (section 10); before that, each wait ran for one to three frames of emulated time, which let TOS 1.04's timer C overwrite the AUTO runner's basepage. How long a real RP takes to answer, and so how often that overwrite happens on a real ST, is not measured.
 5. **Hatari capabilities not checked.**
    - Whether Hatari's debugger can break on data reads in $FBFF00-$FBFFFF (needed for the debug window).
@@ -1307,3 +1440,10 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
    - The adv/load per-segment drain code was read only for its chunk accounting; a request whose body arrives in many small segments was not traced for off-by-one at chunk boundaries.
    - The jail folder name comes from an aconfig setting (default `/devops`); the setting's other values and its validation were not read.
    - How the ST reacts to a sentinel the RP leaves set after a timeout was not read in this pass beyond 5.2 and 5.5.
+12. **Second pass: not determined or not read.**
+   - Whether a client sees the queued headers when the listing handler closes on a path of 48 bytes or more (7.4.4): it depends on lwIP's close behaviour, not traced.
+   - The file system's own behaviour behind the calls (what the stat, open-for-create, make-folder and rename calls return for a name that matches an existing entry only by case or by a long name; what the directory reader omits; the maximum long-name length setting). The handlers were read, the file system library was not.
+   - `RELEASE_VERSION` and `RELEASE_BUILD_ID` values of the v1.1.0 image, the aconfig `GEMDRIVE_FOLDER` value on the owner's card, and the debug ring size beyond the 8192 stated in section 6.
+   - Behaviour of the debug-log connection when a second client connects (the pool has two slots; not exercised).
+   - The wait on the card layer (`sdcard_noteResult`, `sdcard_isMounted`) was not read, so the exact conditions for the unmounted answer are as stated by the handler comments only.
+   - The Wi-Fi supervision counters and the health values were read as sources only; no value was observed.
