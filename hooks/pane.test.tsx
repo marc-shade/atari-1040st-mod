@@ -16,6 +16,8 @@ const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: true
 // The recorded lines carry a documentation address and a neutral home folder in place of the machine they came from.
 const HOST = '192.0.2.10'
 const TOOL = 'mcp__atari-1040st__atari'
+// The test runner's own timer; the mod's d.ts declares no DOM or Node timers.
+declare const setTimeout: (f: () => void, ms: number) => unknown
 
 // floppylab.py probe: the TEAC drive with a 2HD disk in it (captured 2026-10-24, same shape on 2026-11-10).
 const PROBE_LINE = JSON.stringify({
@@ -624,4 +626,26 @@ test('a remote click timeout describes the last ACK without reporting success', 
   const result = await $.command.run({ command: 'atari', args: 'rc click 83 106', ...TYPED })
   expect(result.text).toContain('remote click failed: timeout')
   expect(result.text).toContain('last seen: ACK 0000abcd 7 ok, mouse 10, 20, rez 0')
+})
+
+test('on target st, the default, the first line names no target and the cartridge buttons reach the configured cartridge; target emu needs an emulated one', { options: { host: '192.0.2.77' } }, async ($, on) => {
+  const seen = engine(on, 'devops')
+  await $.session.start(START)
+  expect((await $.command.run({ command: 'atari', args: 'target emu', ...TYPED })).text).toMatch(/^target emu refused: no emulator is running/)
+  expect((await $.command.run({ command: 'atari', args: 'target st', ...TYPED })).text).toMatch(/^target st: cart, card, st and rc reach the real cartridge at 192\.0\.2\.77/)
+  await $.command.run({ command: 'atari', args: 'view card', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const tree = (await ui.drawn()) as unknown as { children?: unknown[] }
+  expect(JSON.stringify(tree.children?.[0] ?? null)).toMatch(/ATARI 1040ST/)
+  expect(JSON.stringify(tree.children?.[0] ?? null)).not.toMatch(/target/)
+  const from = seen.ran.length
+  for (const key of ['cart', 'ls-root', 'apps']) await ui.press({ key })
+  const done = () => seen.ran.slice(from).filter(a => a.includes('"--host"'))
+  for (let t = 0; t < 300 && !(done().some(a => a.includes('"ls"')) && done().some(a => a.includes('"apps"'))); t++) await new Promise<void>(r => setTimeout(r, 10))
+  await ui.unmount()
+  expect(done().length).toBeGreaterThan(2)
+  for (const a of done()) {
+    expect(a).toContain('"--host","192.0.2.77"')
+    expect(a).toContain('"SIDECART_HOST":"192.0.2.77"')
+  }
 })

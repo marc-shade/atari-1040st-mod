@@ -178,6 +178,10 @@ type Rig = {
   job?: (argv: string[]) => { lines: string[]; code: number; hold?: Promise<void> } | undefined
   /** the USB probe at session start finds no drive: the view has nothing to report */
   noProbe?: boolean
+  /** exit code and lines of any other worker (card.py, sidecart.py, ...) run as a process; left out, the defaults below */
+  worker?: (argv: string[]) => { code: number; lines: string } | undefined
+  /** the target an earlier copy of the mod left in the store: answered until the mod writes its own */
+  staleTarget?: string
 }
 type Seen = {
   ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; opens: number; emulator?: Record<string, unknown>
@@ -185,6 +189,10 @@ type Seen = {
   views: string[]; log: { text: string; level: string }[]
   /** emu.py eject calls and write-job spawns, in the order they happened */
   order: string[]
+  /** every process run or spawned, with the environment the mod gave it, in order */
+  calls: { argv: string[]; env: Record<string, string> }[]
+  /** every value the target atom was set to, in order */
+  targets: string[]
 }
 
 /** The captured line for `emu.py ARGS`: the one printed for those arguments, or for the same verb. */
@@ -211,7 +219,7 @@ function verbLine(args: string[]): { code: number; line: string } {
 }
 
 function engine(on: On, rig: Rig): Seen {
-  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [], opens: 0, views: [], log: [], order: [] }
+  const seen: Seen = { ran: [], spawned: [], blits: [], sets: [], reads: [], opens: 0, views: [], log: [], order: [], calls: [], targets: [] }
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : rig.env?.[e.name] }))
   on('fs.read', (_, e) => {
     seen.reads.push(e.path)
@@ -235,11 +243,16 @@ function engine(on: On, rig: Rig): Seen {
     return { value: rig.blit?.(e as unknown as Record<string, unknown>) ?? {} }
   })
   let stale = rig.stale
+  let staleTarget = rig.staleTarget
   on('state.set', ($, e, next) => {
     const key = (e as unknown as { key?: string }).key
     seen.sets.push(String(key))
     const stored = (e as unknown as { value?: { value?: unknown } }).value?.value
     if (key === 'view') seen.views.push(String(stored))
+    if (key === 'target') {
+      staleTarget = undefined
+      seen.targets.push(String(stored))
+    }
     if (key === 'log') seen.log = stored as Seen['log']
     if (key === 'emulator') {
       stale = undefined
@@ -255,13 +268,22 @@ function engine(on: On, rig: Rig): Seen {
       const read = (got as { value?: { version?: number } }).value
       return { value: { ...read, value: { shape: 'emulator-1', value: stale } } } as unknown as typeof got
     }
+    if (staleTarget && (e as unknown as { key?: string }).key === 'target') {
+      const read = (got as { value?: { version?: number } }).value
+      return { value: { ...read, value: { shape: 'target-1', value: staleTarget } } } as unknown as typeof got
+    }
     return got
   })
   on('process.run', (_, e) => {
     const argv = [...(e as unknown as { argv: string[] }).argv]
     seen.ran.push(argv)
+    seen.calls.push({ argv, env: { ...(e as unknown as { init?: { env?: Record<string, string> } }).init?.env } })
     let out = '', code = 0
-    if (argv.some(a => a.endsWith('/emu.py'))) {
+    const own = argv.some(a => a.endsWith('/emu.py')) ? undefined : rig.worker?.(argv)
+    if (own) {
+      out = own.lines
+      code = own.code
+    } else if (argv.some(a => a.endsWith('/emu.py'))) {
       const verb = argv[argv.findIndex(a => a.endsWith('/emu.py')) + 1]
       if (verb === 'eject') seen.order.push('eject')
       const own = rig.verb?.(argv)
@@ -280,6 +302,7 @@ function engine(on: On, rig: Rig): Seen {
   on('process.spawn', async function* (_, e) {
     const argv = [...(e as unknown as { argv: string[] }).argv]
     seen.spawned.push(argv)
+    seen.calls.push({ argv, env: { ...(e as unknown as { env?: Record<string, string> }).env } })
     if (argv.some(a => a.endsWith('/emu.py'))) {
       for (;;) {
         const item = await rig.serve.next()
@@ -1281,4 +1304,417 @@ test('help and the view verb know the emulator', async ($, on) => {
   expect(help).not.toContain('20 ms')
   expect(await cmd($, 'emulator')).toMatch(/emulator running/)
   expect(await cmd($, 'view nowhere')).toMatch(/view is one of studio, floppies, card, library, rig, emulator/)
+})
+
+// ---------------------------------------------------------------- the emulated cartridge and the target
+
+// Printed by the real scripts/emu.py serve --cart devops, and by card.py against its HTTP interface (2026-11-30,
+// Hatari 2.6.1, TOS 1.00, the DevOps v1.1.0 cartridge image; /data/retro/build/sidecart-emu/task6/capture.py, run with
+// the argv and environment the mod builds, under an ATARI_HOME and picture folder of its own). ATARI_HOME and the
+// picture folder are rewritten as above; the CART_* lines of one serve run share its address.
+const CART_STARTING = "{\"state\": \"starting\", \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"floppy\", \"a\": null, \"b\": null, \"copy\": false, \"fps\": 10, \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"tools\": null, \"ev\": \"emu\", \"t\": 1796075439.142}"
+const CART_RUNNING = "{\"state\": \"running\", \"pid\": 13, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"floppy\", \"a\": null, \"b\": null, \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 10, \"a_mounted\": \"/home/user/atari-st/emu/run/a-blank.st\", \"b_mounted\": null, \"a_blank\": true, \"a_copy\": null, \"b_copy\": null, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"setup\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 0, \"muted\": [], \"commands\": 0, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:44575\"}, \"ev\": \"emu\", \"t\": 1796075439.381}"
+const CART_FRAME = "{\"n\": 1, \"w\": 320, \"h\": 200, \"rez\": 0, \"rgb\": \"/dev/shm/atari-emu-1000/screen-320x200.rgb\", \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"cells\": \"/dev/shm/atari-emu-1000/cells-80x30-quad.bin\", \"ev\": \"frame\", \"t\": 1796075439.382}"
+const CART_STATUS = "{\"state\": \"status\", \"fps\": 0.5, \"accessory\": \"off\", \"a\": null, \"b\": null, \"a_copy\": null, \"b_copy\": null, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"setup\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 0, \"muted\": [], \"commands\": 0, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:44575\"}, \"fps_cap\": 8, \"why\": \"decoding and drawing one picture takes 57 ms for this screen and cell grid, so at most 8 pictures a second\", \"ev\": \"emu\", \"t\": 1796075439.382}"
+/** `emu.py status` of that run, once the ST's HELLO was in */
+const CART_STATUS_VERB = "{\"running\": true, \"state\": \"running\", \"serve_pid\": 10, \"pid\": 13, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"floppy\", \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"accessory\": \"off\", \"fps\": 1.0, \"fps_max\": 10, \"n\": 6, \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"a\": null, \"a_mounted\": \"/home/user/atari-st/emu/run/a-blank.st\", \"a_copy\": null, \"b\": null, \"b_mounted\": null, \"b_copy\": null, \"a_blank\": true, \"w\": 320, \"h\": 200, \"rez\": 0, \"speed\": 1.0, \"speed_run\": 0.8768, \"speed_run_s\": 4.094, \"speed_run_emulated_s\": 3.59, \"render_ms\": {\"0\": 25.9}, \"resent\": 0, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"setup\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 0, \"muted\": [], \"commands\": 1, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:44575\"}, \"ev\": \"emu_status\", \"t\": 1796075443.599}"
+/** sidecart.py status against that run's interface: the runner idle */
+const CART_SIDECART = "{\"ok\": true, \"host\": \"127.0.0.1:44575\", \"ip\": null, \"version\": \"v1.1.0\", \"uptime_s\": 4, \"wifi\": null, \"heap_free\": null, \"crash_count\": null, \"volume\": {\"total_b\": 999450574848, \"free_b\": 281986019328, \"fs\": \"UNKNOWN\", \"error\": null}, \"runner\": {\"active\": false, \"busy\": false, \"cwd\": \"\", \"last_command\": null, \"last_path\": null, \"last_exit_code\": null}, \"debug\": {\"ring_used\": 0, \"bytes_dropped\": 0, \"usbcdc_attached\": false}, \"ev\": \"sidecart\", \"t\": 1796075444.097}"
+/** another run: G pressed at the setup screen (emu.py tap 22) moves the cartridge's mode to gemdrive */
+const CART_RUNNING_G = "{\"state\": \"running\", \"pid\": 51, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"floppy\", \"a\": null, \"b\": null, \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 10, \"a_mounted\": \"/home/user/atari-st/emu/run/a-blank.st\", \"b_mounted\": null, \"a_blank\": true, \"a_copy\": null, \"b_copy\": null, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"setup\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 0, \"muted\": [], \"commands\": 0, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:41619\"}, \"ev\": \"emu\", \"t\": 1796075451.123}"
+const CART_STATUS_GEM = "{\"state\": \"status\", \"fps\": 0.5, \"accessory\": \"off\", \"a\": null, \"b\": null, \"a_copy\": null, \"b_copy\": null, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"gemdrive\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 0, \"muted\": [], \"commands\": 4, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:41619\"}, \"speed\": 0.74, \"ev\": \"emu\", \"t\": 1796075455.181}"
+/** card.py ls / against that run, the card folder holding a file and a folder */
+const CART_LS = "{\"path\": \"/\", \"entries\": [{\"name\": \"README.TXT\", \"size\": 14, \"is_dir\": false}, {\"name\": \"TOOLS\", \"size\": 0, \"is_dir\": true}], \"mode\": \"devops\", \"ev\": \"listing\", \"t\": 1796075455.379}"
+/** another run, started with --cart-latency 250 --cart-mute 40 */
+const CART_RUNNING_LM = "{\"state\": \"running\", \"pid\": 32, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"floppy\", \"a\": null, \"b\": null, \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 10, \"a_mounted\": \"/home/user/atari-st/emu/run/a-blank.st\", \"b_mounted\": null, \"a_blank\": true, \"a_copy\": null, \"b_copy\": null, \"cart\": {\"app\": \"devops\", \"version\": \"1.1.0\", \"mode\": \"setup\", \"card\": \"/home/user/atari-st/emu/card\", \"latency_ms\": 250, \"muted\": [40], \"commands\": 0, \"not_emulated\": [\"Booster\", \"File Manager\", \"Drives Emulator\", \"debug window\", \"terminal (Esc)\", \"setup key o (GEMDRIVE folder)\", \"setup key d (drive letter)\", \"setup key r (reloc)\", \"setup key t (memtop)\"], \"api\": \"127.0.0.1:35977\"}, \"ev\": \"emu\", \"t\": 1796075445.052}"
+/** serve --cart devops with no cartridge image installed: one error line, exit 5 */
+const NO_ROM = "{\"error\": \"cannot read the cartridge image /home/user/atari-st/cart/devops.rom: No such file or directory (install the cartridge image with: cartemu.py rom --from FILE)\", \"ev\": \"error\", \"t\": 1796075438.624}"
+
+
+const API = '127.0.0.1:44575'
+/** The cartridge address of the mod's configuration in these tests: its default. No test holds a real device's address. */
+const REAL = 'sidecart.local'
+const re = (text: string) => new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+// The test runner's own timer (the engine's clock is mocked, this one is not); the mod's d.ts declares no DOM or Node timers.
+declare const setTimeout: (f: () => void, ms: number) => unknown
+/** Wait on real time (the kit ends serve's stream after 10 s of wall time, and each settle costs about a second of it). */
+async function waitFor(pred: () => boolean, ms = 3000): Promise<boolean> {
+  for (let t = 0; t < ms; t += 10) {
+    if (pred()) return true
+    await new Promise<void>(r => setTimeout(r, 10))
+  }
+  return pred()
+}
+const ticks = async (k = 10) => { for (let i = 0; i < k; i++) await new Promise<void>(r => setTimeout(r, 5)) }
+
+/** Start an emulator with the emulated cartridge, serve answering at once as it printed. */
+async function startedCart($: Engine, serve: Serve, args = 'emu start --cart devops'): Promise<string> {
+  serve.send(CART_STARTING)
+  serve.send(CART_RUNNING, CART_FRAME, CART_STATUS)
+  return cmd($, args)
+}
+
+type Hit = { script: string; host: string | undefined; env: string | undefined }
+/** The networked workers run or spawned since `from`: script, --host and SIDECART_HOST. */
+function hostsSince(seen: Seen, from: number): Hit[] {
+  return seen.calls.slice(from).filter(c => c.argv.includes('--host')).map(c => ({
+    script: (c.argv.find(a => a.endsWith('.py')) ?? '').split('/').pop() ?? '', host: c.argv[c.argv.indexOf('--host') + 1], env: c.env.SIDECART_HOST,
+  }))
+}
+/** What went anywhere but `want` (an empty list passes), or that nothing networked ran at all. */
+function offTarget(what: string, hosts: Hit[], want: string): string[] {
+  if (hosts.length === 0) return [`${what}: no networked worker ran`]
+  return hosts.filter(h => h.host !== want || h.env !== want).map(h => `${what}: ${h.script} --host ${String(h.host)}, SIDECART_HOST ${String(h.env)}`)
+}
+
+/** Each verb under the target: the worker calls it made that did not go to `want`. */
+async function routes($: Engine, seen: Seen, verbs: string[], want: string, detached = false): Promise<string[]> {
+  const wrong: string[] = []
+  for (const verb of verbs) {
+    const from = seen.calls.length
+    const reply = await cmd($, verb)
+    // a disk job goes on detached: wait for what it runs after its child (the runner's status)
+    if (detached) await waitFor(() => hostsSince(seen, from).length >= 2)
+    wrong.push(...offTarget(`${verb} (${reply.slice(0, 120)})`, hostsSince(seen, from), want))
+  }
+  return wrong
+}
+
+/** Session, an emulated cartridge, and the target on it. */
+async function underEmu($: Engine, on: On, rig: Omit<Rig, 'serve'> = {}) {
+  const clock = mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve, ...rig })
+  await $.session.start(START)
+  await startedCart($, serve)
+  const said = await cmd($, 'target emu')
+  return { clock, serve, seen, said }
+}
+
+/** every job a test spawns ends at once with no lines */
+const quick = () => ({ lines: [] as string[], code: 0 })
+
+test('emu start --cart devops hands serve the cartridge options and never the hd boot; the tool takes cart, latency and mute', async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve })
+  await $.session.start(START)
+  serve.send(CART_STARTING)
+  serve.send(CART_RUNNING, CART_FRAME, CART_STATUS)
+  const text = await cmd($, 'emu start --cart devops --cart-latency 250 --cart-mute 40')
+  expect(text).toMatch(/emulator running: .*boots from A:/)
+  expect(text).toMatch(re(`cartridge devops 1.1.0 (emulated): setup screen, card folder /home/user/atari-st/emu/card, HTTP ${API}`))
+  expect(text).toMatch(/\/atari target emu sends cart, card, st and rc to it/)
+  const serves = () => seen.spawned.filter(a => a.some(x => x.endsWith('/emu.py'))).map(a => a.slice(3))
+  expect(serves()[0]).toEqual(['serve', '--cart', 'devops', '--cart-latency', '250', '--cart-mute', '40', '--cols', '80', '--rows', '30', '--style', 'quad'])
+  expect(await cmd($, 'emu stop')).toMatch(/emulator stopped/)
+  serve.send(CART_STARTING, CART_RUNNING)
+  expect(await tool($, { action: 'emu_start', cart: 'devops', latency: 0, mute: 3, image: 'GAME.ST' })).toMatch(/emulator running/)
+  expect(serves()[1]).toEqual(['serve', '--image', GAME, '--cart', 'devops', '--cart-latency', '0', '--cart-mute', '3', '--cols', '80', '--rows', '30', '--style', 'quad'])
+  for (const argv of serves()) expect(argv.includes('--boot')).toBe(false)
+})
+
+test('start refuses bad cartridge options before any process starts', async ($, on) => {
+  mock.clock(on)
+  const seen = engine(on, { serve: fakeServe() })
+  await $.session.start(START)
+  for (const [input, message] of [
+    [{ action: 'emu_start', cart: 'booster' }, /--cart takes devops/],
+    [{ action: 'emu_start', latency: 100 }, /need --cart devops/],
+    [{ action: 'emu_start', mute: 2 }, /need --cart devops/],
+    [{ action: 'emu_start', cart: 'devops', latency: 10001 }, /whole number of ms from 0 to 10000/],
+    [{ action: 'emu_start', cart: 'devops', latency: 2.5 }, /whole number of ms from 0 to 10000/],
+    [{ action: 'emu_start', cart: 'devops', mute: 0 }, /counts commands from 1/],
+    [{ action: 'emu_start', cart: 'devops', mem: 4 }, /1 MB only/],
+  ] as const) {
+    expect(await tool($, input)).toMatch(message)
+  }
+  expect(await cmd($, 'emu start --cart-latency 5')).toMatch(/need --cart devops/)
+  // --cart with no word after it is read as the IMAGE, and refused as a path that starts with '-'
+  expect(await cmd($, 'emu start --cart')).toMatch(/a path cannot start with '-'/)
+  expect(seen.spawned.length).toBe(0)
+})
+
+test('a cartridge start with no cartridge image installed: the reply is serve\'s words, which say how to install it', async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  engine(on, { serve })
+  await $.session.start(START)
+  serve.send(NO_ROM)
+  serve.end(5)
+  const text = await cmd($, 'emu start --cart devops')
+  expect(text).toMatch(re('did not start: cannot read the cartridge image /home/user/atari-st/cart/devops.rom: No such file or directory (install the cartridge image with: cartemu.py rom --from FILE)'))
+  expect(text).toMatch(/exit 5/)
+})
+
+test('the Emulator view shows the emulated cartridge: app, mode, card folder, address and what is not emulated; status events move the mode on', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  engine(on, { serve })
+  await $.session.start(START)
+  serve.send(CART_STARTING)
+  serve.send(CART_RUNNING_G, CART_FRAME)
+  await cmd($, 'emu start --cart devops')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = async () => (await ui.find({ type: 'Text', text: /^cartridge / }))?.text ?? ''
+  expect(await line()).toMatch(re('cartridge devops 1.1.0 (emulated): setup screen, card folder /home/user/atari-st/emu/card, HTTP 127.0.0.1:41619'))
+  const missing = (await ui.find({ type: 'Text', text: /^not emulated: / }))?.text ?? ''
+  for (const x of ['Booster', 'File Manager', 'Drives Emulator', 'debug window', 'terminal (Esc)', 'setup key o (GEMDRIVE folder)', 'setup key t (memtop)']) expect(missing).toContain(x)
+  // the workers' debug tail does not reach the emulated cartridge (sidecart.py's DebugTail: Task 5's known limit)
+  expect(missing).toMatch(/st log/)
+  await serve.feed(CART_STATUS_GEM)
+  expect(await line()).toMatch(/^cartridge devops 1\.1\.0 \(emulated\): GEMDRIVE \(G\), card folder/)
+  await ui.unmount()
+  // a desktop surface shows the same lines
+  const desk = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await desk.find({ type: 'Text', text: /^cartridge / }))?.text).toMatch(/GEMDRIVE \(G\)/)
+  await desk.unmount()
+})
+
+test('a cartridge answering late and a muted command: the start reply, emu status and the view say so', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  engine(on, { serve, verb: argv => (argv.includes('status') ? { code: 0, lines: CART_STATUS_VERB } : undefined) })
+  await $.session.start(START)
+  serve.send(CART_STARTING)
+  serve.send(CART_RUNNING_LM, CART_FRAME)
+  const text = await tool($, { action: 'emu_start', cart: 'devops', latency: 250, mute: 40 })
+  expect(text).toMatch(/answers 250 ms after each command, command 40 gets no answer/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^cartridge / }))?.text).toMatch(/answers 250 ms after each command, command 40 gets no answer/)
+  await ui.unmount()
+  expect(await cmd($, 'emu status')).toMatch(re(`cartridge devops 1.1.0 (emulated): setup screen, card folder /home/user/atari-st/emu/card, HTTP ${API}, 1 command so far`))
+})
+
+test('the emulator view of a start without --cart has no cartridge line', LIVE, async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  engine(on, { serve })
+  await $.session.start(START)
+  await started($, serve)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect(await ui.find({ type: 'Text', text: /^cartridge / })).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /^not emulated: / })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('target emu is refused with no emulated cartridge: none running, or one started without --cart', async ($, on) => {
+  mock.clock(on)
+  const serve = fakeServe()
+  const seen = engine(on, { serve })
+  await $.session.start(START)
+  expect(await cmd($, 'target emu')).toMatch(/^target emu refused: no emulator is running\. Start one with \/atari emu start --cart devops/)
+  expect(await tool($, { action: 'target', to: 'emu' })).toMatch(/^target emu refused/)
+  expect(await cmd($, 'target moon')).toMatch(/the target is emu or st/)
+  expect(await cmd($, 'target')).toMatch(/needs to/)
+  await started($, serve)
+  expect(await cmd($, 'target emu')).toMatch(/^target emu refused: this emulator was started without --cart devops/)
+  expect(seen.targets).not.toContain('emu')
+  const from = seen.calls.length
+  await cmd($, 'card ls')
+  expect(hostsSince(seen, from)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
+})
+
+test('target emu sends card ls to the emulated cartridge, address and environment both; target st sends it back to the configured one', async ($, on) => {
+  const { seen, said } = await underEmu($, on, {
+    worker: argv => (argv.some(x => x.endsWith('/card.py')) && argv.includes('ls') ? { code: 0, lines: CART_LS } : undefined),
+  })
+  expect(said).toMatch(re(`target emu: cart, card, st and rc now reach the emulated cartridge at ${API}`))
+  expect(said).toMatch(/fm, usb, img, menu, studio, lib and probe still reach the real devices/)
+  expect(seen.targets).toEqual(['st', 'emu'])
+  let from = seen.calls.length
+  expect(await cmd($, 'card ls')).toMatch(/README\.TXT/)
+  const ls = seen.calls.slice(from).filter(c => c.argv.some(x => x.endsWith('/card.py')))
+  expect(ls.map(c => c.argv.slice(3))).toEqual([['--host', API, 'ls', '/']])
+  expect(ls[0]?.env.SIDECART_HOST).toBe(API)
+  expect(await tool($, { action: 'target', to: 'st' })).toMatch(re(`target st: cart, card, st and rc reach the real cartridge at ${REAL} again`))
+  from = seen.calls.length
+  await tool($, { action: 'card_ls', remote: '/TOOLS' })
+  const back = seen.calls.slice(from).filter(c => c.argv.some(x => x.endsWith('/card.py')))
+  expect(back.map(c => c.argv.slice(3))).toEqual([['--host', REAL, 'ls', '/TOOLS']])
+  expect(back[0]?.env.SIDECART_HOST).toBe(REAL)
+})
+
+test('under target emu every cart verb reaches the emulated cartridge', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await routes($, seen, ['cart status', 'cart catalog', 'cart install x', 'cart update x --yes', 'cart delete x --yes', 'cart info', 'cart wifi',
+    'cart set HOSTNAME st --yes', 'cart reboot --yes', 'cart apps', 'cart launch devops', 'cart devops', 'cart back'], API)).toEqual([])
+})
+
+test('under target emu every card verb reaches the emulated cartridge', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await routes($, seen, ['card status', 'card ls', 'card tree', 'card get /A.TXT /tmp/a.txt', 'card put /tmp/a.txt /A.TXT', 'card mkdir /D',
+    'card mv /A.TXT /B.TXT', 'card remove /B.TXT', 'card rm /B.TXT --yes', 'card rmdir /D --yes', 'card sync /tmp/d /D'], API)).toEqual([])
+})
+
+test('under target emu every st verb reaches the emulated cartridge, a failure\'s hint included', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, {
+    job: quick,
+    // a refused cd: its hint asks card.py which app answers, on the same cartridge
+    worker: argv => (argv.some(x => x.endsWith('/sidecart.py')) && argv.includes('cd') ? { code: 2, lines: JSON.stringify({ ev: 'error', error: 'runner not active' }) } : undefined),
+  })
+  expect(await routes($, seen, ['st status', 'st run /TOOLS/NOP0.TOS', 'st log 2', 'st cd /TOOLS', 'st res low', 'st meminfo', 'st adv', 'st adv-meminfo',
+    'st reset --yes', 'st jump 0x40000 --yes', 'st ramload /tmp/a.bin 0x40000 --yes'], API)).toEqual([])
+  expect(seen.calls.filter(c => c.argv.some(x => x.endsWith('/card.py')) && c.argv.includes('detect')).pop()?.argv.slice(3, 5)).toEqual(['--host', API])
+  // the disk jobs go on detached; what they run after the job (the runner's status) is the same cartridge's
+  expect(await routes($, seen, ['st image', 'st write /tmp/x.st --yes'], API, true)).toEqual([])
+})
+
+test('under target emu every rc verb reaches the emulated cartridge', async ($, on) => {
+  const { seen } = await underEmu($, on)
+  expect(await routes($, seen, ['rc status', 'rc shot', 'rc key 1e down', 'rc tap 1c', 'rc type hi', 'rc move 1 2', 'rc click 1 2', 'rc dclick 1 2',
+    'rc drag 1 2 3 4', 'rc batch S'], API)).toEqual([])
+})
+
+test('under target emu the other groups reach the configured cartridge, studio start included', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await routes($, seen, ['fm status', 'fm ls', 'menu push', 'menu show --card', 'lib verify', 'probe pull', 'studio build', 'studio start'], REAL)).toEqual([])
+})
+
+/** Press each button of a pane page and list the networked calls that did not go to `want`. */
+async function pressAll($: Engine, seen: Seen, page: string, keys: string[], want: string): Promise<string[]> {
+  expect(await cmd($, `view ${page}`)).toMatch(/pane view/)
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const wrong: string[] = []
+  for (const key of keys) {
+    const from = seen.calls.length
+    await ui.press({ key })
+    await waitFor(() => hostsSince(seen, from).length > 0, 2000)
+    await ticks()
+    wrong.push(...offTarget(key, hostsSince(seen, from), want))
+  }
+  await ui.unmount()
+  return wrong
+}
+
+// Each pane test stays well inside the 10 s the kit gives serve's stream: a mount and a press cost real time here.
+test('under target emu the pane\'s cartridge buttons reach the emulated cartridge', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await pressAll($, seen, 'card', ['cart', 'devops', 'files', 'back'], API)).toEqual([])
+  // still the same emulator and target: serve's stream did not end under the test
+  expect(seen.targets[seen.targets.length - 1]).toBe('emu')
+})
+
+test('under target emu the Card and Floppies buttons of the card, cart and st groups reach the emulated cartridge', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await pressAll($, seen, 'card', ['ls-root', 'ls-tools', 'apps', 'info'], API)).toEqual([])
+  expect(await pressAll($, seen, 'floppies', ['atari-image'], API)).toEqual([])
+  expect(seen.targets[seen.targets.length - 1]).toBe('emu')
+})
+
+test('under target emu the pane\'s other buttons reach the configured cartridge, studio mode included', LIVE, async ($, on) => {
+  const { seen } = await underEmu($, on, { job: quick })
+  expect(await pressAll($, seen, 'card', ['ls-card', 'studio'], REAL)).toEqual([])
+  expect(await pressAll($, seen, 'studio', ['menu', 'menu-push', 'build'], REAL)).toEqual([])
+  expect(seen.targets[seen.targets.length - 1]).toBe('emu')
+})
+
+test('a stopped st run on the emulated cartridge: the stop ends the emulator too, and the slot is freed without asking any cartridge', LIVE, async ($, on) => {
+  const gate = gateOf()
+  const { seen } = await underEmu($, on, { job: argv => (argv.includes('exec') ? { ...quick(), hold: gate.wait } : undefined) })
+  const reply = cmd($, 'st run /TOOLS/NOP0.TOS')
+  expect(await waitFor(() => seen.spawned.some(a => a.includes('exec')))).toBe(true)
+  const from = seen.calls.length
+  const stopped = await cmd($, 'stop')
+  expect(stopped).toMatch(/emulator stopped/)
+  expect(stopped).toMatch(/atari run: stop requested/)
+  gate.open()
+  await reply
+  expect(await waitFor(() => seen.log.some(l => /atari run stopped; the emulated ST ended with it/.test(l.text)))).toBe(true)
+  expect(hostsSince(seen, from).filter(h => h.script !== 'emu.py')).toEqual([])
+  expect(await cmd($, 'stop')).toBe('nothing is running')
+})
+
+test('a stopped probe run under target emu waits for the real runner, as on target st', LIVE, async ($, on) => {
+  const gate = gateOf()
+  const { seen } = await underEmu($, on, {
+    job: argv => (argv.includes('run') && argv.some(x => x.endsWith('/stprobe.py')) ? { ...quick(), hold: gate.wait } : undefined),
+    worker: argv => (argv.some(x => x.endsWith('/sidecart.py')) && argv.includes('status') ? { code: 0, lines: CART_SIDECART.replace(API, REAL) } : undefined),
+  })
+  const reply = cmd($, 'probe run')
+  expect(await waitFor(() => seen.spawned.some(a => a.some(x => x.endsWith('/stprobe.py'))))).toBe(true)
+  const from = seen.calls.length
+  expect(await cmd($, 'stop')).toMatch(/probe run: stop requested/)
+  gate.open()
+  await reply
+  expect(await waitFor(() => hostsSince(seen, from).some(h => h.script === 'sidecart.py'))).toBe(true)
+  expect(hostsSince(seen, from).filter(h => h.script === 'sidecart.py')).toEqual([{ script: 'sidecart.py', host: REAL, env: REAL }])
+})
+
+test('the pane names the target on its first line while it is emu, on every surface, and not while it is st', LIVE, async ($, on) => {
+  await underEmu($, on)
+  const first = async (surface: 'terminal' | 'desktop') => {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    const tree = (await ui.drawn()) as unknown as { children?: unknown[] }
+    await ui.unmount()
+    return JSON.stringify(tree.children?.[0] ?? null)
+  }
+  for (const surface of ['terminal', 'desktop'] as const) expect(await first(surface)).toMatch(re(`target emu: cart, card, st and rc go to the emulated cartridge ${API}`))
+  await cmd($, 'target st')
+  for (const surface of ['terminal', 'desktop'] as const) expect(await first(surface)).not.toMatch(/target/)
+})
+
+test('emu stop sets the target back to st, and its reply says so; a stop on target st says nothing of it', async ($, on) => {
+  const { seen, serve } = await underEmu($, on)
+  expect(await cmd($, 'emu stop')).toMatch(re(`emulator stopped (stopped as asked); the target is st again: cart, card, st and rc reach the real cartridge at ${REAL}`))
+  expect(seen.targets[seen.targets.length - 1]).toBe('st')
+  const from = seen.calls.length
+  await cmd($, 'card ls')
+  expect(hostsSince(seen, from)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
+  await startedCart($, serve)
+  expect(await cmd($, 'emu stop')).not.toMatch(/target/)
+})
+
+test('an emulator that ends by itself sets the target back to st, and the log says so', async ($, on) => {
+  const { seen, serve, clock } = await underEmu($, on)
+  serve.send(...HATARI_DIED)
+  serve.end(3)
+  await clock.settle()
+  expect(seen.targets[seen.targets.length - 1]).toBe('st')
+  expect(seen.log.some(l => l.level === 'warn' && re(`target is st again: the emulated cartridge ended; cart, card, st and rc reach the real cartridge at ${REAL}`).test(l.text))).toBe(true)
+  const from = seen.calls.length
+  await cmd($, 'st status')
+  expect(hostsSince(seen, from)).toEqual([{ script: 'sidecart.py', host: REAL, env: REAL }])
+})
+
+test('a new session starts on target st', async ($, on) => {
+  const { seen } = await underEmu($, on)
+  await $.session.start(START)
+  expect(seen.targets[seen.targets.length - 1]).toBe('st')
+  const from = seen.calls.length
+  await cmd($, 'card ls')
+  // the session start's own checks may land here too: everything goes to the configured cartridge
+  expect(offTarget('card ls', hostsSince(seen, from).filter(h => h.script === 'card.py'), REAL)).toEqual([])
+})
+
+test('after a reload a target the store still holds as emu is set back to st before any worker runs', async ($, on) => {
+  mock.clock(on)
+  // what an earlier copy of the mod left: the store says emu, and this copy holds no emulator; no session start here
+  const seen = engine(on, { serve: fakeServe(), staleTarget: 'emu' })
+  await cmd($, 'card ls')
+  expect(seen.targets).toEqual(['st'])
+  expect(hostsSince(seen, 0)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
+})
+
+test('the confirm gates hold under target emu: refused without a yes, and no worker started', async ($, on) => {
+  const { seen } = await underEmu($, on)
+  // the session start's own checks run detached: let them land first
+  for (let last = -1; last !== seen.calls.length;) { last = seen.calls.length; await ticks(20) }
+  const from = seen.calls.length
+  for (const verb of ['card rm /A', 'card rmdir /D', 'st reset', 'st jump 0x40000', 'st ramload /tmp/a 0x40000', 'st write /tmp/x.st', 'st run /TOOLS/STWRITE.TOS',
+    'cart reboot', 'cart update x', 'cart delete x', 'cart set HOSTNAME a']) {
+    expect(await cmd($, verb)).toMatch(/Nothing was done\. Repeat it with --yes/)
+  }
+  expect(await tool($, { action: 'card_rm', remote: '/A' })).toMatch(/Nothing was done/)
+  expect(await tool($, { action: 'st_reset' })).toMatch(/Nothing was done/)
+  expect(seen.calls.length).toBe(from)
+})
+
+test('status names the target, and help lists the target verb', async ($, on) => {
+  const { said } = await underEmu($, on)
+  expect(said).toMatch(/^target emu/)
+  expect(await cmd($, 'status')).toMatch(re(`target emu: cart, card, st and rc go to the emulated cartridge at ${API}; fm, usb, img, menu, studio, lib and probe reach the real devices`))
+  await cmd($, 'target st')
+  expect(await cmd($, 'status')).toMatch(re(`target st: every group reaches the real devices (cartridge ${REAL})`))
+  expect(await cmd($, 'help')).toMatch(/\/atari target emu\|st/)
 })

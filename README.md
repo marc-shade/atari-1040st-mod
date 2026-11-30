@@ -93,7 +93,7 @@ screen and why.
 | `st` | the Atari through the DevOps runner | status, run, log, cd, res, meminfo, adv, adv-meminfo, reset, jump, ramload, image, write |
 | `probe` | STPROBE: what the ST reports about itself, kept on this host | run, list, show, diff, import, pull |
 | `rc` | screenshots, keyboard and mouse through REMOTE.ACC | status, shot, key, tap, type, move, click, dclick, drag, batch |
-| `emu` (alias `emulator`) | an emulated ST: Hatari on this host, no cartridge | status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells |
+| `emu` (alias `emulator`) | an emulated ST: Hatari on this host, with an emulated cartridge when started with `--cart devops` | status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells |
 | `usb` | the USB floppy drive on this host | probe, image, watch, verify, write |
 | `img` | image files on this host | shelf, info, ls, new, add, extract, rm, mkdir, msa2st, st2msa, compare |
 | `menu` | the STUDIO menu list | show, add, set, rm, wait, push, pull |
@@ -101,14 +101,16 @@ screen and why.
 | `lib` | the music software library | status, titles, programs, verify |
 | `midi` | raw MIDI ports of this host | ports |
 
-Top level: `status`, `stop` (the running job, and the emulator), `view NAME`, `rig`, `help [GROUP]`.
+Top level: `status`, `stop` (the running job, and the emulator), `view NAME`, `rig`, `help [GROUP]`, `target emu|st`
+(which cartridge `cart`, `card`, `st` and `rc` reach: see [The emulated cartridge](#the-emulated-cartridge)).
 
 These refuse without `--yes` (the tool: `confirm: true`), and the pane has no button for them: deleting on the
 card or inside an image without a backup, writing a floppy (`st write`, and `st run` of STWRITE), writing the ST's
 RAM or jumping into it, replacing or removing a cartridge app, changing a cartridge setting, resetting the ST
 (`st reset`, and `probe run --rom`, whose STPROBE restarts the ST) or rebooting the cartridge. `st run` of any other
 program is not gated: the mod cannot tell what a program it did not build does (a renamed copy of STWRITE gets
-past the name check). The workers in `scripts/` refuse the same actions without `--yes` of their own when run by
+past the name check). The gates are the same under `/atari target emu`: a verb that needs `--yes` on the real
+cartridge needs it on the emulated one. The workers in `scripts/` refuse the same actions without `--yes` of their own when run by
 hand: deleting on the card or in an image, `cart update`, `delete`, `set` and `reboot`, `st reset`, and starting
 STWRITE (`--yes` before the path).
 
@@ -192,12 +194,13 @@ ST computer use has been exercised in Hatari only.
 ## Emulator
 
 `/atari emu start [IMAGE]` boots Hatari headless on this host and the pane's **Emulator** view (hotkey 6) shows
-its screen live. It needs no cartridge and runs beside any disk job. One emulator runs at a time; it lives until
+its screen live. It needs no cartridge and runs beside any disk job; `--cart devops` gives it an emulated one (see
+[The emulated cartridge](#the-emulated-cartridge)). One emulator runs at a time; it lives until
 `/atari emu stop`, `/atari stop` or the end of the session. The `atari` tool has the same verbs as `emu_*` actions.
 
 | `/atari emu` verb | What it does |
 | --- | --- |
-| `start [IMAGE\|usb] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. `start usb` reads the disk in the USB drive first (as `usb image`), then boots with that file in A: as a working copy; a read with unread sectors starts nothing. |
+| `start [IMAGE\|usb] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. `start usb` reads the disk in the USB drive first (as `usb image`), then boots with that file in A: as a working copy; a read with unread sectors starts nothing. `--cart devops` adds the emulated cartridge (the tool: `cart: "devops"`, `latency`, `mute`). |
 | `stop` | End Hatari and the worker holding it. |
 | `status` | What runs: TOS, monitor, memory, boot, disks, the accessory, pictures a second. |
 | `shot [--out PNG]` | A PNG of the screen at its own resolution; its pixels are click coordinates. |
@@ -238,6 +241,65 @@ desktop app, VS Code and the mobile app show the status block and the newest scr
 
 Files: the run folder is `emu/run/` in the data folder (Hatari's log, C: and D:, the working copies), screenshots go to
 `emu/shots/`, and the live pictures are files in `/dev/shm/atari-emu-<uid>/`, removed when the emulator ends.
+
+### The emulated cartridge
+
+`/atari emu start --cart devops` starts the emulator with an emulated SidecarTridge running DevOps v1.1.0: its
+setup screen, GEMDRIVE (drive D:) and the runner, answered on this host by `scripts/emu.py serve` (the cartridge
+side is `scripts/cartemu.py`). It has its own card, the folder `emu/card/` in the data folder, which is D: on the
+emulated ST, and its own HTTP interface on `127.0.0.1` at a port serve picks; the workers reach it there as they
+reach the real cartridge on the LAN.
+
+- It boots from A: like a real ST (a blank disk when no IMAGE is given) and runs with 1 MB only; the mod refuses
+  `--mem 2` or `4` with it, and never passes the C: boot.
+- `--cart-latency MS` (0 to 10000) makes the cartridge answer each command that much later; `--cart-mute N`
+  leaves the Nth command (counted from 1) unanswered, so the ST's timeout path runs. Both need `--cart devops`.
+- The Emulator view shows a cartridge line (app, build, the mode the setup screen left it in, the card folder,
+  the HTTP address, latency and mute) and the list of what is not emulated. `/atari emu status` says the same.
+
+It needs the cartridge's ST-side image at `cart/devops.rom` in the data folder. The image is not part of this
+repository. Install it once from a file holding the DevOps v1.1.0 cartridge image, either the raw image or a C
+header that holds it as a table of 16-bit words:
+
+```sh
+python3 scripts/cartemu.py rom --from FILE
+```
+
+It accepts only a known build (the sha256 table `KNOWN_ROMS` in `scripts/cartemu.py`), writes
+`$ATARI_HOME/cart/devops.rom` (`--out FILE` for another place) and writes nothing for any other image. Without
+the file, `emu start --cart devops` fails with serve's words, which name this command.
+
+Which machine a verb reaches is the **target**:
+
+- `/atari target st` (the default): every group reaches the real devices. `cart`, `card`, `st` and `rc` go to the
+  cartridge at the configured address (Settings).
+- `/atari target emu`: `cart`, `card`, `st` and `rc` go to the emulated cartridge, both as the workers' `--host`
+  and as their `SIDECART_HOST`, and so do the pane's buttons of those groups. It is refused unless an emulator
+  started with `--cart devops` is running.
+- Under either target, `fm`, `usb`, `img`, `menu`, `studio`, `lib` and `probe` reach the real devices: the File
+  Manager, the USB drive, the card through `menu push` and `studio build`, `probe run` on the real ST, and
+  `studio start`, which is Booster on the real cartridge. So does the pane's **Studio mode** button.
+- While the target is emu, the pane's first line says so and names the emulated cartridge's address, and
+  `/atari status` names the target.
+- The target goes back to st when the emulator ends, however it ends (`emu stop`, `/atari stop`, a crash, its
+  own quit), after a reload of the mod (before its first command runs) and at every session start. The reply of
+  `emu stop` says so, and so does the log. A verb sent after that reaches the real cartridge.
+- A job keeps the cartridge it started on to its end: a `st run` started on the emulated cartridge never asks the
+  real one for its runner.
+- The `--yes` gates are the same under either target.
+
+Not emulated:
+
+- Booster, so `cart launch`, `back`, `apps`, `install` and the other Booster verbs reach the emulated cartridge,
+  which serves no Booster page (how each one fails there has not been run);
+- the File Manager and the Drives Emulator;
+- the debug window and the terminal (Esc);
+- the setup keys o (GEMDRIVE folder), d (drive letter), r (reloc) and t (memtop);
+- `st log`, `st image` and `st write`. sidecart.py's debug tail looks up the whole address, `127.0.0.1:PORT`, as
+  a host name for port 80, so it never connects. `st log` ends at once with "Name or service not known" (run
+  against serve, 2026-11-30) and a hint that DevOps must run, which does not apply here. `st image` and `st write`
+  stop the same way before they start the ST program, and `st run` goes on without the ST's debug lines (both read
+  from sidecart.py, not run). sidecart.py is not changed for the emulator.
 
 ## What is in this repository
 
@@ -290,6 +352,17 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - In Hatari, a drag that started on the empty desktop left REMOTE.ACC silent (3 of 3 tries; GEM's rubber-band
   selection is the likely cause, not proven), so the mouse verbs stop answering; `/atari emu reset` brought it
   back (1 of 1). A drag that starts on an icon works.
+- The emulated cartridge and the target: the mod's tests replay lines captured from the real `emu.py serve --cart
+  devops` and from `card.py` and `sidecart.py` against its interface, and check every worker's `--host` and
+  `SIDECART_HOST`. The mod has not driven a live serve with a cartridge inside a Claude Code session.
+- Under target emu the one job slot is shared: a job on the emulated cartridge holds off cartridge verbs of the
+  real one (fm, menu push, studio build, lib verify) until it ends, and the other way round.
+- The pane's SidecarTridge box, the Card view's listing and `/atari status`'s cartridge line show whichever
+  cartridge answered last; the address shown with them says which one.
+- `/atari stop` ends the emulator with the job, so a stopped job of the emulated cartridge frees its slot at once
+  (no runner is left); waiting for the emulated runner after a stop is never exercised.
+- Whether looking up `127.0.0.1:PORT` as a host name (sidecart.py's debug tail, above) sends a DNS query to the
+  resolver is not known.
 - Which terminal draws pixels is read from the environment (`KITTY_WINDOW_ID`, `TERM`, `TERM_PROGRAM`, `TMUX`).
   The fallback to cells keys on the words Claude Code gives when an Image draws its text, which are not a stable
   interface, and on the documented tmux code.

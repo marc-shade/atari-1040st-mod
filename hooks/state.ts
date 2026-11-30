@@ -28,8 +28,21 @@ export const imagesDir = (): string => `${cfg.home}/floppies`
 export const downloadsDir = (): string => `${cfg.home}/from-card`
 /** Where `card remove` parks a copy of every file before it deletes it on the card. */
 export const backupsDir = (): string => `${cfg.home}/card-backups`
-/** What every worker is started with, over the host's own environment: the workers read their defaults from these. */
-export const workerEnv = (): Record<string, string> => ({ SIDECART_HOST: cfg.host, ATARI_HOME: cfg.home, ATARI_LIBRARY: cfg.library })
+/**
+ * Where a worker's cartridge is: the configured one, or the emulated cartridge of the running emulator (`emu`, with
+ * `alive` saying whether that emulator still runs). A job keeps the route it started with to its end.
+ */
+export type Route = { host: string; emu: boolean; alive?: () => boolean }
+/** The configured cartridge, as every group but cart, card, st and rc reaches it whatever the target. */
+export const realRoute = (): Route => ({ host: cfg.host, emu: false })
+/** The groups `/atari target emu` sends to the emulated cartridge. */
+export const EMU_GROUPS: ReadonlySet<string> = new Set(['cart', 'card', 'st', 'rc'])
+
+/**
+ * What every worker is started with, over the host's own environment: the workers read their defaults from these.
+ * SIDECART_HOST is the route's cartridge (the configured one unless given another).
+ */
+export const workerEnv = (route: Route = realRoute()): Record<string, string> => ({ SIDECART_HOST: route.host, ATARI_HOME: cfg.home, ATARI_LIBRARY: cfg.library })
 
 export type Device = 'cart' | 'usb' | 'host'
 /**
@@ -38,14 +51,14 @@ export type Device = 'cart' | 'usb' | 'host'
  * job has ended (and, for a job with `onSt`, a program on the ST, until the runner is idle), unless a second stop
  * releases it.
  */
-export type Running = { kind: string; device: Device; stop: () => void; stopping: boolean; onSt?: boolean }
+export type Running = { kind: string; device: Device; stop: () => void; stopping: boolean; onSt?: boolean; route?: Route }
 /** The one job at a time; a module value, lost on reload, which also ends the child. */
 export const slot: { running: Running | null } = { running: null }
 
 /** Take the slot now, before any await, so two jobs started together cannot both pass the check. Null when taken. */
-export function claim(kind: string, device: Device): Running | null {
+export function claim(kind: string, device: Device, route?: Route): Running | null {
   if (slot.running) return null
-  const r: Running = { kind, device, stopping: false, stop: () => { r.stopping = true } }
+  const r: Running = { kind, device, route, stopping: false, stop: () => { r.stopping = true } }
   slot.running = r
   return r
 }

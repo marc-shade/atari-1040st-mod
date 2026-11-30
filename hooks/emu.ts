@@ -7,15 +7,16 @@
 // session end is the engine's: serve must take Hatari with it on any signal (its own contract).
 import { atom, read, update } from 'claude-code'
 
-import type { AtariView, EmuDisplay, EmuStyle, EmulatorState } from '../types'
-import { describe, render } from './describe'
-import { EMU_IDLE, PANE, imagesDir, n, note, now, optNum, optStr, paneNote, quietLog, s, workerEnv } from './state'
-import type { Dollar, Ev } from './state'
+import type { AtariTarget, AtariView, EmuDisplay, EmuStyle, EmulatorState } from '../types'
+import { asCart, describe, render } from './describe'
+import { EMU_GROUPS, EMU_IDLE, PANE, cfg, imagesDir, n, note, now, optNum, optStr, paneNote, quietLog, realRoute, s, workerEnv } from './state'
+import type { Dollar, Ev, Route } from './state'
 import { parseLines, run, workerArgv } from './work'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
 const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
+const target = atom({ plugin: 'atari-1040st', key: 'target' } as const, 'st' as AtariTarget, { shape: 'target-1' })
 
 /** How long `emu start` waits for serve's running event before it answers anyway. */
 export const START_WAIT_MS = 45000
@@ -255,7 +256,8 @@ async function onEmu($: Dollar, h: Held, ev: Ev): Promise<void> {
     await update($, emulator, (x): EmulatorState => ({
       ...x, state: 'running', reason: undefined, error: undefined, code: undefined, pid: optNum(ev.pid), tos: optStr(ev.tos), rom: optStr(ev.rom),
       romCrc: optStr(ev.rom_crc), monitor: optStr(ev.monitor), mem: optNum(ev.mem), boot: optStr(ev.boot), a: drivePath(ev.a) ?? null,
-      b: drivePath(ev.b) ?? null, copy: bool(ev.copy), aCopy: driveCopy(ev, 'a'), bCopy: driveCopy(ev, 'b'), run: optStr(ev.run), frames: optStr(ev.frames), at: now(),
+      b: drivePath(ev.b) ?? null, copy: bool(ev.copy), aCopy: driveCopy(ev, 'a'), bCopy: driveCopy(ev, 'b'), run: optStr(ev.run), frames: optStr(ev.frames),
+      cart: asCart(ev.cart), at: now(),
     }))
     await note($, describe(ev).join(' '), 'ok')
     h.started?.({ kind: 'running', ev })
@@ -264,6 +266,7 @@ async function onEmu($: Dollar, h: Held, ev: Ev): Promise<void> {
       ...x, fps: optNum(ev.fps) ?? x.fps, speed: optNum(ev.speed) ?? x.speed, accessory: optStr(ev.accessory) ?? x.accessory,
       a: 'a' in ev ? drivePath(ev.a) ?? null : x.a, b: 'b' in ev ? drivePath(ev.b) ?? null : x.b,
       aCopy: 'a_copy' in ev ? bool(ev.a_copy) ?? null : x.aCopy, bCopy: 'b_copy' in ev ? bool(ev.b_copy) ?? null : x.bCopy,
+      cart: 'cart' in ev ? asCart(ev.cart) : x.cart,
     }))
   } else if (st === 'stopped') {
     const reason = s(ev.reason, 'stopped')
@@ -333,11 +336,17 @@ async function serveLoop($: Dollar, h: Held, argv: string[], ended: () => void):
       await update($, emulator, (x): EmulatorState => {
         // serve said why it stopped: keep its words; otherwise ours
         const said = x.state === 'stopped' && x.reason
-        return { ...x, state: 'stopped', reason: said ? x.reason : h.stopping ?? why, code, pid: undefined, fps: undefined, speed: undefined, accessory: undefined, at: now() }
+        return { ...x, state: 'stopped', reason: said ? x.reason : h.stopping ?? why, code, pid: undefined, fps: undefined, speed: undefined, accessory: undefined, cart: undefined, at: now() }
       })
       if (!h.stopping && code !== 0) await note($, `emulator: ${why}`, 'error')
     } catch (err) {
       quietLog($, `emulator end: ${String(err)}`)
+    }
+    // the emulated cartridge is gone with it, whatever ended it: its verbs go back to the real cartridge
+    try {
+      await targetBack($, h.stopping ? 'info' : 'warn')
+    } catch (err) {
+      quietLog($, `emulator end, target: ${String(err)}`)
     }
     h.started?.({ kind: 'ended', code, error: failed ?? errors[errors.length - 1] ?? (tail || undefined) })
     ended()
@@ -354,7 +363,14 @@ function within($: Dollar, p: Promise<unknown>, ms: number): Promise<boolean> {
 
 // ---------------------------------------------------------------- the verbs that are more than one worker call
 
-export type StartInput = { image?: string; imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number }
+export type StartInput = {
+  image?: string; imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
+  /** the emulated cartridge (devops, the one serve has), how late it answers, and the one command it never answers */
+  cart?: string; latency?: number; mute?: number
+}
+
+/** serve's own bounds for --cart-latency (CART_LATENCY_MAX_MS in scripts/emu.py) */
+const CART_LATENCY_MAX_MS = 10000
 
 /** A disk image a verb names: a bare file name is looked for in floppies/ under the data folder. */
 export function imagePath(p: string): string {
@@ -369,12 +385,24 @@ export function startArgs(i: StartInput, grid: Grid): string[] | string {
   }
   if (i.mem !== undefined && ![1, 2, 4].includes(i.mem)) return '/atari emu start: mem must be 1, 2 or 4 (MB)'
   if (i.fps !== undefined && !(Number.isInteger(i.fps) && i.fps >= 1 && i.fps <= 15)) return '/atari emu start: fps must be a whole number from 1 to 15'
+  // the cartridge's options, checked as serve checks them, so a bad one starts no process
+  const cart = i.cart === undefined ? undefined : String(i.cart).trim().toLowerCase()
+  if (cart !== undefined && cart !== 'devops') return `/atari emu start: --cart takes devops (the cartridge app emulated), not "${String(i.cart)}"`
+  if (!cart && (i.latency !== undefined || i.mute !== undefined)) return '/atari emu start: --cart-latency and --cart-mute need --cart devops (they act on the emulated cartridge)'
+  if (i.latency !== undefined && !(Number.isInteger(i.latency) && i.latency >= 0 && i.latency <= CART_LATENCY_MAX_MS)) {
+    return `/atari emu start: --cart-latency is a whole number of ms from 0 to ${CART_LATENCY_MAX_MS}`
+  }
+  if (i.mute !== undefined && !(Number.isInteger(i.mute) && i.mute >= 1)) return '/atari emu start: --cart-mute counts commands from 1 (that command gets no answer)'
+  if (cart && i.mem !== undefined && i.mem !== 1) return '/atari emu start: --cart runs with 1 MB only (the cartridge code\'s breakpoint sites are known for a 1 MB ST); leave --mem out'
   const a = word(i.image), b = word(i.imageb), tos = word(i.tos)
+  // with --cart serve boots from A: (a blank disk when none is given); --boot hd is never passed
   return [
     'serve',
     ...(a ? ['--image', imagePath(a)] : []), ...(b ? ['--image-b', imagePath(b)] : []), ...(tos ? ['--tos', tos] : []),
     ...(i.mono ? ['--monitor', 'mono'] : []), ...(i.mem !== undefined ? ['--mem', String(i.mem)] : []), ...(i.floppy ? ['--boot', 'floppy'] : []),
     ...(i.copy ? ['--copy'] : []), ...(i.fps !== undefined ? ['--fps', String(i.fps)] : []),
+    ...(cart ? ['--cart', cart] : []), ...(i.latency !== undefined ? ['--cart-latency', String(i.latency)] : []),
+    ...(i.mute !== undefined ? ['--cart-mute', String(i.mute)] : []),
     '--cols', String(grid.cols), '--rows', String(grid.rows), '--style', grid.style,
   ]
 }
@@ -403,7 +431,7 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
   const outcome = new Promise<Outcome>(resolve => { h.started = o => { h.started = undefined; resolve(o) } })
   try {
     await update($, emulator, (x): EmulatorState => ({
-      ...x, state: 'starting', reason: undefined, error: undefined, code: undefined, pid: undefined, fps: undefined, speed: undefined, accessory: undefined, aCopy: undefined, bCopy: undefined,
+      ...x, state: 'starting', reason: undefined, error: undefined, code: undefined, pid: undefined, fps: undefined, speed: undefined, accessory: undefined, aCopy: undefined, bCopy: undefined, cart: undefined,
       a: args.includes('--image') ? args[args.indexOf('--image') + 1] ?? null : null, b: args.includes('--image-b') ? args[args.indexOf('--image-b') + 1] ?? null : null, at: now(),
     }))
     await update($, view, (): AtariView => 'emulator')
@@ -416,7 +444,10 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
   const o = await outcome
   timer.cancel()
   // every reply that points at the Emulator view asks for the pane, and says so when the engine keeps it off screen
-  if (o.kind === 'running') return `${describe(o.ev).join('\n')}\nThe Emulator view (6) shows it live. /atari emu shot saves a PNG whose pixels are click coordinates; key, tap, type, click, dclick, drag, insert, eject, reset, stop.${await paneNote($)}`
+  if (o.kind === 'running') {
+    const withCart = asCart(o.ev.cart) ? `\n/atari target emu sends cart, card, st and rc to it; until then they reach the real cartridge at ${cfg.host}.` : ''
+    return `${describe(o.ev).join('\n')}\nThe Emulator view (6) shows it live. /atari emu shot saves a PNG whose pixels are click coordinates; key, tap, type, click, dclick, drag, insert, eject, reset, stop.${withCart}${await paneNote($)}`
+  }
   if (o.kind === 'timeout') return `the emulator is still starting after ${START_WAIT_MS / 1000} s: serve has not reported its first picture. It keeps going; the Emulator view shows when it runs, and /atari emu stop ends it.${await paneNote($)}`
   if (o.kind === 'error') {
     // serve exits after a refusal: wait briefly for its code
@@ -435,6 +466,7 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
 export async function emuStop($: Dollar, why = 'stopped as asked'): Promise<string> {
   const h = emuHeld() ? emu.held : null
   if (h) h.stopping = why
+  const wasEmu = (await read($, target)) === 'emu'
   const ran = await run($, 'emu.py', ['stop'], 20000, false)
   if (!h) return render(ran)
   let forced = false
@@ -443,8 +475,11 @@ export async function emuStop($: Dollar, why = 'stopped as asked'): Promise<stri
     h.kill()
     await within($, h.ended, 3000)
   }
+  // serve's end sets the target back; a child that has not reported its end yet must not leave it on emu either
+  await targetBack($, 'info')
   const em = await read($, emulator)
-  return `emulator stopped (${em.reason ?? why})` + (forced ? `; serve did not end when asked (${render(ran)}), so its process was ended` : '') +
+  return `emulator stopped (${em.reason ?? why})` + (wasEmu ? `; the target is st again: ${REAL_AGAIN()}` : '') +
+    (forced ? `; serve did not end when asked (${render(ran)}), so its process was ended` : '') +
     (h.done ? '' : '; its process has not reported its end yet')
 }
 
@@ -457,14 +492,87 @@ export async function emuSessionEnd($: Dollar): Promise<void> {
   if (!h.done) h.kill()
 }
 
-/** Once per load: an atom an earlier copy of the mod left running, with no child here, is stopped. */
+/**
+ * Once per load: an atom an earlier copy of the mod left running, with no child here, is stopped, and a target it left
+ * on emu goes back to st (that emulator, and its cartridge, ended with the earlier copy).
+ */
 export async function reconcile($: Dollar): Promise<void> {
   if (emu.reconciled) return
   emu.reconciled = true
   if (emuHeld()) return
   await update($, emulator, (x): EmulatorState => (!emuHeld() && (x.state === 'running' || x.state === 'starting')
-    ? { ...x, state: 'stopped', reason: 'the mod reloaded', pid: undefined, fps: undefined, speed: undefined, accessory: undefined, at: now() }
+    ? { ...x, state: 'stopped', reason: 'the mod reloaded', pid: undefined, fps: undefined, speed: undefined, accessory: undefined, cart: undefined, at: now() }
     : x))
+  await targetBack($, 'warn', 'the mod reloaded, and the emulated cartridge with it')
+}
+
+// ---------------------------------------------------------------- the target: which cartridge cart, card, st and rc reach
+
+const REAL_AGAIN = () => `cart, card, st and rc reach the real cartridge at ${cfg.host}`
+
+/**
+ * Set the target back to st when it is emu: the note says why (by default, that the emulated cartridge ended).
+ * Returns whether it was emu.
+ */
+export async function targetBack($: Dollar, level: 'info' | 'warn', why = 'the emulated cartridge ended'): Promise<boolean> {
+  if ((await read($, target)) !== 'emu') return false
+  await update($, target, (): AtariTarget => 'st')
+  await note($, `target is st again: ${why}; ${REAL_AGAIN()}`, level)
+  return true
+}
+
+/** Session start: every session begins on the real cartridge. */
+export async function targetAtStart($: Dollar): Promise<void> {
+  await update($, target, (): AtariTarget => 'st')
+}
+
+/** The emulated cartridge's address when one answers now (an emulator this module holds, running, with an interface). */
+function liveCart(em: EmulatorState): string | undefined {
+  return emuHeld() && em.state === 'running' ? em.cart?.api : undefined
+}
+
+/**
+ * The cartridge a verb of `group` reaches: the configured one, unless the target is emu and the group is cart, card,
+ * st or rc. Under emu with no emulated cartridge answering, a refusal in words: never the real cartridge instead.
+ */
+export async function routeFor($: Dollar, group: string): Promise<Route | string> {
+  if (!EMU_GROUPS.has(group) || (await read($, target)) !== 'emu') return realRoute()
+  const h = emu.held
+  const api = liveCart(await read($, emulator))
+  if (!h || !api) {
+    return `/atari ${group}: nothing was sent. The target is emu, but no emulated cartridge answers now; ` +
+      `/atari target st sends ${group} to the real cartridge at ${cfg.host}, /atari emu start --cart devops starts one`
+  }
+  return { host: api, emu: true, alive: () => emu.held === h && !h.done }
+}
+
+/** `/atari target emu|st` */
+export async function setTarget($: Dollar, to: string): Promise<string> {
+  const want = to.trim().toLowerCase()
+  if (want === 'st') {
+    await update($, target, (): AtariTarget => 'st')
+    await note($, `target st: ${REAL_AGAIN()}`, 'info')
+    return `target st: ${REAL_AGAIN()} again`
+  }
+  if (want !== 'emu') return '/atari target: the target is emu or st'
+  const em = await read($, emulator)
+  if (!emuHeld()) return 'target emu refused: no emulator is running. Start one with /atari emu start --cart devops, then /atari target emu'
+  if (em.state !== 'running') return 'target emu refused: the emulator is still starting; repeat it once /atari emu status says it runs'
+  if (!em.cart) return 'target emu refused: this emulator was started without --cart devops, so it has no cartridge. /atari emu stop, then /atari emu start --cart devops'
+  const api = liveCart(em)
+  if (!api) return 'target emu refused: the emulated cartridge reported no HTTP interface (serve\'s cart.api is empty)'
+  await update($, target, (): AtariTarget => 'emu')
+  await note($, `target emu: cart, card, st and rc go to the emulated cartridge ${api}`, 'warn')
+  return `target emu: cart, card, st and rc now reach the emulated cartridge at ${api} (card folder ${em.cart.card}); ` +
+    'fm, usb, img, menu, studio, lib and probe still reach the real devices. /atari target st goes back; the target is st again once the emulator ends.'
+}
+
+/** The target in one line, for /atari status. */
+export async function targetLine($: Dollar): Promise<string> {
+  if ((await read($, target)) !== 'emu') return `target st: every group reaches the real devices (cartridge ${cfg.host})`
+  const api = liveCart(await read($, emulator))
+  return api ? `target emu: cart, card, st and rc go to the emulated cartridge at ${api}; fm, usb, img, menu, studio, lib and probe reach the real devices`
+    : 'target emu, but no emulated cartridge answers now: cart, card, st and rc are refused until /atari target st (or the emulator\'s end) sets it back'
 }
 
 export async function emuDisplay($: Dollar, mode: string): Promise<string> {

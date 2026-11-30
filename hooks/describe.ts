@@ -1,6 +1,44 @@
 // What a worker's JSON lines say, as text for the command's reply and the tool's result.
+import type { EmulatedCart } from '../types'
 import { arr, cfg, clock, n, o, optNum, optStr, s, size } from './state'
 import type { Ev } from './state'
+
+// ---------------------------------------------------------------- the emulated cartridge
+
+/** serve's "cart" object (running and status events, the status verb) as the emulator state keeps it; none without one */
+export function asCart(v: unknown): EmulatedCart | undefined {
+  const c = o(v)
+  if (!optStr(c.app)) return undefined
+  return {
+    app: s(c.app), version: optStr(c.version), mode: s(c.mode, 'unknown'), card: s(c.card), api: optStr(c.api),
+    latencyMs: n(c.latency_ms), muted: arr(c.muted).filter((x): x is number => typeof x === 'number'), commands: optNum(c.commands),
+    notEmulated: arr(c.not_emulated).map(x => s(x)).filter(Boolean),
+  }
+}
+
+const CART_MODES: Record<string, string> = { setup: 'setup screen', gemdrive: 'GEMDRIVE (G)', runner: 'runner (U)' }
+
+/** The emulated cartridge in one line: app, build, mode, card folder, HTTP address, commands so far, latency and mute. */
+export function cartLine(c: EmulatedCart): string {
+  const k = c.commands ?? 0
+  return `cartridge ${c.app} ${c.version ?? '?'} (emulated): ${CART_MODES[c.mode] ?? c.mode}, card folder ${c.card || '?'}, HTTP ${c.api ?? 'not up yet'}` +
+    (k > 0 ? `, ${k} command${k === 1 ? '' : 's'} so far` : '') +
+    (c.latencyMs > 0 ? `, answers ${c.latencyMs} ms after each command` : '') +
+    (c.muted.length ? `, command${c.muted.length === 1 ? '' : 's'} ${c.muted.join(', ')} get${c.muted.length === 1 ? 's' : ''} no answer` : '')
+}
+
+/**
+ * What the workers cannot do with the emulated cartridge, beyond what serve lists: sidecart.py's debug tail looks up
+ * the whole address, `127.0.0.1:PORT`, as a host name for port 80, so it never connects (sidecart.py is left
+ * unchanged). `st log` was seen failing so against serve; st image, st write and st run's lost debug lines are read
+ * from sidecart.py.
+ */
+export const WORKER_GAPS = 'st log, st image and st write (sidecart.py\'s debug tail does not reach the emulated cartridge; st run goes on without the ST\'s debug lines)'
+
+/** Everything the emulated cartridge leaves out: serve's list, then the workers' own. */
+export function notEmulatedLine(c: EmulatedCart): string {
+  return `not emulated: ${[...c.notEmulated, WORKER_GAPS].join(', ')}`
+}
 
 function entryLine(e: Ev): string {
   return e.is_dir ? `  ${s(e.name)}/` : `  ${s(e.name).padEnd(30)} ${n(e.size)}`
@@ -48,7 +86,10 @@ export function emuWhat(ev: Ev): string {
 function emuLine(ev: Ev): string[] {
   switch (ev.state) {
     case 'starting': return [`emulator starting: TOS ${s(ev.tos, '?')}, ${s(ev.monitor, 'color')} monitor, ${s(ev.mem, '?')} MB, ${s(ev.boot, 'hd')} boot`]
-    case 'running': return [`emulator running: ${emuWhat(ev)}${ev.run ? `; run folder ${s(ev.run)}` : ''}${keptWords(ev)}`]
+    case 'running': {
+      const cart = asCart(ev.cart)
+      return [`emulator running: ${emuWhat(ev)}${ev.run ? `; run folder ${s(ev.run)}` : ''}${keptWords(ev)}`, ...(cart ? [cartLine(cart), notEmulatedLine(cart)] : [])]
+    }
     case 'status': return [`emulator: ${typeof ev.fps === 'number' ? `${ev.fps} pictures a second` : 'status'}${typeof ev.speed === 'number' ? `, speed ${ev.speed}` : ''}${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}`]
     // code is Hatari's own exit status (negative: the signal that ended it), not serve's exit
     case 'stopped': return [`emulator stopped: ${s(ev.reason, 'no reason given')}${ev.code === undefined || ev.code === null ? '' : ` (Hatari exit status ${s(ev.code)})`}`]
@@ -258,8 +299,12 @@ export function describe(ev: Ev): string[] {
     // ---- the emulator (emu.py)
     case 'frame': return []
     case 'emu': return emuLine(ev)
-    case 'emu_status': return [ev.running === true ? `emulator running: ${emuWhat(ev)}` +
-      `${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}${typeof ev.fps === 'number' ? `, ${ev.fps} pictures a second` : ''}` : 'no emulator is running']
+    case 'emu_status': {
+      if (ev.running !== true) return ['no emulator is running']
+      const cart = asCart(ev.cart)
+      return [`emulator running: ${emuWhat(ev)}${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}${typeof ev.fps === 'number' ? `, ${ev.fps} pictures a second` : ''}`,
+        ...(cart ? [cartLine(cart)] : [])]
+    }
     case 'emu_key': return [ev.ok === false ? `keys refused: ${s(ev.error, 'unknown error')}` : `sent ${n(ev.sent)} key events`]
     // REMOTE.ACC's ACK names a refused command as [index, word], as remoteAck reads it
     case 'emu_mouse': return [ev.ok === true ? `mouse at ${s(ev.x)}, ${s(ev.y)} (rez ${s(ev.rez, '?')})`

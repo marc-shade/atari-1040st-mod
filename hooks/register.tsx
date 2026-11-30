@@ -9,7 +9,7 @@ import type { Register } from 'claude-code'
 import { ACTIONS, GROUPS, act, command, findSpec, helpText } from './actions'
 import type { Input } from './actions'
 import { cartStatus, imageShelf, libStatus, menuRun, summary, usbProbe } from './domain'
-import { emuSessionEnd, reconcile, terminalPictures } from './emu'
+import { emuSessionEnd, reconcile, targetAtStart, terminalPictures } from './emu'
 import { drawPane } from './pane'
 import { COMMAND, PANE, TITLE, TOOL, openPane, quietLog, settle } from './state'
 
@@ -27,11 +27,14 @@ const TOOL_DESCRIPTION =
   'probe_* (run, list, show, diff, import, pull: STPROBE, what the ST reports about itself, stored on this host), ' +
   'rc_* (status, shot, key, tap, type, move, click, dclick, drag, batch: ST computer use through REMOTE.ACC; shot returns a PNG path for Read), ' +
   'emu_* (status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells: Hatari on this host, ' +
-  'an emulated ST shown live in the pane\'s Emulator view and driven like rc_*; one at a time, no cartridge; emu_shot returns a PNG path for Read whose pixels are click coordinates; ' +
-  'stop ends it too), midi_ports, and status, stop, view, rig, help. Call help (optionally with group) for each verb\'s arguments. ' +
+  'an emulated ST shown live in the pane\'s Emulator view and driven like rc_*; one at a time; emu_shot returns a PNG path for Read whose pixels are click coordinates; ' +
+  'stop ends it too; emu_start with cart: devops gives it an emulated SidecarTridge running DevOps), midi_ports, and status, stop, view, rig, help, target. ' +
+  'target (to: emu or st) picks the machine cart_*, card_*, st_* and rc_* reach: emu, the emulated cartridge (refused unless an emulator started with cart: devops runs), ' +
+  'or st, the real cartridge (the default; set again when the emulator ends, for any reason, and at each session start); every other group reaches the real devices whatever the target. ' +
+  'Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +
-  'cartridge setting or resets a device (st_run of STWRITE and probe_run with rom included) refuses without confirm: true; pass it only when the user has asked for that exact action. ' +
+  'cartridge setting or resets a device (st_run of STWRITE and probe_run with rom included) refuses without confirm: true, on the emulated cartridge as on the real one; pass it only when the user has asked for that exact action. ' +
   'Not gated: card_remove (it copies every file to this host first), cart_launch / cart_back (switching the cartridge\'s app ' +
   'restarts the ST as part of the switch), and uploads that replace a file of the same name on the card.'
 
@@ -41,7 +44,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   value: { type: 'string', description: 'cart_set: the new value' },
   confirm: { type: 'boolean', description: 'true to go ahead with an action that deletes, overwrites, replaces an app, changes a cartridge setting or resets a device' },
   remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST); probe_pull: the report (default /STPROBE.TXT)' },
-  to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image' },
+  to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image; target: emu or st' },
   local: { type: 'string', description: 'a file or folder on this host' },
   name: { type: 'string', description: 'st_image: 8.3 stem of the image; fm_ren / fm_imgren: the new name; fm_mkst: the image\'s name' },
   recursive: { type: 'boolean', description: 'fm_rm / fm_imgrm: a folder with everything in it' },
@@ -56,6 +59,9 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   floppy: { type: 'boolean', description: 'emu_start: boot from A: like a real ST (A:\\AUTO runs; no REMOTE.ACC, so no mouse verbs) instead of from C: with REMOTE.ACC' },
   copy: { type: 'boolean', description: 'emu_start / emu_insert: mount working copies the ST may write, instead of the image write-protected' },
   fps: { type: 'number', description: 'emu_start: pictures a second sent to the pane, 1 to 15 (default 10)' },
+  cart: { type: 'string', description: 'emu_start: devops gives the emulator an emulated SidecarTridge running DevOps (boots from A:, 1 MB only; its card is emu/card under the data folder; needs cart/devops.rom there)' },
+  latency: { type: 'number', description: 'emu_start with cart: ms the emulated cartridge waits before each answer, 0 to 10000' },
+  mute: { type: 'number', description: 'emu_start with cart: the Nth command (from 1) gets no answer, so the ST\'s timeout path runs' },
   drive: { type: 'string', description: 'emu_insert / emu_eject: a (the default) or b' },
   tousb: { type: 'boolean', description: 'emu_eject: after the eject, write the drive\'s working copy to the disk in the USB drive with every track read back (replaces that disk, so it needs confirm: true; a write-protected or empty drive is refused and nothing is ejected)' },
   cold: { type: 'boolean', description: 'emu_reset: a cold reset (memory cleared, as at power on) instead of warm' },
@@ -115,7 +121,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: COMMAND,
       description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, an emulated ST (Hatari), floppies (drive A:, USB, images), the STUDIO menu and the music library',
-      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | usb | img | menu | studio | lib | midi | rig | view | stop | help [group]',
+      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | usb | img | menu | studio | lib | midi | rig | view | target emu|st | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,
@@ -127,6 +133,8 @@ export const register: Register = (on, options) => {
     // which picture this terminal takes, read once; an atom an earlier copy of the mod left running is stopped
     void terminalPictures($).catch(err => quietLog($, `emulator terminal: ${String(err)}`))
     await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
+    // every session begins on the real cartridge (a target left on emu would otherwise only be refused)
+    await targetAtStart($).catch(err => quietLog($, `target at session start: ${String(err)}`))
     // Fire and forget: the pane waits undrawn on a narrow terminal; these fill it. Each can outlive the session
     // (a test's teardown, a reload); a late failure goes to the debug log.
     void $.ui.open({ id: PANE, title: TITLE }).catch(err => quietLog($, `ui.open: ${String(err)}`))

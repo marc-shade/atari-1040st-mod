@@ -7,8 +7,8 @@ import type {
 } from '../types'
 import { remoteAck } from './describe'
 import type { Ran } from './describe'
-import { EMU_IDLE, IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, release, s, shellQuote, slot, workerEnv } from './state'
-import type { Device, Dollar, Ev, Running } from './state'
+import { EMU_IDLE, IDLE, arr, cfg, claim, failed, n, note, now, o, optNum, optStr, realRoute, release, s, shellQuote, slot, workerEnv } from './state'
+import type { Device, Dollar, Ev, Route, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
 const cartridge = atom({ plugin: 'atari-1040st', key: 'cartridge' } as const, null as CartridgeState, { shape: 'cartridge-1' })
@@ -31,9 +31,10 @@ export function isNetworked(script: Script): boolean {
   return NETWORKED.has(script)
 }
 
-export function workerArgv(script: Script, args: readonly string[]): string[] {
+/** A worker's argv: a networked one gets the route's cartridge as --host (the configured one unless given another). */
+export function workerArgv(script: Script, args: readonly string[], route: Route = realRoute()): string[] {
   const head = ['/usr/bin/python3', '-I', `${cfg.workers}/${script}`]
-  return NETWORKED.has(script) ? [...head, '--host', cfg.host, ...args] : [...head, ...args]
+  return NETWORKED.has(script) ? [...head, '--host', route.host, ...args] : [...head, ...args]
 }
 
 /** The USB worker needs the block device: plain, under sudo -n, or over an ssh loopback where the hooks host cannot sudo. */
@@ -182,10 +183,13 @@ export async function absorb($: Dollar, script: Script, ev: Ev, listings = true)
 
 // ---------------------------------------------------------------- running
 
-/** Run a worker to its end and fold its events into the state. A worker that cannot start reads as one error event. */
-export async function run($: Dollar, script: Script, args: readonly string[], timeoutMs = 60000, listings = true): Promise<Ran> {
+/**
+ * Run a worker to its end and fold its events into the state. A worker that cannot start reads as one error event.
+ * `route` is the cartridge a networked worker reaches: the configured one unless given another.
+ */
+export async function run($: Dollar, script: Script, args: readonly string[], timeoutMs = 60000, listings = true, route: Route = realRoute()): Promise<Ran> {
   try {
-    const r = await $.process.run(workerArgv(script, args), { timeoutMs, env: workerEnv() })
+    const r = await $.process.run(workerArgv(script, args, route), { timeoutMs, env: workerEnv(route) })
     const events = parseLines(r.stdout)
     for (const ev of events) await absorb($, script, ev, listings)
     return { events, code: r.exitCode, stderr: r.stderr }
@@ -196,12 +200,13 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
 
 /**
  * Run a child as a stream for the job `r` holds the slot for, and hand each JSON event to `onEvent`. The caller
- * claimed the slot and frees it; a stop asked before the child started means it never starts.
+ * claimed the slot and frees it; a stop asked before the child started means it never starts. The child's
+ * SIDECART_HOST is the job's route.
  */
 export async function stream($: Dollar, r: Running, argv: string[],
   onEvent: (ev: Ev) => Promise<void>): Promise<{ code: number | null; stderr: string }> {
   if (r.stopping) return { code: null, stderr: '' }
-  const child = $.process.spawn({ argv, env: workerEnv() })
+  const child = $.process.spawn({ argv, env: workerEnv(r.route) })
   r.stop = () => { r.stopping = true; void child.return(undefined as never) }
   let buffer = ''
   let stderr = ''
@@ -238,27 +243,36 @@ const RUNNER_POLL_MS = 5000
 
 /**
  * A job stopped on this host whose program may still run on the ST: keep its slot until the DevOps runner reports
- * itself idle (or RUNNER_WAIT_MS pass, or a second stop releases it), so nothing else starts on the cartridge.
+ * itself idle (or RUNNER_WAIT_MS pass, or a second stop releases it), so nothing else starts on the cartridge. The
+ * runner asked is the job's own cartridge (its route): a job of the emulated cartridge never asks the real one, and
+ * once that emulator has ended there is no runner left to wait for.
  */
 export async function holdUntilRunnerIdle($: Dollar, r: Running): Promise<void> {
   if (slot.running !== r) return
-  await update($, job, (j): AtariJob => ({ ...j, message: `${r.kind} stopped on this host; waiting for the ST's runner to go idle` }))
-  await note($, `${r.kind}: stopped on this host; the slot is held until the ST's runner is idle (/atari stop again frees it)`, 'warn')
+  const route = r.route ?? realRoute()
+  const gone = () => route.alive !== undefined && !route.alive()
+  let ended = gone()
+  if (!ended) {
+    await update($, job, (j): AtariJob => ({ ...j, message: `${r.kind} stopped on this host; waiting for the ST's runner to go idle` }))
+    await note($, `${r.kind}: stopped on this host; the slot is held until the ST's runner is idle (/atari stop again frees it)`, 'warn')
+  }
   const until = now() + RUNNER_WAIT_MS
   let idle = false
   try {
-    while (slot.running === r) {
-      const st = await run($, 'sidecart.py', ['status'], 40000)
+    while (slot.running === r && !ended) {
+      const st = await run($, 'sidecart.py', ['status'], 40000, true, route)
       const ev = st.events.find(e => e.ev === 'sidecart')
       if (ev?.ok === true && o(ev.runner).busy !== true) { idle = true; break }
       if (now() >= until) break
       await $.clock.sleep(RUNNER_POLL_MS)
+      ended = gone()
     }
   } finally {
     if (slot.running === r) {
       release(r)
-      const text = idle ? `${r.kind} stopped; the ST's runner is idle` : `${r.kind} stopped; the ST's runner was not seen idle within ${RUNNER_WAIT_MS / 60000} min`
-      await note($, text, idle ? 'info' : 'warn').catch(() => undefined)
+      const text = ended ? `${r.kind} stopped; the emulated ST ended with it, so no runner is left to wait for`
+        : idle ? `${r.kind} stopped; the ST's runner is idle` : `${r.kind} stopped; the ST's runner was not seen idle within ${RUNNER_WAIT_MS / 60000} min`
+      await note($, text, idle || ended ? 'info' : 'warn').catch(() => undefined)
       await update($, job, (j): AtariJob => ({ ...j, kind: 'idle', disk: false, message: text })).catch(() => undefined)
     }
   }
@@ -289,23 +303,24 @@ export const NEEDS: Partial<Record<Script, string>> = {
 
 /**
  * After a networked worker failed, whatever its exit code: ask which app answers and return what has to run when
- * that app does not serve the verb. `always` (exit 2, the workers' "wrong app") returns the hint in any case.
+ * that app does not serve the verb. `always` (exit 2, the workers' "wrong app") returns the hint in any case. The
+ * cartridge asked is the failed verb's own (`route`).
  */
-export async function wrongAppHint($: Dollar, script: Script, args: readonly string[], always = false): Promise<string | undefined> {
+export async function wrongAppHint($: Dollar, script: Script, args: readonly string[], always = false, route: Route = realRoute()): Promise<string | undefined> {
   const hint = NEEDS[script]
   if (!hint) return undefined
-  const found = await run($, 'card.py', ['detect'], 25000)
+  const found = await run($, 'card.py', ['detect'], 25000, true, route)
   const mode = MODES.find(m => m === found.events.find(e => e.ev === 'cartridge')?.mode)
   return always || !mode || !serves(script, args).includes(mode) ? hint : undefined
 }
 
 /**
  * A worker that takes a while: shown as the pane's job, its log lines noted as they come, stoppable.
- * Refused while another job holds the slot.
+ * Refused while another job holds the slot. `route` is the cartridge it reaches, kept by the job to its end.
  */
 export async function long($: Dollar, kind: string, dev: Device, script: Script, args: readonly string[], listings = true,
-  onEvent?: (ev: Ev) => Promise<void>): Promise<Ran> {
-  const r = claim(kind, dev)
+  onEvent?: (ev: Ev) => Promise<void>, route: Route = realRoute()): Promise<Ran> {
+  const r = claim(kind, dev, route)
   if (!r) return { events: [{ ev: 'error', error: busyText() }], code: 4, stderr: '' }
   r.onSt = startsOnSt(script, args)
   const events: Ev[] = []
@@ -316,7 +331,7 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
   try {
     await update($, job, (): AtariJob => ({ ...IDLE, kind, message: 'starting', startedAt: now() }))
     $.ui.status(`atari: ${kind}`)
-    const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args)
+    const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args, route)
     const ended = await stream($, r, argv, async ev => {
       events.push(ev)
       await absorb($, script, ev, listings)

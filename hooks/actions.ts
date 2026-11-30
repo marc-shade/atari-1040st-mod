@@ -7,10 +7,10 @@ import {
   APP_LABELS, atariImage, atariWrite, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts,
   stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
 } from './domain'
-import { emuCells, emuDisplay, emuStart, emuStop, imagePath } from './emu'
+import { emuCells, emuDisplay, emuStart, emuStop, imagePath, routeFor, setTarget } from './emu'
 import { emuEjectToUsb, emuInsertUsb, emuStartUsb, isUsb } from './emuusb'
-import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, slot, stamp } from './state'
-import type { Dollar } from './state'
+import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, realRoute, slot, stamp } from './state'
+import type { Dollar, Route } from './state'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -31,6 +31,7 @@ export type Input = {
   text?: string; scancode?: string; edge?: string; mods?: string; button?: string; commands?: string[]
   view?: string; group?: string
   imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
+  cart?: string; latency?: number; mute?: number
   drive?: string; cold?: boolean; display?: string; style?: string; tousb?: boolean
 }
 type Field = Exclude<keyof Input, 'action'>
@@ -120,18 +121,21 @@ type Plan = {
   local?: boolean
 }
 
-/** One worker call, with the checks around it: the job slot, the listing to refresh, the hint when the wrong app runs. */
-async function runPlan($: Dollar, p: Plan): Promise<string> {
+/**
+ * One worker call, with the checks around it: the job slot, the listing to refresh, the hint when the wrong app runs.
+ * `route` is the cartridge the verb's group reaches (the target decides it for cart, card, st and rc).
+ */
+async function runPlan($: Dollar, p: Plan, route: Route = realRoute()): Promise<string> {
   const net = isNetworked(p.script) && !p.local
   if (net && slot.running?.device === 'cart') return busyText()
   const ran = p.slow
-    ? await long($, p.slow, net ? 'cart' : 'host', p.script, p.args, p.listings ?? true)
-    : await run($, p.script, p.args, p.timeoutMs ?? 60000, p.listings ?? true)
-  if (ran.code === 0 && p.relist) await run($, p.relist.via === 'files' ? 'files.py' : 'card.py', ['ls', p.relist.path || '/'], 30000).catch(() => undefined)
+    ? await long($, p.slow, net ? 'cart' : 'host', p.script, p.args, p.listings ?? true, undefined, route)
+    : await run($, p.script, p.args, p.timeoutMs ?? 60000, p.listings ?? true, route)
+  if (ran.code === 0 && p.relist) await run($, p.relist.via === 'files' ? 'files.py' : 'card.py', ['ls', p.relist.path || '/'], 30000, true, route).catch(() => undefined)
   let text = render(ran)
   // whatever the exit code: when the app that answers does not serve this worker, say what has to run
   if (net && ran.code !== 0 && ran.code !== null) {
-    const hint = await wrongAppHint($, p.script, p.args, ran.code === 2).catch(() => undefined)
+    const hint = await wrongAppHint($, p.script, p.args, ran.code === 2, route).catch(() => undefined)
     if (hint) text += `\n${hint}`
   }
   return text
@@ -202,7 +206,7 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'st', title: 'The Atari through the DevOps runner, and its drive A: (DevOps running)', first: 'status' },
   { key: 'probe', title: 'STPROBE: what the ST reports about itself (run needs DevOps; list, show, diff and import read this host)', first: 'list' },
   { key: 'rc', title: 'ST computer use through REMOTE.ACC (DevOps in GEMDRIVE-only mode)', first: 'status' },
-  { key: 'emu', title: 'Hatari on this host: an emulated ST, live in the Emulator view, driven like the real one (no cartridge; one at a time)', first: 'status' },
+  { key: 'emu', title: 'Hatari on this host: an emulated ST, live in the Emulator view, driven like the real one (one at a time; --cart devops gives it an emulated SidecarTridge)', first: 'status' },
   { key: 'usb', title: 'USB floppy drive on this host', first: 'probe' },
   { key: 'img', title: 'Floppy image files on this host', first: 'shelf' },
   { key: 'menu', title: 'STUDIO boot menu (the master list is on this host; push and pull need a manage app)', first: 'show' },
@@ -218,6 +222,9 @@ export const SPECS: Spec[] = [
   { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig|emulator', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
   { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, the cartridge, the floppy paths' },
   { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
+  { group: 'top', verb: 'target', usage: 'emu|st', pos: ['to'], need: ['to'],
+    help: 'which cartridge cart, card, st and rc reach: emu, the emulated cartridge of an emulator started with --cart devops, or st, the real one (the default; ' +
+      'set again when the emulator ends and at each session start). fm, usb, img, menu, studio, lib and probe always reach the real devices; the pane\'s first line names the target while it is emu' },
   { group: 'midi', verb: 'ports', usage: '', help: 'the raw MIDI ports ALSA shows on this host (amidi -l)' },
 
   // ---- the cartridge and Booster
@@ -404,11 +411,13 @@ export const SPECS: Spec[] = [
   // ---- the emulated ST (Hatari on this host)
   { group: 'emu', verb: 'status', usage: '', help: 'whether an emulator runs, and what: TOS, monitor, disks, the accessory, pictures a second',
     plan: () => emuPlan('status') },
-  { group: 'emu', verb: 'start', usage: '[IMAGE|usb] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N]',
+  { group: 'emu', verb: 'start', usage: '[IMAGE|usb] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]]',
     help: 'boot Hatari headless and show it live in the Emulator view; IMAGE (.st or .msa; a bare name is looked for in floppies/ under the data folder) goes in A:, ' +
       'write-protected unless --copy mounts working copies (emu/run/a-copy.st and b-copy.st under the data folder; they are kept after a stop, a working copy given as IMAGE is used as it is, and one a new --copy would replace is kept as a-copy-<UTC time>.st); ' +
       'it boots from C: with REMOTE.ACC (mouse verbs work, A:\\AUTO does not run; C: and D: are emu/run/hd/C and hd/D and keep what the ST saves), --floppy boots from A: like a real ST (AUTO runs, no mouse); TOS 1.00, colour, 1 MB, 10 pictures a second unless told. ' +
-      'IMAGE usb (any letter case; a file named usb is ./usb) first reads the disk in the USB drive into floppies/usb-<time>.st as `usb image` does, then starts with that file in A: as a working copy (--copy forced); a read with unread sectors starts nothing',
+      'IMAGE usb (any letter case; a file named usb is ./usb) first reads the disk in the USB drive into floppies/usb-<time>.st as `usb image` does, then starts with that file in A: as a working copy (--copy forced); a read with unread sectors starts nothing. ' +
+      '--cart devops adds an emulated SidecarTridge running DevOps (its image: cart/devops.rom under the data folder, made by scripts/cartemu.py rom --from FILE; its card: emu/card under the data folder, D: on the ST): it boots from A: (a blank disk when no IMAGE), 1 MB only, ' +
+      'and answers HTTP on 127.0.0.1 for /atari target emu; --cart-latency MS (0 to 10000) delays each answer, --cart-mute N leaves the Nth command (from 1) unanswered',
     pos: ['image'] },
   { group: 'emu', verb: 'stop', usage: '', help: 'end the emulator: Hatari and the worker that holds it' },
   { group: 'emu', verb: 'shot', usage: '[--out PNG]', help: 'a PNG of the screen at its own resolution (320 x 200, 640 x 200 or 640 x 400): its pixels are click coordinates',
@@ -509,7 +518,7 @@ export function helpText(group?: string): string {
   const line = (sp: Spec) => `/atari ${sp.group === 'top' ? '' : `${sp.group} `}${sp.verb}${sp.usage ? ` ${sp.usage}` : ''}   ${sp.help}`
   const top = ['/atari   open the Atari 1040ST pane', ...SPECS.filter(sp => sp.group === 'top').map(line)]
   const blocks = GROUPS.filter(x => !g || x.key === g).map(x => [x.title, ...SPECS.filter(sp => sp.group === x.key).map(sp => `  ${line(sp)}`)].join('\n'))
-  const tail = 'Anything that deletes, overwrites a disk or restarts a device needs --yes (the tool: confirm: true); the pane has no button for those. ' +
+  const tail = 'Anything that deletes, overwrites a disk or restarts a device needs --yes (the tool: confirm: true), on the emulated cartridge as on the real one; the pane has no button for those. ' +
     'Paths with spaces go in quotes. The tool takes the same verbs as actions: cart_status, st_write, img_new, ...'
   return (g ? blocks : [top.join('\n'), ...blocks]).concat(tail).join('\n\n')
 }
@@ -532,8 +541,9 @@ const BOOL_FLAGS: Record<string, Field> = {
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
   level: 'level', midi: 'seconds', source: 'source', button: 'button', b: 'imageb', tos: 'tos', mem: 'mem', fps: 'fps', drive: 'drive',
+  cart: 'cart', 'cart-latency': 'latency', 'cart-mute': 'mute',
 }
-const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps'])
+const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps', 'latency', 'mute'])
 const COORDINATES: ReadonlySet<Field> = new Set<Field>(['x', 'y', 'x2', 'y2'])
 const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
 
@@ -594,22 +604,27 @@ export async function act($: Dollar, sp: Spec, i: Input): Promise<string> {
   if (why && i.confirm !== true) {
     return `${name} ${why}. Nothing was done. Repeat it with --yes (the tool: confirm: true) once the user has asked for exactly that.`
   }
-  if (why) await note($, `${name.slice(7)}: confirmed, running`, 'warn')
+  // the cartridge this group reaches (the target decides it for cart, card, st and rc): asked after the yes, so the
+  // gates above are the same whichever machine is the target
+  const route = await routeFor($, sp.group)
+  if (typeof route === 'string') return route
+  if (why) await note($, `${name.slice(7)}: confirmed, running${route.emu ? ` on the emulated cartridge ${route.host}` : ''}`, 'warn')
   if (sp.plan) {
     const p = sp.plan(i)
-    return typeof p === 'string' ? p : runPlan($, p)
+    return typeof p === 'string' ? p : runPlan($, p, route)
   }
-  return perform($, actionName(sp), i)
+  return perform($, actionName(sp), i, route)
 }
 
 /** The actions that are more than one worker call. */
-async function perform($: Dollar, action: string, i: Input): Promise<string> {
+async function perform($: Dollar, action: string, i: Input, route: Route): Promise<string> {
   switch (action) {
     case 'status': return summary($)
     case 'stop': return stopRunning($)
     case 'view': return setView($, i)
     case 'rig': return rigText()
     case 'help': return helpText(i.group)
+    case 'target': return setTarget($, v(i.to))
     case 'emu_start': return isUsb(i.image) ? emuStartUsb($, i) : emuStart($, i)
     case 'emu_insert': return emuInsert($, i)
     case 'emu_eject': return emuEject($, i)
@@ -617,12 +632,12 @@ async function perform($: Dollar, action: string, i: Input): Promise<string> {
     case 'emu_display': return emuDisplay($, v(i.display))
     case 'emu_cells': return emuCells($, v(i.style))
     case 'midi_ports': return midiPorts($)
-    case 'cart_status': return cartStatus($)
-    case 'cart_launch': return cartLaunch($, v(i.app))
-    case 'cart_back': return cartBack($)
-    case 'cart_apps': return boosterApps($)
-    case 'st_image': return atariImage($, i.name)
-    case 'st_write': return atariWrite($, v(i.image), i.format === true, i.noverify === true)
+    case 'cart_status': return cartStatus($, route)
+    case 'cart_launch': return cartLaunch($, v(i.app), route)
+    case 'cart_back': return cartBack($, route)
+    case 'cart_apps': return boosterApps($, route)
+    case 'st_image': return atariImage($, i.name, route)
+    case 'st_write': return atariWrite($, v(i.image), i.format === true, i.noverify === true, route)
     case 'usb_probe': return usbProbe($)
     case 'usb_image': return usbImage($, i.out)
     case 'usb_watch': return usbWatch($, i.seconds ?? 120)
@@ -661,7 +676,10 @@ export async function command($: Dollar, line: string): Promise<string | undefin
   const verb = (words[1] ?? first).toLowerCase()
   if (!verb) return helpText(group)
   // `/atari cart devops` reads as `cart launch devops`
-  if (group === 'cart' && (APP_LABELS[verb] || /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(verb))) return cartLaunch($, verb)
+  if (group === 'cart' && (APP_LABELS[verb] || /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(verb))) {
+    const route = await routeFor($, 'cart')
+    return typeof route === 'string' ? route : cartLaunch($, verb, route)
+  }
   const sp = SPECS.find(x => x.group === group && x.verb === verb)
   if (!sp) return `unknown ${group} verb "${verb}".\n\n${helpText(group)}`
   return act($, sp, parseArgs(sp, words.slice(2)))

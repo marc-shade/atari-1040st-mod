@@ -7,9 +7,9 @@ import type {
 } from '../types'
 import { describe, render } from './describe'
 import type { Ran } from './describe'
-import { emuHeld, emuStop } from './emu'
-import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, release, s, size, slot, stamp } from './state'
-import type { Device, Dollar, Ev, Running } from './state'
+import { emuHeld, emuStop, targetLine } from './emu'
+import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, realRoute, release, s, size, slot, stamp } from './state'
+import type { Device, Dollar, Ev, Route, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -52,9 +52,12 @@ function cartBusy(): string | null {
   return slot.running?.device === 'cart' ? busyText() : null
 }
 
+// Each cartridge verb below takes the route its group resolved to (hooks/emu.ts routeFor): the configured cartridge,
+// or under /atari target emu the emulated one. Every worker it runs reaches that one cartridge.
+
 /** The apps installed on the card, from Booster. */
-export async function boosterApps($: Dollar): Promise<string> {
-  const ran = await run($, 'booster.py', ['apps'], 60000)
+export async function boosterApps($: Dollar, route: Route = realRoute()): Promise<string> {
+  const ran = await run($, 'booster.py', ['apps'], 60000, true, route)
   if (ran.events.some(e => e.ev === 'apps')) {
     const apps: CartridgeApp[] = ran.events.filter(e => e.ev === 'app').map(e => ({ uuid: s(e.uuid), name: s(e.name), version: optStr(e.version) }))
     await update($, cartridge, c => (c ? { ...c, apps } : c))
@@ -63,10 +66,10 @@ export async function boosterApps($: Dollar): Promise<string> {
 }
 
 /** Which app answers on the cartridge, and what that app says about itself. */
-export async function cartStatus($: Dollar): Promise<string> {
+export async function cartStatus($: Dollar, route: Route = realRoute()): Promise<string> {
   const busy = cartBusy()
   if (busy) return busy
-  const found = await run($, 'card.py', ['detect'], 25000)
+  const found = await run($, 'card.py', ['detect'], 25000, true, route)
   const ev = found.events.find(e => e.ev === 'cartridge')
   if (!ev) {
     const text = `cartridge status: ${render(found)}`
@@ -75,14 +78,14 @@ export async function cartStatus($: Dollar): Promise<string> {
   }
   const lines = describe(ev)
   if (ev.mode === 'devops') {
-    lines.push(render(await run($, 'sidecart.py', ['status'], 40000)))
-    await run($, 'card.py', ['ls', '/'], 30000)
+    lines.push(render(await run($, 'sidecart.py', ['status'], 40000, true, route)))
+    await run($, 'card.py', ['ls', '/'], 30000, true, route)
     lines.push('Card files: /atari card ...   Programs on the ST and drive A: /atari st ...   Booster needs X on the ST\'s setup screen.')
   } else if (ev.mode === 'files') {
-    await run($, 'card.py', ['ls', '/'], 30000)
+    await run($, 'card.py', ['ls', '/'], 30000, true, route)
     lines.push('Card files: /atari card ... (D: on the ST) or /atari fm ... (the whole card).   Back to Booster: /atari cart back')
   } else if (ev.mode === 'booster') {
-    lines.push(await boosterApps($))
+    lines.push(await boosterApps($, route))
     lines.push('Launch: /atari cart launch devops | files | studio | dongle | rom | debug | mdnet')
   } else {
     lines.push(REACH_BOOSTER)
@@ -92,10 +95,10 @@ export async function cartStatus($: Dollar): Promise<string> {
 }
 
 /** Ask Booster to start an app and wait: a manage app until it answers, any other until Booster's page is gone. */
-export async function cartLaunch($: Dollar, app: string): Promise<string> {
+export async function cartLaunch($: Dollar, app: string, route: Route = realRoute()): Promise<string> {
   const which = app.trim().toLowerCase()
   const label = APP_LABELS[which] ?? which
-  const ran = await long($, `launch ${which}`, 'cart', 'booster.py', ['launch', which, '--wait'])
+  const ran = await long($, `launch ${which}`, 'cart', 'booster.py', ['launch', which, '--wait'], true, undefined, route)
   const launched = ran.events.some(e => e.ev === 'launch')
   const after = ran.events.filter(e => e.ev === 'cartridge').pop()
   let text = render(ran)
@@ -112,10 +115,10 @@ export async function cartLaunch($: Dollar, app: string): Promise<string> {
     return text
   }
   if (after?.mode === 'devops') {
-    await run($, 'sidecart.py', ['status'], 40000)
-    await run($, 'card.py', ['ls', '/'], 30000)
+    await run($, 'sidecart.py', ['status'], 40000, true, route)
+    await run($, 'card.py', ['ls', '/'], 30000, true, route)
   } else if (after?.mode === 'files') {
-    await run($, 'card.py', ['ls', '/'], 30000)
+    await run($, 'card.py', ['ls', '/'], 30000, true, route)
   } else if (which === 'studio' || which === 'drives' || which === 'emulator') {
     text += '\nStudio mode: power-cycle the ST and press E at the setup screen; the STUDIO menu starts entry 1 after its countdown.'
   } else {
@@ -134,9 +137,9 @@ export async function cartLaunch($: Dollar, app: string): Promise<string> {
 }
 
 /** File Manager -> Booster, the one switch back that needs no key on the ST. */
-export async function cartBack($: Dollar): Promise<string> {
-  const ran = await long($, 'back to Booster', 'cart', 'booster.py', ['back', '--wait'])
-  if (ran.code === 0) await boosterApps($).catch(() => undefined)
+export async function cartBack($: Dollar, route: Route = realRoute()): Promise<string> {
+  const ran = await long($, 'back to Booster', 'cart', 'booster.py', ['back', '--wait'], true, undefined, route)
+  if (ran.code === 0) await boosterApps($, route).catch(() => undefined)
   return render(ran) + (ran.code === 0 ? '' : `\n${REACH_BOOSTER}`)
 }
 
@@ -243,7 +246,8 @@ export async function usbWatch($: Dollar, seconds: number): Promise<string> {
 
 /** How a disk job ended, as the caller that asked to be told sees it: the result the job recorded (null when it recorded none or was replaced). */
 export type DiskEnd = { result: DiskResult | null; code: number | null; stopped: boolean; error?: string }
-type DiskJob = { kind: string; op: DiskOp; source: DiskSource; device: Device; argv: string[]; done?: (end: DiskEnd) => Promise<void> }
+/** `route`: the cartridge an Atari disk job reaches (its own worker, the hint after a failure, the runner's status after it) */
+type DiskJob = { kind: string; op: DiskOp; source: DiskSource; device: Device; argv: string[]; route?: Route; done?: (end: DiskEnd) => Promise<void> }
 
 const OP_WORD: Record<DiskOp, string> = { read: 'reading', write: 'writing', verify: 'comparing' }
 
@@ -334,7 +338,7 @@ async function diskEvent($: Dollar, ev: Ev, d: DiskJob): Promise<void> {
  * the caller claimed before its first await; a disk job claims its own when given none.
  */
 async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): Promise<string> {
-  const r = held ?? claim(d.kind, d.device)
+  const r = held ?? claim(d.kind, d.device, d.route)
   if (!r) return busyText()
   r.onSt = d.source === 'atari'
   try {
@@ -357,7 +361,7 @@ async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): 
     }
     const end: DiskEnd = { result: await read($, result), code, stopped: r.stopping, error: (await read($, job)).error }
     // a job of the ST's own drive that failed: which app answers, and what has to run when it is not DevOps
-    const hint = d.source === 'atari' && code !== 0 && !r.stopping ? await wrongAppHint($, 'sidecart.py', ['image']).catch(() => undefined) : undefined
+    const hint = d.source === 'atari' && code !== 0 && !r.stopping ? await wrongAppHint($, 'sidecart.py', ['image'], false, d.route).catch(() => undefined) : undefined
     if (hint) await note($, hint, 'warn')
     if (!mine()) {
       await d.done?.({ ...end, result: null })
@@ -372,7 +376,7 @@ async function startDisk($: Dollar, d: DiskJob, begin: string, held?: Running): 
         message: `${j.error ? `${d.kind} failed: ${j.error}` : `${d.kind} ${r.stopping ? 'stopped' : 'ended'} (exit ${String(code)})`}${hint ? `. ${hint}` : ''}`,
       }))
       $.ui.status(undefined)
-      if (d.source === 'atari' && !hint) await run($, 'sidecart.py', ['status'], 40000).catch(() => undefined)
+      if (d.source === 'atari' && !hint) await run($, 'sidecart.py', ['status'], 40000, true, d.route).catch(() => undefined)
     }
     await run($, 'stdisk.py', ['shelf', imagesDir()], 30000).catch(() => undefined)
     await d.done?.(end)
@@ -421,19 +425,19 @@ export function usbWrite($: Dollar, image: string, noverify: boolean): Promise<s
 }
 
 /** Image the disk in the Atari's own drive A: STIMAGE.TOS runs on the ST through the DevOps runner. */
-export function atariImage($: Dollar, nameArg?: string): Promise<string> {
+export function atariImage($: Dollar, nameArg?: string, route: Route = realRoute()): Promise<string> {
   const d = new Date()
   const pad = (x: number) => String(x).padStart(2, '0')
   const name = nameArg?.trim() ? name83(nameArg.trim()) : `ST${pad(d.getDate())}${pad(d.getHours())}${pad(d.getMinutes())}`
   const out = `${imagesDir()}/${name}.ST`
-  return startDisk($, { kind: 'atari image', op: 'read', source: 'atari', device: 'cart', argv: workerArgv('sidecart.py', ['image', name, '--out', out]) },
+  return startDisk($, { kind: 'atari image', op: 'read', source: 'atari', device: 'cart', argv: workerArgv('sidecart.py', ['image', name, '--out', out], route), route },
     `reading the disk in the Atari's drive A: to ${out} (also /FLOPPIES/${name}.ST on the card)`)
 }
 
 /** Write an image to the floppy in the Atari's drive A: STWRITE.TOS runs on the ST through the DevOps runner. */
-export function atariWrite($: Dollar, image: string, format: boolean, noverify: boolean): Promise<string> {
+export function atariWrite($: Dollar, image: string, format: boolean, noverify: boolean, route: Route = realRoute()): Promise<string> {
   const args = ['write', image, '--yes', ...(format ? ['--format'] : []), ...(noverify ? ['--noverify'] : [])]
-  return startDisk($, { kind: 'atari write', op: 'write', source: 'atari', device: 'cart', argv: workerArgv('sidecart.py', args) },
+  return startDisk($, { kind: 'atari write', op: 'write', source: 'atari', device: 'cart', argv: workerArgv('sidecart.py', args, route), route },
     `writing ${image} to the floppy in the Atari's drive A:${format ? ', formatting each track first' : ''}; everything on that disk is replaced`)
 }
 
@@ -557,6 +561,7 @@ export async function summary($: Dollar): Promise<string> {
     d ? `USB drive: ${d.model} on ${d.dev}; media ${m ? `${m.label} (${m.media}${m.writeProtect ? ', write protected' : ''})` : 'unknown'}` : 'USB drive: not probed',
     im ? `images on this host: ${im.count} in ${im.folder}` : 'images on this host: not listed yet',
     `settings (${cfg.from}): cartridge ${cfg.host}, data folder ${cfg.home}, library ${cfg.library}, workers ${cfg.workers}`,
+    await targetLine($),
     `job: ${j.kind === 'idle' ? j.message : `${j.kind}: ${j.message}`}${j.disk && j.totalTracks ? ` (${j.doneTracks}/${j.totalTracks} tracks, ${clock(j.elapsed)})` : ''}${j.error ? `; error: ${j.error}` : ''}`,
   ]
   if (r) lines.push(`last disk job: ${r.op} on the ${r.source === 'atari' ? 'Atari drive A:' : 'USB drive'}: ${r.verdict}, ${r.okSectors}/${r.totalSectors} sectors; ${r.detail}`, `  ${r.path}${r.remote ? `   card: ${r.remote}` : ''}`)

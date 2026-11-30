@@ -282,8 +282,38 @@ export type EmulatorState = {
   styleSet?: boolean
   /** the newest screenshot PNG on this host */
   shot?: string
+  /** the emulated SidecarTridge of a start with --cart, as serve's running and status events report it; none without one */
+  cart?: EmulatedCart
   at: number
 }
+
+/**
+ * The emulated cartridge (scripts/cartemu.py inside serve): its app and build, the mode the setup screen left it in,
+ * the host folder that is its card (drive D: on the emulated ST), the HTTP interface the workers reach it on, and what
+ * the emulation leaves out.
+ */
+export type EmulatedCart = {
+  app: string
+  version?: string
+  /** 'setup' (the setup screen) | 'gemdrive' (G pressed) | 'runner' (U pressed, or the countdown) */
+  mode: string
+  card: string
+  /** 127.0.0.1:PORT; none while serve has no interface up */
+  api?: string
+  latencyMs: number
+  /** the command numbers (from 1) that get no answer */
+  muted: number[]
+  /** commands the cartridge has seen, the muted ones included */
+  commands?: number
+  notEmulated: string[]
+}
+
+/**
+ * Which machine the cart, card, st and rc verbs reach: `st`, the real cartridge at the configured address (the
+ * default), or `emu`, the emulated cartridge of the running emulator. Every other group reaches the real devices
+ * whatever the target. Set back to `st` when the emulator ends, for any reason, and at each session start.
+ */
+export type AtariTarget = 'st' | 'emu'
 
 declare module 'claude-code' {
   interface PluginState {
@@ -308,6 +338,7 @@ declare module 'claude-code' {
       runner: Shaped<DiskRunner>
       log: Shaped<LogLine[]>
       emulator: Shaped<EmulatorState>
+      target: Shaped<AtariTarget>
     }
   }
 }
