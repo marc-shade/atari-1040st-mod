@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""test_cart_hatari.py [CASE...] [--work DIR]
+"""test_cart_hatari.py [CASE...] [--work DIR] [--tools DIR]
 
 Hatari tests of the emulated SidecarTridge (scripts/cartemu.py, scripts/cartlink.py, emu.py serve --cart): the real
 worker against the real Hatari 2.6.1, the real DevOps ST-side image ($ATARI_HOME/cart/devops.rom, never copied into
@@ -10,6 +10,8 @@ started is recorded; the run ends with a check that none is left.
 Cases (default: all):
   tos100, tos104       test_setup_then_g_reaches_desktop under TOS 1.00 (CRC-32 d331af30) or 1.04 (CRC-32 90f4fbff)
   reset100, reset104   test_resets under TOS 1.00 or 1.04
+  rccheck100, rccheck104   test_rccheck_from_a_passes under TOS 1.00 or 1.04
+  dlist100, dlist104   test_d_lists_card_folder under TOS 1.00 or 1.04
 test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
@@ -26,6 +28,27 @@ test_resets: serve --cart devops; after the HELLO the o key stops the countdown 
   G: a new HELLO, the desktop again with no key, mode "gemdrive". Cold reset after G (Hatari reloads cart.img, which
   serve keeps in step with the cartridge's writes): a new HELLO, the desktop again with no key, mode "gemdrive". No
   cart error event. Each screen is kept in --work.
+
+test_rccheck_from_a_passes: an A: image (scripts/stdisk.py) with RCCHECK.TOS (from --tools, default
+  /data/retro/build/remote/tools; built with atari/build.sh when absent there) as A:\\AUTO\\RCCHECK.PRG, and
+  scripts/remote.py's CHECK_PATTERN as CHECK.IN in the card's REMOTE folder; serve --cart devops boots from it, G once
+  the HELLO is in (lead ruling 1: RCCHECK starts from A:, never from D:). CHECK.OUT must appear in the card's REMOTE
+  folder and parse (remote.parse_check_out) with seen=1 and big=ok; CHECK.BIG and CHECK.TMP must be gone; cart.log must
+  hold an FOPEN write frame whose bytes start with D:\\REMOTE\\CHECK.IN and a NUL; no cart error event.
+test_d_lists_card_folder: DLIST.TOS (atari/dlist.c, built into --work by atari/build.sh each run) as
+  A:\\AUTO\\DLIST.PRG; the card holds DLIST_CARD plus OUT, a link to a folder outside the card. LIST.TXT, which DLIST
+  writes to D:, must list DLIST_WANT (short names worked out by hand from P 4.4) and nothing else, end the listing with
+  -33, and record the expected results of Dcreate, Dsetpath, Ddelete, Fattrib, Fopen, Fseek and Fclose; the other
+  lines (Dfree's numbers, Dgetpath's, Fread's and Fdatime's bytes) are printed for the report.
+Both: a TOS 1.00 boot that took a bus error and never gave its result is redone once (BOOTFAULT lines, counted in the
+summary), as atari/test_remote_hatari.py does; the AUTO programs go on A: with the PRG fastload bit set (auto_boot).
+Known on 2026-11-29 (task 3 report), each an ST or TOS side property the model does not compensate (lead ruling 2):
+  - TOS 1.00 ignores fastload and clears the whole TPA, which holds GEMDRIVE ($F4000): rccheck100 and dlist100 fail
+    with a bus error before the program's first D: call.
+  - rccheck104 fails at RCCHECK's last step: its CHECK.TMP parses seen=1 big=ok, but Frename never reaches the
+    cartridge (GEMDRIVE's Frename drive test reads a4, P Gaps 3), so CHECK.OUT never appears.
+  - On TOS 1.04, TOS's Pexec of the AUTO program often returns at once without starting it (the model at HEAD before
+    task 3 does the same: 3 of 4 runs); dlist104 passes in the runs where the program starts.
 
 --work defaults to $ATARI_HOME/build/cart-test. Needs hatari. A case whose TOS image or the cartridge image is absent
 is SKIPPED with the reason.
@@ -51,6 +74,7 @@ sys.path.insert(0, SCRIPTS)
 sys.path.insert(0, HERE)
 import cartemu  # noqa: E402
 import emu  # noqa: E402
+import remote  # noqa: E402
 from test_emu_hatari import Img, alive, changed, note, wait_until, LEDGER  # noqa: E402
 from test_remote_hatari import rom_crc, tos100_rom, tos104_rom, TOS100_CRC  # noqa: E402
 
@@ -69,10 +93,21 @@ def cart_rom():
 class Serve:
     """emu.py serve in its own ATARI_HOME under work; stdout events collected"""
 
-    def __init__(self, work, name, *args):
+    def __init__(self, work, name, *args, card=None):
+        """card: {path under the card folder: bytes, or None for a folder, or ("link", target)} made before serve
+        starts"""
         self.work = os.path.join(work, name)
         os.makedirs(self.work, exist_ok=True)
         self.home = os.path.join(self.work, "home")
+        self.card = os.path.join(self.home, "emu", "card")
+        for rel, what in (card or {}).items():
+            p = os.path.join(self.card, *rel.split("/"))
+            os.makedirs(p if what is None else os.path.dirname(p), exist_ok=True)
+            if isinstance(what, tuple):
+                os.symlink(what[1], p)
+            elif what is not None:
+                with open(p, "wb") as f:
+                    f.write(what)
         for sub, links in (("roms", (("tos100.img", tos100_rom()), ("tos104.img", tos104_rom()))),
                            ("cart", (("devops.rom", cart_rom()),))):
             os.makedirs(os.path.join(self.home, sub), exist_ok=True)
@@ -364,8 +399,291 @@ def test_resets(work, check, tos):
 
 test_resets.__test__ = False
 
+TOOLS = ["/data/retro/build/remote/tools"]   # main's --tools replaces it
+BUS_ERROR = "Bus Error"
+FASTLOAD = 0x01               # PRG header flags, low byte (offset 25): only the bss is cleared on load (TOS 1.04)
+KNOWN_FAULT = "pc=$fc583a"   # the suite's TOS 1.00 AUTO-boot fault (atari/test_remote_hatari.py); only it is retried
+
+
+def floppy(work, files):
+    """a fresh 720 KB A: image (scripts/stdisk.py) with files [(host file, folder on the disk, name on the disk)]"""
+    img = os.path.join(work, "a.st")
+    stage = os.path.join(work, "floppy")
+    shutil.rmtree(stage, ignore_errors=True)
+    if os.path.exists(img):
+        os.unlink(img)
+    stdisk = [sys.executable, "-I", os.path.join(SCRIPTS, "stdisk.py")]
+
+    def run(*a):
+        r = subprocess.run([*stdisk, *a], capture_output=True, text=True)
+        if r.returncode:
+            raise RuntimeError(f"stdisk.py {' '.join(a)}: {r.stdout}{r.stderr}")
+    run("new", img, "--kind", "720", "--label", "CARTTEST")
+    folders = set()
+    for src, folder, name in files:
+        os.makedirs(os.path.join(stage, folder.strip("/") or "root"), exist_ok=True)
+        staged = os.path.join(stage, folder.strip("/") or "root", name)
+        shutil.copy(src, staged)
+        if folder != "/" and folder not in folders:
+            run("mkdir", img, folder)
+            folders.add(folder)
+        run("add", img, staged, "--to", folder)
+    return img
+
+
+def tool(work, name, src):
+    """name (e.g. RCCHECK.TOS) from the tools folder; built there with atari/build.sh when absent; DLIST.TOS (no copy
+    in the tools folder: it is this suite's helper) is built into work every run. -> path, or None (build failed:
+    printed)"""
+    if src != "dlist":
+        p = os.path.join(TOOLS[0], name)
+        if os.path.isfile(p):
+            return p
+    out = os.path.join(work, "tools")
+    r = subprocess.run(["bash", os.path.join(HERE, "build.sh"), out, src], capture_output=True, text=True)
+    p = os.path.join(out, name)
+    if r.returncode or not os.path.isfile(p):
+        print(f"build.sh {src}: {r.returncode} {r.stderr[-400:]}", flush=True)
+        return None
+    return p
+
+
+def cart_log(s):
+    """every line of cart.log (and of cart.log.1 before it), oldest first"""
+    out = []
+    for name in ("cart.log.1", "cart.log"):
+        try:
+            with open(os.path.join(s.run, name)) as f:
+                out += [json.loads(line) for line in f]
+        except FileNotFoundError:
+            continue
+    return out
+
+
+def bus_errors(s):
+    try:
+        with open(os.path.join(s.run, "hatari.log"), "rb") as f:
+            return [line.strip() for line in f.read().decode("latin-1").splitlines() if BUS_ERROR in line]
+    except FileNotFoundError:
+        return []
+
+
+BOOT_FAULTS = []          # (case, first bus error line, what was done)
+
+
+def auto_boot(work, case, tos, auto, card, done, seconds=120):
+    """serve --cart devops booting from an A: image whose AUTO folder holds auto [(host file, name)], with the card
+    folder made from card (Serve's card); G once the HELLO is in; then wait up to seconds for done(serve) to be true.
+    Lead ruling 1: a boot that took the suite's rare TOS 1.00 AUTO-boot fault (a bus error at PC $FC583A) and never got
+    there is redone once, and reported; any other bus error fails the case with its line.
+    Each AUTO program goes on the disk with the fastload bit (bit 0 of the PRG header's flags long) set: GEMDRIVE sits
+    at reloc $F4000, inside the free memory GEMDOS built before the cartridge's install wrote memtop $F4000 to $436, so
+    an AUTO program's basepage gets a TPA up to $F8000 and TOS clears that whole TPA when loading it unless fastload is
+    set (TOS 1.04 honours the bit; TOS 1.00 does not, so there GEMDRIVE is wiped before the program runs). Observed
+    2026-11-29 in Hatari, TOS 1.04: without the bit $F4000-$F5400 read all zero at the program's first instruction and
+    the next trap crashed; with it they still held GEMDRIVE and DLIST ran. An ST-side property, not compensated in
+    the model (lead ruling 2). -> (serve, stopped already, None) or (serve, what went wrong)"""
+    fast = os.path.join(work, "fastload")
+    os.makedirs(fast, exist_ok=True)
+    disk = []
+    for src, name in auto:
+        with open(src, "rb") as f:
+            prg = bytearray(f.read())
+        if prg[:2] != b"\x60\x1a":
+            raise RuntimeError(f"{src} is not a PRG")
+        prg[25] |= FASTLOAD
+        copy = os.path.join(fast, name)
+        with open(copy, "wb") as f:
+            f.write(prg)
+        disk.append((copy, "/AUTO", name))
+    img = floppy(work, disk)
+    for attempt in (1, 2):
+        s = Serve(work, case if attempt == 1 else f"{case}-retry", "--cart", "devops", "--boot", "floppy", "--tos",
+                  tos, "--image", img, card=card)
+        why = None
+        try:
+            if not s.running():
+                why = f"serve --cart never reached running: {s.events()[-3:]}"
+            elif not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
+                why = "the cartridge saw no HELLO within 30 s"
+            else:
+                time.sleep(1.0)
+                code, ev = s.short("tap", G_SCANCODE)
+                if code:
+                    why = f"tap G: {code} {ev}"
+                elif not wait_until(lambda: done(s), seconds, step=1.0):
+                    why = f"the AUTO program's result never came within {seconds} s of G"
+        finally:
+            stop = s.stop()
+        if why is None and stop[1] != 0:
+            why = f"serve exit {stop}"
+        faults = bus_errors(s)
+        known = [f for f in faults if KNOWN_FAULT in f.lower()]
+        if why is None:
+            if known:
+                BOOT_FAULTS.append((case, known[0], "boot went on"))
+            return s, None
+        if faults and not known:
+            return s, f"{why}; bus error: {faults[0]}"
+        if not known or attempt == 2:
+            if known:
+                BOOT_FAULTS.append((case, known[0], "retry failed"))
+            return s, why
+        BOOT_FAULTS.append((case, known[0], "retried"))
+        print(f"BOOTFAULT {case}: {known[0]} ({why}); booting once more", flush=True)
+    return s, why
+
+
+QUIET = {"0x0001", "0x0401", "0x0403", "0x0404", "0x0450", "0x0452"}   # keystroke, boot and lock traffic
+
+
+def diagnosis(s):
+    """why an AUTO program gave no result, from cart.log and hatari.log (findings of 2026-11-29, see auto_boot and the
+    task-3 report): no GEMDRIVE file command at all means TOS's Pexec never started the program"""
+    log = cart_log(s)
+    files = [e for e in log if e["cmd"].startswith("0x04") and e["cmd"] not in QUIET and not e["dup"]]  # P 4.2 ids
+    hellos_seen = sum(1 for e in log if e["cmd"] == "0x0450")
+    if not files:
+        return f"no GEMDRIVE file command came: the AUTO program never ran ({hellos_seen} HELLO)"
+    return f"{len(files)} GEMDRIVE file commands came, the last {files[-1]['cmd']} ({hellos_seen} HELLO)"
+
+
+def write_frames(log):
+    return [e for e in log if e["write"] and not e["dup"]]
+
+
+def command_counts(log):
+    counts = {}
+    for e in log:
+        if not e["dup"]:
+            counts[e["cmd"]] = counts.get(e["cmd"], 0) + 1
+    return counts
+
+
+def test_rccheck_from_a_passes(work, check, tos):
+    """RCCHECK.TOS from A:\\AUTO (as RCCHECK.PRG) with the host's CHECK.IN in <card>/REMOTE: CHECK.OUT must parse with
+    seen=1 and big=ok, CHECK.BIG and CHECK.TMP must be gone, the open of CHECK.IN must have come as a write frame
+    carrying that path, and the cartridge must have reported no error"""
+    name = f"rccheck{tos.replace('.', '')}"
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
+        print(f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent", flush=True)
+        return None
+    os.makedirs(work, exist_ok=True)
+    rccheck = tool(work, "RCCHECK.TOS", "rccheck")
+    if rccheck is None:
+        return check(name, False, "RCCHECK.TOS is neither in the tools folder nor buildable")
+    out = lambda s: os.path.join(s.card, "REMOTE", "CHECK.OUT")
+    s, why = auto_boot(work, name, tos, [(rccheck, "RCCHECK.PRG")], {"REMOTE/CHECK.IN": remote.CHECK_PATTERN},
+                       lambda s: os.path.isfile(out(s)))
+    if why:
+        tmp = os.path.join(s.card, "REMOTE", "CHECK.TMP")
+        extra = ""
+        if os.path.isfile(tmp):
+            with open(tmp, "rb") as f:
+                extra = f"; CHECK.TMP {remote.parse_check_out(f.read())}"
+            if not any(e["cmd"] == "0x0456" for e in cart_log(s)):
+                extra += (" and no FRENAME frame: RCCHECK's Frename(CHECK.TMP, CHECK.OUT) never reached the cartridge "
+                          "(the ST's Frename drive test reads a4, which Frename never sets: P Gaps 3, G:668-672)")
+        return check(name, False, f"{why}; {diagnosis(s)}{extra}")
+    problems = []
+    with open(out(s), "rb") as f:
+        text = f.read()
+    got = remote.parse_check_out(text)
+    if not got or not got["seen"] or got["big"] != "ok":
+        problems.append(f"CHECK.OUT {text!r} parses as {got}")
+    left = [n for n in ("CHECK.BIG", "CHECK.TMP") if os.path.exists(os.path.join(s.card, "REMOTE", n))]
+    if left:
+        problems.append(f"left in the card's REMOTE: {left}")
+    log = cart_log(s)
+    frames = write_frames(log)
+    want = b"D:\\REMOTE\\CHECK.IN\0".hex()
+    opens = [e for e in frames if e["cmd"] == "0x043d" and e.get("buf", "").startswith(want)]
+    if not opens:
+        problems.append(f"no FOPEN write frame carrying D:\\REMOTE\\CHECK.IN; write frames {frames[:3]}")
+    errors = s.events("cart", "error")
+    if errors:
+        problems.append(f"cart error events: {errors[:3]}")
+    counts = command_counts(log)
+    return check(name, not problems, "; ".join(problems) or
+                 f"CHECK.OUT {text.strip().decode()!r}; {len(frames)} write frames, e.g. {json.dumps(opens[0])}; "
+                 f"commands {json.dumps(counts, sort_keys=True)}; logs in {s.run}")
+
+
+test_rccheck_from_a_passes.__test__ = False
+
+# The card of test_d_lists_card_folder and what DLIST must list for it: the short names worked out by hand from P 4.4
+# (13 characters, then the split; a second name the same gets ~1, ~2 in the model's order), not by the model's code.
+README = b"Hello from the card\r\n"
+DLIST_CARD = {"README.TXT": README, "longfilename.txt": b"long", "a.txt": b"lower", "A.TXT": b"upper",
+              "SUB/INNER.TXT": b"inner", ".hidden": b"dot"}
+DLIST_WANT = [("A.TXT", "20", 5), ("A~1.TXT", "20", 5), ("LONGFI~1", "20", 4), ("README.TXT", "20", len(README)),
+              ("SUB", "10", 0)]
+
+
+def test_d_lists_card_folder(work, check, tos):
+    """DLIST.TOS (atari/dlist.c) from A:\\AUTO: the names, attributes and sizes Fsfirst/Fsnext give for D:\\*.* must be
+    DLIST_WANT (no hidden entry, nothing behind a link out of the card, no two entries with one name), the listing's
+    end code -33 (QUIRKS fsnext_end_33), and DLIST's further calls the results the model gives (each line recorded)"""
+    name = f"dlist{tos.replace('.', '')}"
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
+        print(f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent", flush=True)
+        return None
+    os.makedirs(work, exist_ok=True)
+    dlist = tool(work, "DLIST.TOS", "dlist")
+    if dlist is None:
+        return check(name, False, "DLIST.TOS could not be built (atari/build.sh)")
+    outside = os.path.join(work, "outside")
+    os.makedirs(outside, exist_ok=True)
+    with open(os.path.join(outside, "SECRET.TXT"), "wb") as f:
+        f.write(b"not the card's")
+    card = dict(DLIST_CARD, OUT=("link", outside))
+    listing = lambda s: os.path.join(s.card, "LIST.TXT")
+
+    def finished(s):
+        try:
+            with open(listing(s), "rb") as f:
+                return f.read().rstrip().endswith(b"DONE")
+        except FileNotFoundError:
+            return False
+    s, why = auto_boot(work, name, tos, [(dlist, "DLIST.PRG")], card, finished)
+    if why:
+        return check(name, False, f"{why}; {diagnosis(s)}")
+    with open(listing(s), "rb") as f:
+        text = f.read().decode("latin-1")
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    entries = sorted((p[1], p[2], int(p[3])) for p in lines if p[0] == "N")
+    rest = {p[0]: p[1:] for p in lines if p[0] != "N"}
+    problems = []
+    if entries != DLIST_WANT:
+        problems.append(f"listing {entries}, want {DLIST_WANT}")
+    expect = {"END": ["-33"], "DCREATE": ["0"], "DSETPATH": ["0"], "DSETROOT": ["0"], "DDELETE": ["0"],
+              "FATTRIB": ["32"], "FOPEN": ["64"], "FSEEK": ["5", str(len(README))], "FCLOSE": ["0"]}
+    for k, v in expect.items():
+        if rest.get(k) != v:
+            problems.append(f"{k} {rest.get(k)}, want {v}")
+    if (rest.get("DFREE") or ["?"])[0] != "0":
+        problems.append(f"DFREE {rest.get('DFREE')}")
+    if os.path.exists(os.path.join(s.card, "NEWDIR")):
+        problems.append("NEWDIR is still in the card folder")
+    errors = s.events("cart", "error")
+    if errors:
+        problems.append(f"cart error events: {errors[:3]}")
+    log = cart_log(s)
+    counts = command_counts(log)
+    return check(name, not problems, "; ".join(problems) or
+                 f"listing {entries}; " + "; ".join(f"{k} {' '.join(v)}" for k, v in rest.items()) +
+                 f"; {len(write_frames(log))} write frames; commands {json.dumps(counts, sort_keys=True)}; "
+                 f"LIST.TXT and logs in {s.work}")
+
+
+test_d_lists_card_folder.__test__ = False
+
 CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_setup_then_g_reaches_desktop, "1.04"),
-         "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04")}
+         "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04"),
+         "rccheck100": (test_rccheck_from_a_passes, "1.00"), "rccheck104": (test_rccheck_from_a_passes, "1.04"),
+         "dlist100": (test_d_lists_card_folder, "1.00"), "dlist104": (test_d_lists_card_folder, "1.04")}
 
 
 def main(argv):
@@ -375,6 +693,10 @@ def main(argv):
     if "--work" in args[:-1]:
         i = args.index("--work")
         work = args[i + 1]
+        del args[i:i + 2]
+    if "--tools" in args[:-1]:
+        i = args.index("--tools")
+        TOOLS[0] = args[i + 1]
         del args[i:i + 2]
     work = os.path.abspath(work)
     names = args or list(CASES)
@@ -407,8 +729,10 @@ def main(argv):
             os.kill(p, signal.SIGKILL)
     if left:
         check("leftovers", False, f"processes still running after the cases (killed now): {left}")
+    for case, fault, what in BOOT_FAULTS:
+        print(f"BOOTFAULT {case}: {fault} ({what})", flush=True)
     print(f"cart hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip; "
-          f"{len(LEDGER)} processes started, {len(left)} left running", flush=True)
+          f"{len(BOOT_FAULTS)} boot faults; {len(LEDGER)} processes started, {len(left)} left running", flush=True)
     return 0 if results and all(results) else 1
 
 

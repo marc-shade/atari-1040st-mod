@@ -11,7 +11,8 @@
 # STPROBE.TOS (stprobe), RCCHECK.TOS (rccheck), REMOTE.ACC (remote: the ST computer-use desk accessory, own start
 # code acc_crt0.S and AES stubs aes.S) and GDSHIM.PRG (gdshim: test helper, GDBUGS's refusals kept resident from
 # an AUTO folder) and KEYTEST.PRG (keytest: test helper, a GEM program that logs keys and
-# clicks to D:\KEYTEST.TXT; Hatari only, never installed on the card).
+# clicks to D:\KEYTEST.TXT; Hatari only, never installed on the card) and DLIST.TOS (dlist: test helper of the
+# emulated cartridge, lists D:\*.* and makes more GEMDRIVE calls into D:\LIST.TXT; Hatari only, never on the card).
 # Needs: dnf install gcc-m68k-linux-gnu binutils-m68k-linux-gnu
 # Proves position independence by linking each program at two bases and
 # comparing the binaries, and refuses a build that needs a GOT.
@@ -97,6 +98,7 @@ for p in "${progs[@]}"; do
     remote) build_one remote REMOTE.ACC acc_crt0 aes ;;
     gdshim) build_one gdshim GDSHIM.PRG crt0 gdbugs_sys ;;
     keytest) build_one keytest KEYTEST.PRG ;;
-    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck, remote, gdshim, keytest)" >&2; exit 2 ;;
+    dlist) build_one dlist DLIST.TOS ;;
+    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck, remote, gdshim, keytest, dlist)" >&2; exit 2 ;;
   esac
 done

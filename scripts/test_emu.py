@@ -469,6 +469,37 @@ class CartAnswerTest(unittest.TestCase):
         self.assertEqual(img[0xE0C0:0xE0C0 + 8000], cartemu.Cartridge._swapped(s.cart._fb))
         self.assertEqual(len(img), cartemu.IMAGE_SIZE)
 
+    def test_cart_log_is_capped(self):
+        """cart.log is rotated once it reaches emu.CART_LOG_MAX bytes: the line that crosses the cap is the last of the
+        file, which becomes cart.log.1 (an older .1 is dropped); no line is lost from the two files"""
+        self.addCleanup(setattr, emu, "CART_LOG_MAX", emu.CART_LOG_MAX)
+        emu.CART_LOG_MAX = 3000
+        s = self.serve()
+        for i in range(100):
+            self.give(s, self.lock(0x50000000 + i))
+        log = os.path.join(self.tmp, "cart.log")
+        sizes = [os.path.getsize(p) for p in (log, log + ".1")]
+        self.assertFalse(os.path.exists(log + ".2"))
+        line = max(len(l) for p in (log, log + ".1") for l in open(p, "rb"))
+        self.assertLess(sizes[0], 3000, "the current file is under the cap")
+        self.assertGreaterEqual(sizes[1], 3000)
+        self.assertLess(sizes[1], 3000 + line, "rotated as soon as it reached the cap")
+        ns = [json.loads(l)["n"] for p in (log + ".1", log) for l in open(p)]
+        self.assertEqual(ns, list(range(ns[0], 101)), "the newest lines, in order, none missing")
+        self.assertLess(ns[0], 100 - 3000 // line)
+
+    def test_cart_log_shows_a_write_frames_bytes(self):
+        """a write frame's log line carries its length and its first 32 bytes in hex, so a path string can be read
+        there"""
+        s = self.serve()
+        buf = b"D:\\REMOTE\\CHECK.IN" + bytes(256 - 18)
+        c = cartemu.Command("gemdrive-ram", True, 0x043D, 256, {"d0": 0x43D, "d1": 0, "d3": 0, "d4": 0, "d5": 0,
+                                                                "d6": 256, "a4": 0x1000}, buf, 0x61616161)
+        self.give(s, c)
+        e = [json.loads(l) for l in open(os.path.join(self.tmp, "cart.log"))][-1]
+        self.assertEqual((e["cmd"], e["write"], e["size"]), ("0x043d", True, 256))
+        self.assertEqual(e["buf"], buf[:32].hex())
+
 
 class ArgsTest(unittest.TestCase):
     def setUp(self):

@@ -84,8 +84,8 @@ once must set ATARI_EMU_FRAMES apart. Kept working copies stay in the run folder
 working copy is never written back to the image it came from. Hatari's stdout is assumed to stay line-flushed (measured with Hatari 2.6.1 only).
 With --cart: answers reach the ST at fifo granularity (one write every FIFO_GAP_S, then Hatari's next frame); a command
 the ST sends after an answer landed between two of its attempts carries the new token and is applied again;
-cart.log grows for the whole run; restarting serve restarts the cartridge (the setup screen and its countdown);
-the GEMDRIVE file commands, the runner and the HTTP interface are not emulated yet (only the acknowledgement).
+cart.log is rotated to cart.log.1 at CART_LOG_MAX (at most two files); restarting serve restarts the cartridge (the
+setup screen and its countdown); the runner and the HTTP interface are not emulated yet (only the acknowledgement).
 """
 import base64
 import contextlib
@@ -134,6 +134,7 @@ CARTS = ("devops",)             # the cartridge apps emulated
 CART_IMG, CART_BP, CART_LOG = "cart.img", "cart-bp.ini", "cart.log"
 CART_LATENCY_MAX_MS = 10000
 ANSWERS_KEPT = 64               # answer files older than this many answers are removed (long since read by Hatari)
+CART_LOG_MAX = 4 * 1024 * 1024  # cart.log is rotated to cart.log.1 at 4 MB: at most about 8 MB of command log a run
 
 
 class EmuError(Exception):
@@ -1169,7 +1170,7 @@ class Serve:
         os.makedirs(o["card"], exist_ok=True)
         rom, info = o["cart_rom"]
         for n in os.listdir(self.run):
-            if n.startswith("cart-ans-"):
+            if n.startswith("cart-ans-") or n == CART_LOG + ".1":
                 os.unlink(os.path.join(self.run, n))
         self.cart = cartemu.Cartridge(rom, info, o["card"], mem_kb=1024, font=o["font"])
         publish(os.path.join(self.run, CART_IMG), self.cart.image())
@@ -1191,8 +1192,9 @@ class Serve:
         """One line of Hatari's output through the link. A complete command is logged and answered after
         --cart-latency, unless it is the one --cart-mute withholds (then the cartridge never sees it, as a frame the RP
         dropped) or a retry of the command the cartridge last took from that code copy (Cartridge.repeat: logged with
-        the number of the first, not counted, not answered again). A dump the link cannot pair is reported and serve
-        goes on."""
+        the number of the first, not counted, not answered again). A write frame's line also carries its first 32
+        bytes in hex ("buf"). A dump the link cannot pair, a command the cartridge cannot take and a host error on the
+        way are reported and serve goes on (the ST then retries or times out, as with a frame the RP dropped)."""
         try:
             c = self.link.feed(line)
             if c is None:
@@ -1201,16 +1203,28 @@ class Serve:
             if not dup:
                 self.cart_n += 1
             muted = not dup and self.cart_n in self.o["cart_mute"]
-            self.cart_log.write(json.dumps({
-                "n": self.cart_n, "t": round(time.time(), 3), "site": c.site, "cmd": f"0x{c.cmd:04x}", "write": c.write,
-                "size": c.size, "token": f"0x{c.token:08x}", "d3": f"0x{c.regs.get('d3', 0):08x}",
-                "d4": f"0x{c.regs.get('d4', 0):08x}", "d5": f"0x{c.regs.get('d5', 0):08x}", "muted": muted,
-                "dup": dup, "mode": self.cart.mode}) + "\n")
+            entry = {"n": self.cart_n, "t": round(time.time(), 3), "site": c.site, "cmd": f"0x{c.cmd:04x}",
+                     "write": c.write, "size": c.size, "token": f"0x{c.token:08x}",
+                     "d3": f"0x{c.regs.get('d3', 0):08x}", "d4": f"0x{c.regs.get('d4', 0):08x}",
+                     "d5": f"0x{c.regs.get('d5', 0):08x}", "muted": muted, "dup": dup, "mode": self.cart.mode}
+            if c.write and c.buffer is not None:
+                entry["buf"] = bytes(c.buffer[:32]).hex()
+            self.cart_log_line(entry)
             if muted or dup:
                 return
             self.cart_answer(self.cart.command(c), time.monotonic() + self.o["cart_latency"] / 1000.0)
-        except cartemu.CartError as e:
-            self.say("cart", state="error", error=str(e))
+        except (cartemu.CartError, OSError) as e:
+            self.say("cart", state="error", error=f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e))
+
+    def cart_log_line(self, entry):
+        """one JSON line into cart.log; once the file has reached CART_LOG_MAX bytes it becomes cart.log.1 (an older
+        cart.log.1 is dropped) and a new cart.log starts: the two together never hold much more than twice the cap"""
+        self.cart_log.write(json.dumps(entry) + "\n")
+        if self.cart_log.tell() >= CART_LOG_MAX:
+            path = os.path.join(self.run, CART_LOG)
+            self.cart_log.close()
+            os.replace(path, path + ".1")
+            self.cart_log = open(path, "w", buffering=1)
 
     def cart_poll(self, now):
         writes = self.cart.poll(now)

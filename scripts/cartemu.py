@@ -21,21 +21,29 @@ keys: G (sentinel 4) and U (sentinel 5) once a HELLO has arrived, V toggles the 
 written to slot 16 by the next HELLO, as P 3.4 has it), X and o, d, r, t say they are not emulated
 (Cartridge.not_emulated), any key stops the countdown. Commands acted on: HELLO (slots 10 to 16 and the whole menu
 redrawn, P 3.4; the mode and the sentinel the RP holds are kept, so after an ST reset following G the ST goes on to
-GEMDRIVE again), KEYSTROKE, TERMINAL_START (a line saying the terminal is not emulated), REENTRY_LOCK / UNLOCK (slot
-14, P 4.1); every other command gets the acknowledgement alone. A frame that repeats the last command taken from its
+GEMDRIVE again; a HELLO also starts a clean GEMDRIVE session: handles and searches closed, path back to the root),
+KEYSTROKE, TERMINAL_START (a line saying the terminal is not emulated), REENTRY_LOCK / UNLOCK (slot 14, P 4.1), and
+every GEMDRIVE command of P 4.2 (Cartridge._handlers): drive D: is the card folder, names, paths, DTA records and
+handles in cartfs.py, nothing outside the card folder read, written, listed or deleted (cartfs.resolve). Where the RP
+answers differently from what its ST side expects, the RP's behaviour is copied and named in QUIRKS. Every other
+command gets the acknowledgement alone. A frame that repeats the last command taken from its
 code copy, token included, is a retry and is dropped (Cartridge.repeat; P 2.5, P 9 item 8).
 
 Gaps / not covered: the image's contents past the ROM and the preset cells are the protocol reference's, never compared
-with a real cartridge; the GEMDRIVE file commands, the runner and its relaunch ticker are later tasks; the menu keys
+with a real cartridge; the runner and its relaunch ticker are later tasks; DTA_EXIST is answered with the
+acknowledgement alone (P does not give the value the ST reads at $FA402C); the GEMDRIVE answers were checked against
+P and in Hatari under TOS 1.04 only for the commands DLIST.TOS and RCCHECK.TOS make; the menu keys
 are taken whatever their case (P 3.3 does not say how the RP compares them); a retry that reaches the ST after an
 answer landed between two of its attempts carries the new token and is taken as a new request (frames alone cannot
 tell it from the same key pressed again); the site addresses of the RAM copies assume a 1 MB
 ST with Physbase $F8000 and automatic relocation (P 8.2; observed in Hatari under TOS 1.00 and 1.04 for the main and
 GEMDRIVE copies, not yet for the runner's).
 """
+import errno
 import hashlib
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -44,6 +52,8 @@ from dataclasses import dataclass
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card  # noqa: E402
+import cartfs  # noqa: E402
+from cartfs import CartError  # noqa: E402,F401  (defined there so cartfs needs nothing from here)
 
 CART_BASE = 0xFA0000
 IMAGE_SIZE = 0x20000          # P 1.1: $FA0000-$FBFFFF, the cartridge window plus ROM3
@@ -78,8 +88,54 @@ def _long(v):
     return struct.pack(">I", v & 0xFFFFFFFF)
 
 
-class CartError(Exception):
-    pass
+def _word(v):
+    return struct.pack(">H", v & 0xFFFF)
+
+
+def _signed(v):
+    v &= 0xFFFFFFFF
+    return v - 0x100000000 if v & 0x80000000 else v
+
+
+# P 4.2: the GEMDRIVE commands
+(RESET_GEM, SAVE_VECTORS, FSETDTA, DFREE, DCREATE, DDELETE, DSETPATH, FCREATE, FOPEN, FCLOSE, FDELETE, FSEEK, FATTRIB,
+ DGETPATH, PEXEC, FSFIRST, FSNEXT, VERIFY_MEMTOP, FRENAME, FDATETIME, READ_BUFF, SAVE_BASEPAGE, SAVE_EXEC_HEADER,
+ WRITE_BUFF, DTA_EXIST, DTA_RELEASE) = (
+    0x0400, 0x0401, 0x041A, 0x0436, 0x0439, 0x043A, 0x043B, 0x043C, 0x043D, 0x043E, 0x0441, 0x0442, 0x0443, 0x0447,
+    0x044B, 0x044E, 0x044F, 0x0452, 0x0456, 0x0457, 0x0481, 0x0483, 0x0484, 0x0488, 0x048A, 0x048B)
+# P 1.4: the GEMDRIVE result area (APP_FREE $FA2B00 plus the offsets there)
+R_DGETPATH, R_DFREE, R_DFREE_INFO, R_DSETPATH, R_FOPEN = 0xFA2B00, 0xFA2B80, 0xFA2B84, 0xFA2B90, 0xFA2B94
+R_FCLOSE, R_FSEEK, R_READ_N, R_READ_BUF = 0xFA2B98, 0xFA2B9C, 0xFA2BA0, 0xFA2BA4
+R_DTA_FOUND, R_DTA = 0xFA3BA4, 0xFA3BA8
+R_DCREATE, R_DDELETE, R_FCREATE, R_FDELETE, R_FATTRIB, R_FRENAME, R_WRITE_N = (
+    0xFA3BD8, 0xFA3BDC, 0xFA3BE0, 0xFA3BE4, 0xFA3BE8, 0xFA3BEC, 0xFA3BF0)
+R_PEXEC_MODE, R_PEXEC_FRAME, R_PEXEC_FNAME, R_PEXEC_CMD, R_PEXEC_ENV = 0xFA3FF4, 0xFA3FF8, 0xFA3FFC, 0xFA4000, 0xFA4004
+R_EXEC_HEADER, R_BASEPAGE = 0xFA400C, 0xFA4034
+R_FDATIME_DATE, R_FDATIME_TIME, R_FDATIME = 0xFA4120, 0xFA4124, 0xFA4128
+READ_CHUNK, WRITE_CHUNK = 4096, 1024     # P 4.6
+
+# Lead rulings 2 and 5: where the reference records a probable defect on the cartridge (RP) side, the model behaves as
+# the firmware does. Each such case: key -> (P section, what is copied). Defects of the ST-side code are not here: that
+# code runs for real in Hatari and shows them by itself (the report lists them).
+QUIRKS = {
+    "dgetpath_pair_swapped": ("4.5", "Dgetpath's path and its NUL are written raw, so the ST reads each byte pair "
+                                     "swapped: '\\' arrives as an empty string, '\\SUB' as 'S\\BU' and a stale byte"),
+    "fread_odd_tail": ("4.6", "an odd READ_BUFF count: the last byte goes one past the count, so the ST's last byte is "
+                              "whatever that cell held"),
+    "fdatime_no_times": ("4.8", "Fdatime neither reads nor sets file times: the low words of d5 and d6 go to the words "
+                                "at +0 of $FA4124 and $FA4120, status 0; the ST reads bytes +2,+3 of each"),
+    "fdatime_slots_in_basepage": ("1.4", "the Fdatime slots $FA4120-$FA412B lie inside the saved basepage "
+                                         "($FA4034-$FA4133): an Fdatime overwrites basepage bytes $EC-$F7"),
+    "fsnext_end_33": ("4.4", "the end of a listing (and an unknown DTA) is -33, not GEMDOS's -49"),
+    "fdelete_missing_ok": ("4.5", "Fdelete of a missing file in an existing folder reports 0"),
+    "fwrite_errors_zero": ("4.6", "WRITE_BUFF to a handle not open, or a failed write, reports 0 bytes, not a GEMDOS "
+                                  "error (the ST turns <= 0 into -92)"),
+    "fsfirst_dot_star": ("4.4", "a trailing '.*' is cut from the pattern, so FOO.* finds FOO and FOO\\ but not "
+                                "FOO.TXT"),
+    "drive_prefix_absolute": ("4.3", "'X:rest' is taken from the folder's root, not from the current path"),
+    "short_name_13": ("4.4", "a name with no FAT short name is cut at 13 characters before the extension is split "
+                             "off: longfilename.txt lists as LONGFI~1, no extension"),
+}
 
 
 def atari_home():
@@ -239,6 +295,19 @@ class Cartridge:
         self._message = ""
         self._fb = bytes(FB_BYTES)        # what the framebuffer holds now, in the order the ST shows it
         self._applied = {}                # code copy -> identity of the last command applied from it (see repeat)
+        # GEMDRIVE (P 4): open files, searches, the current path, the last WRITE_BUFF (sequence, count)
+        self._handles = cartfs.Handles()
+        self._searches = cartfs.Searches()
+        self._cwd = "\\"
+        self._wlast = None
+        self._handlers = {
+            RESET_GEM: self._reset_gem, SAVE_VECTORS: self._nothing, FSETDTA: self._fsetdta, DFREE: self._dfree,
+            DCREATE: self._dcreate, DDELETE: self._ddelete, DSETPATH: self._dsetpath, FCREATE: self._fcreate,
+            FOPEN: self._fopen, FCLOSE: self._fclose, FDELETE: self._fdelete, FSEEK: self._fseek,
+            FATTRIB: self._fattrib, DGETPATH: self._dgetpath, PEXEC: self._pexec, FSFIRST: self._fsfirst,
+            FSNEXT: self._fsnext, VERIFY_MEMTOP: self._nothing, FRENAME: self._frename, FDATETIME: self._fdatetime,
+            READ_BUFF: self._read_buff, SAVE_BASEPAGE: self._save_basepage, SAVE_EXEC_HEADER: self._save_exec_header,
+            WRITE_BUFF: self._write_buff, DTA_EXIST: self._nothing, DTA_RELEASE: self._dta_release}
 
     @property
     def mode(self):
@@ -337,6 +406,7 @@ class Cartridge:
         """P 3.4: the slots, in the order it gives, then the menu redrawn and launches allowed"""
         screen, phystop, kb = c.regs.get("d3", 0), c.regs.get("d4", 0), c.regs.get("d5", 0)
         self._hello = (screen, phystop, kb)
+        self._reset_gem(c)                # Review Focus 4: an ST reset starts a clean GEMDRIVE session
         reloc = (screen - 0x4000) & 0xFFFFFFFC
         return [(slot(10), _long(reloc)), (slot(11), _long(reloc)), (slot(16), _long(HOOKS[self._hook][1])),
                 (slot(12), _long(DRIVE)), (slot(13), _long(ord("D"))), (slot(14), _long(0)),
@@ -396,11 +466,352 @@ class Cartridge:
             writes.append((slot(14), _long(1)))
         elif c.cmd == REENTRY_UNLOCK:
             writes.append((slot(14), _long(0)))
-        if c.cmd == HELLO:                          # P 3.4 step 7, P 9 item 3: the whole menu redrawn
+        elif c.cmd in self._handlers:
+            writes += self._handlers[c.cmd](c)
+        if c.cmd == HELLO:                         # P 3.4 step 7, P 9 item 3: the whole menu redrawn
             writes += self._screen_writes(full=True)
         elif self._mode == "setup":
             writes += self._screen_writes()
         return writes + self._ack(c.token)
+
+    # ---- GEMDRIVE (P 4): each handler returns the result writes of its command (P 1.4, 4.2-4.8)
+
+    @staticmethod
+    def _nothing(c):
+        """SAVE_VECTORS, VERIFY_MEMTOP (nothing for the ST to read) and DTA_EXIST: this ST build never sends it and
+        the reference gives no value for its result cell $FA402C, so it gets the acknowledgement alone"""
+        return []
+
+    def _reset_gem(self, c):
+        """P 4.2 RESET_GEM (and every HELLO): all files closed, all searches dropped, the path back to '\\'"""
+        self._handles.close_all()
+        self._searches.clear()
+        self._cwd = "\\"
+        self._wlast = None
+        return []
+
+    @staticmethod
+    def _buffer(c, n):
+        if not c.write or c.buffer is None:
+            raise CartError(f"command ${c.cmd:04X} came without the buffer it carries (expected a write frame)")
+        return bytes(c.buffer[:n])
+
+    def _st_path(self, c, n=256):
+        return cartfs.cstr(self._buffer(c, n))
+
+    def _host(self, st_path):
+        return cartfs.resolve(self.card, st_path, self._cwd)
+
+    def _fsetdta(self, c):
+        self._searches.register(c.regs.get("d3", 0))
+        return []
+
+    def _dta_release(self, c):
+        self._searches.release(c.regs.get("d3", 0))
+        return []
+
+    def _dfree(self, c):
+        """P 4.5: status 0 and free clusters, total clusters, 512 bytes a sector, sectors a cluster of the file
+        system the card folder is on; -1 when that cannot be read"""
+        try:
+            st = os.statvfs(self.card)
+        except OSError:
+            return [(R_DFREE, _long(cartfs.E_GENERIC))]
+        info = struct.pack(">IIII", min(st.f_bavail, 0xFFFFFFFF), min(st.f_blocks, 0xFFFFFFFF), 512,
+                           max(1, st.f_frsize // 512))
+        return [(R_DFREE, _long(0)), (R_DFREE_INFO, info)]
+
+    def _dcreate(self, c):
+        """P 4.5: word 0, -36 (exists, or the host refuses), -34 (no such folder above it)"""
+        try:
+            os.mkdir(self._host(self._st_path(c)))
+            r = 0
+        except cartfs.Refused:
+            r = cartfs.E_PATH_NOT_FOUND
+        except OSError as e:
+            r = cartfs.E_PATH_NOT_FOUND if e.errno in (errno.ENOENT, errno.ENOTDIR) else cartfs.E_ACCESS_DENIED
+        return [(R_DCREATE, _word(r))]
+
+    def _ddelete(self, c):
+        """P 4.5: word 0, -34 (missing or not a folder), -36 (not empty, read-only, the card folder itself)"""
+        try:
+            p = self._host(self._st_path(c))
+            if p == os.path.realpath(self.card):
+                r = cartfs.E_ACCESS_DENIED
+            elif os.path.islink(p) or not os.path.isdir(p):
+                r = cartfs.E_PATH_NOT_FOUND
+            elif cartfs.attributes(os.stat(p)) & cartfs.A_READ_ONLY:
+                r = cartfs.E_ACCESS_DENIED
+            else:
+                os.rmdir(p)
+                r = 0
+        except cartfs.Refused:
+            r = cartfs.E_PATH_NOT_FOUND
+        except OSError as e:
+            r = cartfs.E_PATH_NOT_FOUND if e.errno in (errno.ENOENT, errno.ENOTDIR) else cartfs.E_ACCESS_DENIED
+        return [(R_DDELETE, _word(r))]
+
+    def _dsetpath(self, c):
+        """P 4.3: a leading 'X:' dropped; an absolute path replaces the current one, a relative one is appended after
+        '\\'; it must be a folder under the card folder, else -34 and nothing changes. The status is a long (P 1.4)."""
+        s = self._st_path(c)
+        try:
+            if len(s) >= 2 and s[1] == ":":
+                if s[0].upper() != cartfs.DRIVE_LETTER:
+                    raise cartfs.Refused(f"{s!r}: drive {s[0]}:")
+                s = s[2:]
+            if s.startswith("/"):
+                raise cartfs.Refused(f"{s!r}: an absolute host path")
+            parts = cartfs.st_parts(s if s.startswith("\\") else self._cwd + "\\" + s)
+            ok = os.path.isdir(cartfs.host_path(self.card, parts))
+        except cartfs.Refused:
+            ok = False
+        if ok:
+            self._cwd = cartfs.st_form(parts)
+        return [(R_DSETPATH, _long(0 if ok else cartfs.E_PATH_NOT_FOUND))]
+
+    def _dgetpath(self, c):
+        """P 4.5: the current path and a NUL as raw bytes (QUIRKS dgetpath_pair_swapped)"""
+        return self._raw(R_DGETPATH, (self._cwd + "\0").encode("latin-1"))
+
+    @staticmethod
+    def _raw(addr, data):
+        """P 0.2: bytes the RP writes raw at offset k reach the ST at k XOR 1 (addr even): pairs swapped, an odd last
+        byte one further on, the byte before it left as it was"""
+        pairs = len(data) - len(data) % 2
+        out = [(addr, bytes(data[i ^ 1] for i in range(pairs)))] if pairs else []
+        if len(data) % 2:
+            out.append((addr + len(data), data[-1:]))
+        return out
+
+    def _fcreate(self, c):
+        """P 4.3: create-always, read/write, then the read-only bit of d3 (hidden, system and archive have no host
+        counterpart). Word: the handle, -35 (no slot, or the host refuses the open), -34 (no such folder), -36 (the
+        read-only bit could not be set)"""
+        try:
+            p = self._host(self._st_path(c))
+            h = self._handles.open(p, os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        except cartfs.Refused:
+            return [(R_FCREATE, _word(cartfs.E_PATH_NOT_FOUND))]
+        except cartfs.NoHandle:
+            return [(R_FCREATE, _word(cartfs.E_NO_HANDLES))]
+        except OSError as e:
+            return [(R_FCREATE, _word(cartfs.E_PATH_NOT_FOUND if e.errno in (errno.ENOENT, errno.ENOTDIR)
+                                      else cartfs.E_NO_HANDLES))]
+        if c.regs.get("d3", 0) & cartfs.A_READ_ONLY:
+            fd = self._handles.fd(h)
+            try:
+                os.fchmod(fd, stat.S_IMODE(os.fstat(fd).st_mode) & ~0o222)
+            except OSError:
+                self._handles.close(h)
+                return [(R_FCREATE, _word(cartfs.E_ACCESS_DENIED))]
+        return [(R_FCREATE, _word(h))]
+
+    def _fopen(self, c):
+        """P 4.3: d3's low word: 0 read-only, 1 write, 2 read/write (any other: read-only). Long: the handle, -35 (no
+        slot), -33 (the open fails: missing, a folder, refused by the host)"""
+        mode = c.regs.get("d3", 0) & 0xFFFF
+        flags = {1: os.O_WRONLY, 2: os.O_RDWR}.get(mode, os.O_RDONLY)
+        try:
+            p = self._host(self._st_path(c))
+            r = cartfs.E_FILE_NOT_FOUND if os.path.isdir(p) else self._handles.open(p, flags)
+        except cartfs.Refused:
+            r = cartfs.E_FILE_NOT_FOUND
+        except cartfs.NoHandle:
+            r = cartfs.E_NO_HANDLES
+        except OSError:
+            r = cartfs.E_FILE_NOT_FOUND
+        return [(R_FOPEN, _long(r))]
+
+    def _fclose(self, c):
+        """P 4.3: long 0 or -37 (the ST reads its high word, P 4.5)"""
+        try:
+            r = 0 if self._handles.close(c.regs.get("d3", 0)) else cartfs.E_BAD_HANDLE
+        except OSError:
+            r = cartfs.E_BAD_HANDLE                   # the slot is free already; P 4.3 names no other result
+        return [(R_FCLOSE, _long(r))]
+
+    def _fdelete(self, c):
+        """P 4.5: long 0, also for a missing file (QUIRKS fdelete_missing_ok); -34 (no such folder, or refused); -36
+        (a folder, a read-only file, the host refuses)"""
+        try:
+            p = self._host(self._st_path(c))
+            if os.path.isdir(p):
+                r = cartfs.E_ACCESS_DENIED
+            elif not os.path.lexists(p):
+                r = 0 if os.path.isdir(os.path.dirname(p)) else cartfs.E_PATH_NOT_FOUND
+            elif cartfs.attributes(os.stat(p)) & cartfs.A_READ_ONLY:
+                r = cartfs.E_ACCESS_DENIED
+            else:
+                os.unlink(p)
+                r = 0
+        except cartfs.Refused:
+            r = cartfs.E_PATH_NOT_FOUND
+        except OSError:
+            r = cartfs.E_ACCESS_DENIED
+        return [(R_FDELETE, _long(r))]
+
+    def _fseek(self, c):
+        """P 4.3: d4 offset, d3 handle, d5 mode (0 start, 1 current, 2 end). Long: the new position; -64 for another
+        mode or a position before the start; -37"""
+        fd = self._handles.fd(c.regs.get("d3", 0))
+        if fd is None:
+            return [(R_FSEEK, _long(cartfs.E_BAD_HANDLE))]
+        mode = c.regs.get("d5", 0) & 0xFFFF
+        try:
+            if mode not in (0, 1, 2):
+                r = cartfs.E_RANGE
+            else:
+                base = (0, os.lseek(fd, 0, os.SEEK_CUR), os.fstat(fd).st_size)[mode]
+                target = base + _signed(c.regs.get("d4", 0))
+                r = os.lseek(fd, target, os.SEEK_SET) if target >= 0 else cartfs.E_RANGE
+        except OSError:
+            r = cartfs.E_RANGE
+        return [(R_FSEEK, _long(r))]
+
+    def _fattrib(self, c):
+        """P 4.5: 128 bytes of path. Flag 0: the attributes; another flag: the read-only bit set from d4 (hidden and
+        system have no host counterpart) and the attributes then; -33 (cannot stat), -36 (cannot set)"""
+        try:
+            p = self._host(self._st_path(c, 128))
+            st = os.stat(p)
+        except (cartfs.Refused, OSError):
+            return [(R_FATTRIB, _long(cartfs.E_FILE_NOT_FOUND))]
+        if not c.regs.get("d3", 0) & 0xFFFF:
+            return [(R_FATTRIB, _long(cartfs.attributes(st)))]
+        mode = stat.S_IMODE(st.st_mode)
+        mode = mode & ~0o222 if c.regs.get("d4", 0) & cartfs.A_READ_ONLY else mode | stat.S_IWUSR
+        try:
+            os.chmod(p, mode)
+            r = cartfs.attributes(os.stat(p))
+        except OSError:
+            r = cartfs.E_ACCESS_DENIED
+        return [(R_FATTRIB, _long(r))]
+
+    def _frename(self, c):
+        """P 4.5: 256 bytes, the source path (128) then the destination (128). Long 0; -33 (source missing, or either
+        refused); -36 (the destination exists: no replacing, or the host refuses)"""
+        buf = self._buffer(c, 256)
+        try:
+            src = self._host(cartfs.cstr(buf[:128]))
+            dst = self._host(cartfs.cstr(buf[128:256]))
+        except cartfs.Refused:
+            return [(R_FRENAME, _long(cartfs.E_FILE_NOT_FOUND))]
+        if not os.path.lexists(src):
+            r = cartfs.E_FILE_NOT_FOUND
+        elif os.path.lexists(dst):
+            r = cartfs.E_ACCESS_DENIED
+        else:
+            try:
+                os.rename(src, dst)
+                r = 0
+            except OSError as e:
+                r = cartfs.E_FILE_NOT_FOUND if e.errno in (errno.ENOENT, errno.ENOTDIR) else cartfs.E_ACCESS_DENIED
+        return [(R_FRENAME, _long(r))]
+
+    def _pexec(self, c):
+        """P 4.7: from the 32 bytes of the argument frame: the mode word (+8), the frame address (d3), the fname,
+        cmdline and envstr pointers (+10, +14, +18), all natural"""
+        f = self._buffer(c, 32).ljust(32, b"\0")
+        return [(R_PEXEC_MODE, f[8:10]), (R_PEXEC_FRAME, _long(c.regs.get("d3", 0))), (R_PEXEC_FNAME, f[10:14]),
+                (R_PEXEC_CMD, f[14:18]), (R_PEXEC_ENV, f[18:22])]
+
+    def _save_exec_header(self, c):
+        return [(R_EXEC_HEADER, self._buffer(c, 32))]
+
+    def _save_basepage(self, c):
+        return [(R_BASEPAGE, self._buffer(c, 256))]
+
+    def _dta_writes(self, e, code):
+        """P 4.4: the DTA image's bytes the RP writes (12-15, 21-43) and the found-code word"""
+        rec = cartfs.dta_record(e)
+        return [(R_DTA + 12, rec[12:16]), (R_DTA + 21, rec[21:44]), (R_DTA_FOUND, _word(code))]
+
+    def _fsfirst(self, c):
+        """P 4.4: d3 DTA, d4 attributes, 192 bytes of the spec. A hit: the DTA image and found-code 0; else the slot
+        is released and the found-code is -34 (missing folder) or -33"""
+        dta, mask = c.regs.get("d3", 0), c.regs.get("d4", 0) & 0xFF
+        folder, pat = cartfs.pattern(self._st_path(c, 192))
+        try:
+            here = cartfs.host_path(self.card, cartfs.st_parts(folder, self._cwd))
+            missing = not os.path.isdir(here)
+        except cartfs.Refused:
+            missing = True
+        if missing:
+            self._searches.release(dta)
+            return [(R_DTA_FOUND, _word(cartfs.E_PATH_NOT_FOUND))]
+        found = []
+        for host, short in cartfs.entries(here, os.path.realpath(self.card)):
+            e = cartfs.entry(here, host, short)
+            if e and cartfs.attr_match(mask, e.attr) and (cartfs.matches(pat, short) or cartfs.matches(pat, host)):
+                found.append(e)
+        if not found:
+            self._searches.release(dta)
+            return [(R_DTA_FOUND, _word(cartfs.E_FILE_NOT_FOUND))]
+        self._searches.start(dta, found[1:])
+        return self._dta_writes(found[0], 0)
+
+    def _fsnext(self, c):
+        """P 4.4: the next entry; -33 at the end and for an unknown DTA (QUIRKS fsnext_end_33)"""
+        e = self._searches.next(c.regs.get("d3", 0))
+        if e is None:
+            return [(R_DTA_FOUND, _word(cartfs.E_FILE_NOT_FOUND))]
+        return self._dta_writes(e, 0)
+
+    def _read_buff(self, c):
+        """P 4.6: d3 handle, d4 the request (min(d4, 4096) bytes are read), d5 bytes still wanted (not used by the
+        RP). The count long, then the data in natural order (QUIRKS fread_odd_tail); -37; -93 on a read error"""
+        fd = self._handles.fd(c.regs.get("d3", 0))
+        if fd is None:
+            return [(R_READ_N, _long(cartfs.E_BAD_HANDLE))]
+        want = min(c.regs.get("d4", 0) & 0xFFFFFFFF, READ_CHUNK)
+        data = b""
+        try:
+            while len(data) < want:
+                got = os.read(fd, want - len(data))
+                if not got:
+                    break
+                data += got
+        except OSError:
+            return [(R_READ_N, _long(cartfs.E_READ))]
+        out = [(R_READ_N, _long(len(data)))]
+        if len(data) > 1:
+            out.append((R_READ_BUF, data[:len(data) - len(data) % 2]))
+        if len(data) % 2:
+            out.append((R_READ_BUF + len(data), data[-1:]))
+        return out
+
+    def _write_buff(self, c):
+        """P 4.6: d3 handle, d4 bytes left (min(d4, 1024) of the chunk are written), d5 the sequence: a non-zero
+        sequence equal to the last one is a retry and gets the last count without a write. The count long; 0 for a
+        handle not open or a failed write (QUIRKS fwrite_errors_zero)"""
+        fd = self._handles.fd(c.regs.get("d3", 0))
+        if fd is None:
+            return [(R_WRITE_N, _long(0))]
+        seq = c.regs.get("d5", 0) & 0xFFFFFFFF
+        if seq and self._wlast is not None and self._wlast[0] == seq:
+            return [(R_WRITE_N, _long(self._wlast[1]))]
+        n = min(c.regs.get("d4", 0) & 0xFFFFFFFF, WRITE_CHUNK)
+        data = self._buffer(c, n)
+        if len(data) < n:
+            raise CartError(f"WRITE_BUFF asks for {n} bytes and its frame carries {len(data)}")
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            r = n
+        except OSError:
+            r = 0
+        self._wlast = (seq, r)
+        return [(R_WRITE_N, _long(r))]
+
+    def _fdatetime(self, c):
+        """P 4.8: d3 flag, d4 handle, d5 and d6 the caller's two longs; -37 for a handle not open, else the low
+        words of d5 and d6 and status 0 (QUIRKS fdatime_no_times, fdatime_slots_in_basepage)"""
+        if self._handles.fd(c.regs.get("d4", 0)) is None:
+            return [(R_FDATIME, _long(cartfs.E_BAD_HANDLE))]
+        return [(R_FDATIME_TIME, _word(c.regs.get("d5", 0))), (R_FDATIME_DATE, _word(c.regs.get("d6", 0))),
+                (R_FDATIME, _long(0))]
 
     def _ack(self, token):
         s = token & 0xFFFFFFFF
