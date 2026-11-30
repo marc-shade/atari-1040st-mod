@@ -307,6 +307,15 @@ class Handles:
                 self._fds[i] = None
                 os.close(fd)
 
+    def holds(self, dev, ino):
+        """True when an open handle is the host file (dev, ino)"""
+        for fd in self._fds:
+            if fd is not None:
+                st = os.fstat(fd)
+                if (st.st_dev, st.st_ino) == (dev, ino):
+                    return True
+        return False
+
     def open_count(self):
         return sum(fd is not None for fd in self._fds)
 

@@ -43,10 +43,10 @@ frame, or its time is over, checked at each poll; requests posted meanwhile are 
 P's Gaps item 3 lists are copied and named in QUIRKS.
 
 Gaps / not covered: the image's contents past the ROM and the preset cells are the protocol reference's, never compared
-with a real cartridge; the HTTP layer of P 7.3.0 and 7.3.2 (Host, chunked bodies, the 256-byte body limit, 411 and 415
-of the JSON endpoints, the JSON scanner's escapes and its bad_json for a body that is not an object, 405, 503
-no_sd_card, the headers, the line feed after a body, the unescaped cwd and path in the state body) is not here, only
-the handlers: their arguments arrive decoded; that one handler at a time holds the interface rests on the firmware's
+with a real cartridge; the HTTP layer of P 7.3.0, 7.3.2 and 7.4 (Host, chunked bodies, the 256-byte body limit, the
+JSON body's 411, 415 and scanner, 405, 503 no_sd_card, the headers, the line feed after a body, the unescaped cwd and
+path in the state body, and the card, volume, health and debug routes) is scripts/cartapi.py's, not here: a JSON body
+reaches a handler as a RequestBody read key by key, so its refusals (BodyRefused) answer in P 7.3.3's order; that one handler at a time holds the interface rests on the firmware's
 own comment (P Gaps item 11); a reset ends a load or unload wait because a GEMDRIVE HELLO clears busy (P 5.3 with
 7.3.4, composed here, not stated there), and the 500 no_snapshot of a meminfo wait needs a DONE_HELLO inside its 1 s;
 the adv/load size query is read with the address's C number rules (P 7.3.6 says only "unparsable"); whether the
@@ -60,6 +60,7 @@ tell it from the same key pressed again); the site addresses of the RAM copies a
 ST with Physbase $F8000 and automatic relocation (P 8.2; observed in Hatari under TOS 1.00 and 1.04 for the main and
 GEMDRIVE copies, not yet for the runner's).
 """
+import abc
 import errno
 import hashlib
 import os
@@ -199,6 +200,62 @@ QUIRKS = {
 
 def atari_home():
     return os.environ.get("ATARI_HOME") or os.path.expanduser("~/atari-st")
+
+
+class BadPath(ValueError):
+    """a path P 7.3.2 refuses with 400 bad_path; the text says why"""
+
+
+def percent_decode(raw):
+    """P 7.3.2 step 2 and P 7.4.0: bytes percent-decoded once; "+" stays a plus. BadPath for an invalid escape or
+    %00"""
+    out, i = bytearray(), 0
+    while i < len(raw):
+        if raw[i] == 0x25:                                    # '%'
+            h = raw[i + 1:i + 3]
+            if len(h) < 2 or not all(c in b"0123456789abcdefABCDEF" for c in h) or h == b"00":
+                raise BadPath("an invalid percent escape")
+            out.append(int(h, 16))
+            i += 3
+        else:
+            out.append(raw[i])
+            i += 1
+    return bytes(out)
+
+
+def normal_path(raw):
+    """P 7.3.2 step 3 (and P 7.4.0's path pipeline): a leading / implied, repeated slashes and "." segments dropped,
+    ASCII letters upper-cased -> "/" or "/SEG/SEG". BadPath for a byte below $20 or above $7F or a ".." segment"""
+    if any(c < 0x20 or c > 0x7F for c in raw):
+        raise BadPath("a byte below $20 or above $7F")
+    segs = []
+    for seg in raw.split(b"/"):
+        if seg in (b"", b"."):
+            continue
+        if seg == b"..":
+            raise BadPath("a '..' segment")
+        segs.append(seg.decode("ascii").upper())
+    return "/" + "/".join(segs)
+
+
+class BodyRefused(CartError):
+    """raised by a RequestBody when the HTTP layer refuses the request body at the moment the handler first reads it
+    (P 7.3.0, 7.3.2: 411, 415, 422 bad_json); the handler's answer is .response"""
+
+    def __init__(self, response):
+        super().__init__(f"{response['status']} {response['body'].get('code')}")
+        self.response = response
+
+
+class RequestBody(abc.ABC):
+    """the JSON body of a runner request as the HTTP layer reads it (cartapi.JsonBody), given to runner_post as its
+    one argument body=. The handler reads each key when P 7.3.3 has it read, after the gate, so the body's own
+    refusals come in the reference's order"""
+
+    @abc.abstractmethod
+    def get(self, key):
+        """the decoded string value of key, None when the key is missing or its value is not a string; may raise
+        BodyRefused"""
 
 
 def _response(status, body, headers=None):
@@ -994,7 +1051,8 @@ class Cartridge:
         """One request of the runner's HTTP interface (P 7.2, 7.3), by its path below /api/v1/runner: "state" (GET
         /api/v1/runner), "run", "load", "exec", "unload", "cd", "res", "reset", "meminfo", "adv", "adv/meminfo",
         "adv/jump", "adv/load". args are the decoded values of the request's JSON keys (path, cmdline, rez, address:
-        strings), and for adv/load the query's address and size (strings) and the raw body as data (bytes).
+        strings), and for adv/load the query's address and size (strings) and the raw body as data (bytes). The HTTP
+        layer gives the JSON keys instead as one body= RequestBody, read key by key in P 7.3.3's order.
         -> {"status", "body", "headers"}: what the interface answers (body None: an empty body, as the 503 busy
         answer has). The RP's HTTP server runs one handler at a time and a handler that waits (load, unload,
         meminfo, adv/meminfo, adv/load) holds it until its flag changes or its time is over (P 7.3.4): such a
@@ -1015,6 +1073,23 @@ class Cartridge:
     def runner_result(self, ticket):
         """the answer to a pending runner_post once it is there (handed over once), else None"""
         return self._results.pop(ticket, None)
+
+    def runner_idle(self):
+        """True when no runner handler waits and none is queued: the RP's one HTTP handler is free (P 7.3.4)"""
+        return self._handler is None and not self._queue
+
+    def open_on_st(self, host):
+        """True when one of the ST's GEMDRIVE file handles (P 4.3) has the host file open (P 7.4.8: such a file is
+        not deleted)"""
+        try:
+            st = os.stat(host)
+        except OSError:
+            return False
+        return self._handles.holds(st.st_dev, st.st_ino)
+
+    def uptime_ms(self):
+        """the RP's uptime clock (P 7.3.1: ms since the RP booted, here since the cartridge was made), 32 bits"""
+        return self._ms()
 
     def debug_info(self):
         """P 7.2 GET /api/v1/debug. The debug window (P 6) is not emulated: the ST emits a byte by reading
@@ -1037,6 +1112,8 @@ class Cartridge:
         self._serving = ticket
         try:
             return handler(args)
+        except BodyRefused as e:            # the body's own refusal, at the point the handler read it (P 7.3.3)
+            return e.response
         finally:
             self._serving = None
 
@@ -1090,8 +1167,10 @@ class Cartridge:
     @staticmethod
     def _scan(args, key, limit):
         """P 7.3.2's JSON scanner for one string key: -> its bytes (UTF-8, as the body carries them), None when the
-        key is missing or not a string, or 422 bad_json when the value does not fit the key's buffer (limit bytes)"""
-        v = args.get(key)
+        key is missing or not a string, or 422 bad_json when the value does not fit the key's buffer (limit bytes).
+        With a RequestBody as args["body"] the value comes from it (BodyRefused, raised there, is answered by _serve)"""
+        body = args.get("body")
+        v = body.get(key) if isinstance(body, RequestBody) else args.get(key)
         if not isinstance(v, str):
             return None
         raw = v.encode("utf-8", "surrogateescape")
@@ -1107,27 +1186,10 @@ class Cartridge:
             raw = (b"/" if cwd in (b"", b"/") else cwd + b"/") + raw
         if len(raw) + 1 > RUN_CELL:
             return _refusal(400, "name_too_long", f"the path joined to the cwd is {len(raw)} bytes")
-        out, i = bytearray(), 0
-        while i < len(raw):
-            if raw[i] == 0x25:                                    # '%'
-                h = raw[i + 1:i + 3]
-                if len(h) < 2 or not all(c in b"0123456789abcdefABCDEF" for c in h) or h == b"00":
-                    return _refusal(400, "bad_path", "an invalid percent escape")
-                out.append(int(h, 16))
-                i += 3
-            else:
-                out.append(raw[i])
-                i += 1
-        if any(c < 0x20 or c > 0x7F for c in out):
-            return _refusal(400, "bad_path", "a byte below $20 or above $7F")
-        segs = []
-        for seg in bytes(out).split(b"/"):
-            if seg in (b"", b"."):
-                continue
-            if seg == b"..":
-                return _refusal(400, "bad_path", "a '..' segment")
-            segs.append(seg.decode("ascii").upper())
-        return "/" + "/".join(segs)
+        try:
+            return normal_path(percent_decode(raw))
+        except BadPath as e:
+            return _refusal(400, "bad_path", str(e))
 
     def _card_stat(self, norm):
         """P 7.3.2 step 4 and 7.3.3: the normalised path on the card -> "file", "dir" or a refusal (404 not_found,

@@ -15,6 +15,7 @@ Cases (default: all):
   rccheck104           test_rccheck_from_a_passes under TOS 1.04 (fastload bit set)
   runner100, runner104 test_runner_load_exec under TOS 1.00 or 1.04
   run100, run104       test_runner_run_on_tos100_reports_minus_32 under TOS 1.00 or 1.04
+  workers100, workers104 test_workers_drive_emulated_runner under TOS 1.00 or 1.04
 test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
@@ -1069,13 +1070,92 @@ def test_runner_run_on_tos100_reports_minus_32(work, check, tos):
 
 test_runner_run_on_tos100_reports_minus_32.__test__ = False
 
+SIDECART = os.path.join(SCRIPTS, "sidecart.py")
+RAMLOAD_SIZES = (8192, 65536)      # one adv/load chunk (P 7.3.6), then eight
+
+
+def worker(s, api, *args, timeout=120):
+    """scripts/sidecart.py ARGS against the emulated cartridge's HTTP interface (SIDECART_HOST=api), unchanged ->
+    (exit code, its events, seconds it took)"""
+    env = dict(os.environ, SIDECART_HOST=api)
+    t0 = time.monotonic()
+    r = subprocess.run([sys.executable, SIDECART, *args], capture_output=True, text=True, env=env, timeout=timeout)
+    took = time.monotonic() - t0
+    with open(os.path.join(s.work, "workers.log"), "a") as log:
+        log.write(f"$ SIDECART_HOST={api} sidecart.py {' '.join(args)}\n{r.stdout}{r.stderr}exit {r.returncode} "
+                  f"in {took:.2f} s\n")
+    return r.returncode, [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")], took
+
+
+def test_workers_drive_emulated_runner(work, check, tos):
+    """Task 5: the owner's worker, unchanged, drives the emulated runner through the HTTP interface (cartapi.py), on a
+    fresh boot: sidecart.py status (exit 0, the ROM's version, the runner active), then sidecart.py exec
+    /TOOLS/NOP0.TOS (load, exec, its exit code, unload): exit 0 with runner_load 200 and a basepage, runner_unload 200
+    with the same basepage, runner_exit exit_code 0; the runner idle afterwards with last_command PEXEC_UNLOAD and
+    nothing loaded (the exit code cleared by the UNLOAD submit, P 5.3). Then sidecart.py ramload into the memory NOP0 had (freed by the unload) of one chunk and of eight:
+    both 200 with the byte count, and the time per extra chunk printed (the adv/load rate). The debug stream is not
+    exercised: sidecart.py's DebugTail connects to port 80 of the host part of SIDECART_HOST, so through
+    127.0.0.1:<port> it opens nothing (sidecart.py exec waits 10 s for it and goes on)."""
+    name = f"workers{tos.replace('.', '')}"
+
+    def steps(s, problems, seen):
+        api = (s.events("emu", "running")[0].get("cart") or {}).get("api")
+        if not api or not api.startswith("127.0.0.1:"):
+            problems.append(f"the running event names no loopback api: {s.events('emu', 'running')[0].get('cart')}")
+            return
+        code, evs, _ = worker(s, api, "status")
+        ev = evs[-1] if evs else {}
+        want_version = cartemu.load_rom(cart_rom())[1].version
+        if code != 0 or not ev.get("ok") or ev.get("version") != want_version or not (ev.get("runner") or {}).get("active"):
+            problems.append(f"sidecart.py status: exit {code}, {ev}")
+            return
+        seen.append(f"status exit 0, version {ev['version']}, runner active")
+        code, evs, took = worker(s, api, "exec", "/TOOLS/NOP0.TOS", "--timeout", "60")
+        kinds = {e["ev"]: e for e in evs}
+        ld, un, ex = kinds.get("runner_load", {}), kinds.get("runner_unload", {}), kinds.get("runner_exit", {})
+        base = ld.get("basepage") or 0
+        if (code != 0 or ld.get("status") != 200 or not base > 0 or un.get("status") != 200 or un.get("basepage") != base
+                or ex.get("exit_code") != NOP0_EXIT or "error" in kinds):
+            problems.append(f"sidecart.py exec: exit {code}, events {evs}")
+            return
+        seen.append(f"exec exit 0 in {took:.1f} s: load 200 basepage ${base:X}, unload 200, exit_code {NOP0_EXIT}")
+        st = wait_idle(s)
+        want = {"busy": False, "last_command": "PEXEC_UNLOAD", "loaded_basepage": None,
+                "last_exit_code": None}                    # P 5.3: the UNLOAD submit clears the exit code
+        got = {k: st.get(k) for k in want}
+        if got != want:
+            problems.append(f"after exec the state is {got}, want {want}")
+        times = []
+        for n in RAMLOAD_SIZES:
+            blob = os.path.join(s.work, f"ram{n}.bin")
+            with open(blob, "wb") as f:
+                f.write(bytes(range(256)) * (n // 256))
+            code, evs, took = worker(s, api, "ramload", blob, f"0x{base:X}", "--yes")
+            ev = evs[-1] if evs else {}
+            if code != 0 or ev.get("status") != 200 or (ev.get("response") or {}).get("bytes") != n:
+                problems.append(f"sidecart.py ramload {n} bytes at ${base:X}: exit {code}, {ev}")
+                return
+            times.append(took)
+        extra = (RAMLOAD_SIZES[1] - RAMLOAD_SIZES[0]) // 8192
+        seen.append(f"ramload {RAMLOAD_SIZES[0]} bytes in {times[0]:.2f} s, {RAMLOAD_SIZES[1]} in {times[1]:.2f} s: "
+                    f"{(times[1] - times[0]) / extra * 1000:.0f} ms per extra 8 KiB chunk")
+    name, ok, detail = runner_session(work, name, tos, steps) or (name, None, None)
+    if ok is None:
+        return None
+    return check(name, ok, detail)
+
+
+test_workers_drive_emulated_runner.__test__ = False
+
 CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_setup_then_g_reaches_desktop, "1.04"),
          "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04"),
          "wipe100": (test_gemdrive_wiped_by_auto_load, "1.00"), "wipe104": (test_gemdrive_wiped_by_auto_load, "1.04"),
          "dlist104": (test_d_lists_card_folder, "1.04"), "rccheck104": (test_rccheck_from_a_passes, "1.04"),
          "runner100": (test_runner_load_exec, "1.00"), "runner104": (test_runner_load_exec, "1.04"),
          "run100": (test_runner_run_on_tos100_reports_minus_32, "1.00"),
-         "run104": (test_runner_run_on_tos100_reports_minus_32, "1.04")}
+         "run104": (test_runner_run_on_tos100_reports_minus_32, "1.04"),
+         "workers100": (test_workers_drive_emulated_runner, "1.00"),
+         "workers104": (test_workers_drive_emulated_runner, "1.04")}
 
 
 def main(argv):

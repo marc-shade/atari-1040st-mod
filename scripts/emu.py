@@ -49,8 +49,10 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
   most every 2 s;
   {"ev":"emu","state":"stopped","reason","code"} last (code: Hatari's exit status); {"ev":"error","error"}.
   With --cart the running and status events (and the status verb) carry "cart": {"app","version","mode":
-  "setup"|"gemdrive"|"runner","card","latency_ms","muted":[N],"commands","not_emulated":[...]}, and a register dump
-  the link cannot pair is reported as {"ev":"cart","state":"error","error"} while serve goes on.
+  "setup"|"gemdrive"|"runner","card","latency_ms","muted":[N],"commands","not_emulated":[...],"api":
+  "127.0.0.1:<port>"}, and a register dump the link cannot pair is reported as {"ev":"cart","state":"error","error"}
+  while serve goes on. "api" is the cartridge's HTTP interface (cartapi.py, P 7) on a free loopback port, so the
+  workers that drive the real cartridge drive this one with SIDECART_HOST=127.0.0.1:<port>; it closes with serve.
   Exit: 0 stopped by the stop verb, a signal or a closed stdout; 2 another serve runs; 3 Hatari exited or stopped
   answering; 4 bad arguments; 5 Hatari could not be started.
 
@@ -100,8 +102,7 @@ one, answers reach it at fifo granularity (one write every FIFO_GAP_S, then Hata
 written to the fifo can land after an answer released through the hold; a command
 the ST sends after an answer landed between two of its attempts carries the new token and is applied again;
 cart.log is rotated to cart.log.1 at CART_LOG_MAX (at most two files); restarting serve restarts the cartridge (the
-setup screen and its countdown); the runner verb is this file's way to reach the runner until the cartridge's HTTP
-interface is emulated (not yet).
+setup screen and its countdown); the HTTP interface's gaps are cartapi.py's.
 """
 import base64
 import contextlib
@@ -119,6 +120,7 @@ import stat
 import struct
 import subprocess
 import sys
+import threading
 import time
 import zlib
 from operator import itemgetter
@@ -126,6 +128,7 @@ from operator import itemgetter
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import card  # noqa: E402
+import cartapi  # noqa: E402
 import cartemu  # noqa: E402
 import cartlink  # noqa: E402
 import remote  # noqa: E402
@@ -1011,6 +1014,10 @@ class Serve:
         self.cart_log = None
         self.cart_img = None              # cart.img, open for writing: kept in step with every cartridge write
         self.runner_waits = []            # [(client, request, ticket)]: runner requests waiting for the ST's frame
+        # the cartridge's HTTP interface (cartapi) runs on its own threads: this lock is held around every use of the
+        # cartridge and of its link, here and there, and never across a wait or a transfer
+        self.cart_lock = threading.Lock()
+        self.api = self.api_port = None
 
     # ---- lifecycle
 
@@ -1027,6 +1034,8 @@ class Serve:
             if self.o.get("cart"):
                 self.start_cart()
             self.open_channels()
+            if self.cart:
+                self.start_api()
             self.say("emu", state="starting", **self.public_options())
             self.spawn(paths)
             self.write_state()
@@ -1134,8 +1143,12 @@ class Serve:
         write_json(os.path.join(self.run, "state.json"), st)
 
     def teardown(self):
-        """Hatari gone (quit, then SIGTERM, then SIGKILL), files serve made removed; -> Hatari's exit status"""
+        """the HTTP interface closed, Hatari gone (quit, then SIGTERM, then SIGKILL), files serve made removed;
+        -> Hatari's exit status"""
         code = None
+        if self.api is not None:
+            self.api.shutdown()
+            self.api.server_close()
         h = self.hatari
         if h is not None:
             try:
@@ -1196,11 +1209,26 @@ class Serve:
         publish(os.path.join(self.run, CART_BP), cartlink.debugger_script(info, self.run).encode())
         self.cart_log = open(os.path.join(self.run, CART_LOG), "w", buffering=1)
 
+    def start_api(self):
+        """the cartridge's HTTP interface (cartapi.serve) on 127.0.0.1, a free port; each runner request it posts
+        wakes the loop, so the writes it leaves for the ST go out at once"""
+        self.api, self.api_port = cartapi.serve(self.cart, self.cart_lock, notify=self.wake)
+
+    def wake(self):
+        """called from the HTTP interface's threads: one byte on the wake pipe ends the loop's select"""
+        try:
+            os.write(self.wake_w, b"\0")
+        except BlockingIOError:
+            pass                          # the pipe is full: the loop has a wake-up waiting already
+
     def cart_info(self):
         o = self.o
-        return {"app": o["cart"], "version": o["cart_rom"][1].version, "mode": self.cart.mode, "card": o["card"],
+        with self.cart_lock:
+            mode = self.cart.mode
+        return {"app": o["cart"], "version": o["cart_rom"][1].version, "mode": mode, "card": o["card"],
                 "latency_ms": o["cart_latency"], "muted": list(o["cart_mute"]), "commands": self.cart_n,
-                "not_emulated": list(self.cart.not_emulated)}
+                "not_emulated": list(self.cart.not_emulated),
+                "api": f"127.0.0.1:{self.api_port}" if self.api_port else None}
 
     def cart_send(self, line, due):
         self.cartq.append((due, line))
@@ -1211,7 +1239,13 @@ class Serve:
         dropped) or a retry of the command the cartridge last took from that code copy (Cartridge.repeat: logged with
         the number of the first, not counted, not answered again). A write frame's line also carries its first 32
         bytes in hex ("buf"). A dump the link cannot pair, a command the cartridge cannot take and a host error on the
-        way are reported and serve goes on (the ST then retries or times out, as with a frame the RP dropped)."""
+        way are reported and serve goes on (the ST then retries or times out, as with a frame the RP dropped). The
+        cartridge's writes a waiting runner handler made on this frame (the next adv/load chunk) are queued right
+        after the answer (cart_poll), so they leave with it."""
+        with self.cart_lock:
+            self.cart_line(line)
+
+    def cart_line(self, line):
         try:
             c = self.link.feed(line)
             if c is None:
@@ -1229,7 +1263,9 @@ class Serve:
             self.cart_log_line(entry)
             if muted or dup:
                 return
-            self.cart_answer(self.cart.command(c), time.monotonic() + self.o["cart_latency"] / 1000.0)
+            now = time.monotonic()
+            self.cart_answer(self.cart.command(c), now + self.o["cart_latency"] / 1000.0)
+            self.cart_poll(now)
         except (cartemu.CartError, OSError) as e:
             self.say("cart", state="error", error=f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e))
         finally:
@@ -1282,20 +1318,26 @@ class Serve:
                 args["data"] = base64.b64decode(req["data"], validate=True)
             except (TypeError, ValueError) as e:
                 raise EmuError(BAD_ARGS, f"runner data is not base64: {e}") from None
-        res = self.cart.runner_post(request, **args)
-        self.cart_poll(time.monotonic())
+        with self.cart_lock:
+            res = self.cart.runner_post(request, **args)
+            self.cart_poll(time.monotonic())
         if res.get("pending"):
             self.runner_waits.append((c, request, res["ticket"]))
         else:
             self.reply(c, {"ok": True, "request": request, **res})
 
     def runner_replies(self):
-        for item in list(self.runner_waits):
-            c, request, ticket = item
-            res = self.cart.runner_result(ticket)
-            if res is not None:
-                self.runner_waits.remove(item)
-                self.reply(c, {"ok": True, "request": request, **res})
+        """the answers that came for runner_waits, taken under the lock and sent after it"""
+        done = []
+        with self.cart_lock:
+            for item in list(self.runner_waits):
+                c, request, ticket = item
+                res = self.cart.runner_result(ticket)
+                if res is not None:
+                    self.runner_waits.remove(item)
+                    done.append((c, request, res))
+        for c, request, res in done:
+            self.reply(c, {"ok": True, "request": request, **res})
 
     def cart_answer(self, writes, due):
         """writes into cart.img at once (Hatari reloads that file on a cold reset, and the RP keeps what it wrote
@@ -1375,7 +1417,8 @@ class Serve:
             self.send("hatari-debug m l $4ba 1")
             self.next_hz = now + STATUS_EVERY_S
         if self.cart:
-            self.cart_poll(now)
+            with self.cart_lock:
+                self.cart_poll(now)
             self.runner_replies()
         self.flush(now)
         if self.log_waits:
