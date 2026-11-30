@@ -1,5 +1,6 @@
 /*
- * DLIST.TOS: Hatari test helper of the emulated SidecarTridge (atari/test_cart_hatari.py, cases dlist100 and dlist104).
+ * DLIST.TOS: Hatari test helper of the emulated SidecarTridge (atari/test_cart_hatari.py, cases dlist104, wipe100
+ * and wipe104).
  * Started from A:\AUTO (as DLIST.PRG) once the DevOps cartridge has installed GEMDRIVE as D:. Not for the real card.
  *
  * 1. Lists D:\*.* with Fsfirst/Fsnext, attributes $10 (files and folders), into memory first, so the file it writes
@@ -28,7 +29,7 @@
  * Every path handed to GEMDOS sits in a 256-byte zero-padded buffer (GEMDRIVE write-sends 256 bytes from it).
  *
  * Gaps / not covered: only what the lines above name; Pexec, Frename and Fwrite of an odd count are not exercised here
- * (RCCHECK covers Frename and even writes).
+ * (RCCHECK covers even writes; Frename never reaches the cartridge on D:, P section 10).
  */
 typedef unsigned char u8;
 typedef unsigned short u16;

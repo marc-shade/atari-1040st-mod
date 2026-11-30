@@ -140,6 +140,15 @@ class CheckFormatTest(unittest.TestCase):
         self.assertEqual(d, {"seen": True, "write_ms": 1235, "read_ms": 410, "big": "ok"})
         self.assertFalse(remote.parse_check_out(b"seen=0 write_ms=5 read_ms=5 big=read\r\n")["seen"])
 
+    def test_parse_check_out_needs_the_line_end(self):
+        """RCCHECK writes CHECK.OUT in place (no rename on D:), so the host can see it half written: only a line that
+        ends in \\n and holds all four keys is an answer"""
+        line = b"seen=1 write_ms=1360 read_ms=410 big=ok"
+        self.assertIsNone(remote.parse_check_out(line))
+        self.assertIsNone(remote.parse_check_out(b"seen=1 write_ms=1360 read_ms=410 big=o"))
+        d = remote.parse_check_out(line + b"\r\n")
+        self.assertEqual((d["seen"], d["big"]), (True, "ok"))
+
     def test_a_check_out_without_its_fields_is_not_accepted(self):
         for text in (b"", b"seen=1 write_ms=5\r\n", b"seen=2 write_ms=5 read_ms=5\r\n", b"seen=1 write_ms=x read_ms=5\r\n"):
             self.assertIsNone(remote.parse_check_out(text), text)

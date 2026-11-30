@@ -8,13 +8,18 @@
  *   2. writes D:\REMOTE\CHECK.BIG, 32,000 bytes in 4,000-byte chunks, timed with the 200 Hz counter at $4BA (read in
  *      supervisor mode through Supexec), then reads it back in 4,000-byte chunks, timed the same way, compares it with
  *      what was written and deletes it
- *   3. writes "seen=<0|1> write_ms=<n> read_ms=<n> big=<word>" to D:\REMOTE\CHECK.OUT (as CHECK.TMP, then renamed;
- *      an existing CHECK.OUT is deleted first). big is "ok", or the step that failed: nomem, create, write, close,
- *      open, read, differs, delete. A time that was not measured is 0.
+ *   3. writes "seen=<0|1> write_ms=<n> read_ms=<n> big=<word>" and "\r\n" to D:\REMOTE\CHECK.OUT in place: an
+ *      existing CHECK.OUT is deleted, CHECK.OUT is created, the line written in one Fwrite, the file closed. No
+ *      temporary name and no Frename: GEMDRIVE v1.1.0 never passes a Frename on D: to the cartridge (its drive test
+ *      reads a4, which Frename does not set; seen in Hatari with the real ROM image, 2026-11-29), so a rename on D:
+ *      never happens. The host knows the file is complete by its line end (remote.py parse_check_out). big is "ok",
+ *      or the step that failed: nomem, create, write, close, open, read, differs, delete. A time that was not
+ *      measured is 0. A CHECK.TMP left by an older RCCHECK (which wrote CHECK.TMP, then renamed it) is deleted at
+ *      start.
  *   4. shows the same line and waits for a key.
  * Exit code: 0 when seen=1 and big=ok, 1 when not, 2 when CHECK.OUT could not be written.
  *
- * GEMDRIVE v1.1.0 rules kept: every path handed to Fopen/Fcreate/Fdelete/Frename sits in a 256-byte zero-padded
+ * GEMDRIVE v1.1.0 rules kept: every path handed to Fopen/Fcreate/Fdelete sits in a 256-byte zero-padded
  * buffer, reads and writes are at most 4,000 bytes and even-sized, no Fseek, the Fclose result counts.
  *
  * Gaps / not covered: the 200 Hz counter gives 5 ms steps, so each time is +-5 ms. In Hatari (test_remote_hatari.py)
@@ -34,7 +39,6 @@ extern i32 gd_fcreate(const char *name, i32 attr);
 extern i32 gd_fwrite(i32 handle, i32 count, const void *buf);
 extern i32 gd_fclose(i32 handle);
 extern i32 gd_fdelete(const char *name);
-extern i32 gd_frename(const char *old, const char *new_name);
 extern i32 gd_malloc(i32 size);
 extern i32 xb_supexec(i32 (*fn)(void));
 
@@ -42,7 +46,7 @@ extern i32 xb_supexec(i32 (*fn)(void));
 #define CHUNK 4000UL
 #define IN_SIZE 64
 
-static char path[256], path2[256];
+static char path[256];
 static u8 inbuf[IN_SIZE];
 static u8 *big, *back;                 /* Malloc'ed: 64,000 bytes of bss would put the small variables out of
                                           the 16-bit PC-relative reach of the code */
@@ -135,19 +139,17 @@ static const char *big_check(u32 *write_ms, u32 *read_ms)
     return bad ? bad : "ok";
 }
 
-/* step 3: the answer, under a temporary name first so the host never reads half of it */
+/* step 3: the answer, written in place; the host waits for its line end */
 static i32 write_out(const char *text, i32 n)
 {
     i32 fh, w, c;
-    gd_fdelete(at(path, "D:\\REMOTE\\CHECK.TMP"));     /* a leftover from a run that stopped half way */
+    gd_fdelete(at(path, "D:\\REMOTE\\CHECK.OUT"));    /* an answer from an earlier run */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return fh;
     w = gd_fwrite(fh, n, text);
     c = gd_fclose(fh);
     if (w != n) return w < 0 ? w : -1;
-    if (c < 0) return c;
-    gd_fdelete(at(path2, "D:\\REMOTE\\CHECK.OUT"));    /* Frename will not replace an existing name */
-    return gd_frename(at(path, "D:\\REMOTE\\CHECK.TMP"), path2);
+    return c < 0 ? c : 0;
 }
 
 i32 main(const u8 *cmd)
@@ -159,6 +161,7 @@ i32 main(const u8 *cmd)
     i32 n, rc;
     (void)cmd;
     gd_cconws("RCCHECK: transport check, D:\\REMOTE\\\r\n");
+    gd_fdelete(at(path, "D:\\REMOTE\\CHECK.TMP"));     /* left by an older RCCHECK, which renamed it */
     seen = seen_in();
     bigrc = big_check(&write_ms, &read_ms);
     p = line;

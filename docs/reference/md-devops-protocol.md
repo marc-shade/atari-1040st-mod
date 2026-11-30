@@ -979,8 +979,9 @@ Things the ST depends on that the RP does without being asked:
 ## 10. Observed in Hatari 2.6.1 (added 2026-11-29)
 
 Sections 0 to 9 were written by reading; this section records what running the ROM image in Hatari with the
-emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_cart_hatari.py`, TOS 1.00 and 1.04,
-1 MB, colour monitor). Tag: [RUN].
+emulated cartridge has shown since (commits f464752 and 41cbdf5, then the GEMDRIVE runs of tasks 3, 3b and 3c,
+`atari/test_cart_hatari.py`, TOS 1.00 and 1.04, 1 MB, colour monitor). Tag: [RUN], measured in Hatari with the real
+ROM image; [INFERRED] inside this section marks what is reasoned from those runs and was not seen.
 
 - **1.6 framebuffer byte order holds** [RUN]: written without the pair swap, the title reads pair-swapped on the
   ST; with it, rows 0, 22 and 23 match their texts pixel for pixel.
@@ -996,6 +997,44 @@ emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_car
 - **Hatari and resets** [RUN]: a warm reset keeps the cartridge window's memory; a cold reset reloads the
   cartridge image from its file. Debugger `w b`, `w w`, `w l`, `loadbin` and `savebin` with an expression length
   all work on the cartridge window.
+- **GEMDRIVE in GEMDOS's free memory: TOS clears it when it loads an AUTO program** (task 3 report finding 1,
+  task 3c runs; `atari/test_cart_hatari.py` cases wipe100 and wipe104; DLIST.PRG in A:\AUTO, 1 MB):
+  - [RUN] The AUTO program's basepage gets a TPA that ends at $F8000, the screen: $A956-$F8000 under TOS 1.04
+    (text at $AA56), $A204-$F8000 under TOS 1.00 (text at $A304). GEMDRIVE's relocated code, $F4000-$F5400, lies
+    inside it.
+  - [RUN] Read from Hatari's memory with debugger breakpoints: at TOS's Pexec(0) of the program, $F4000-$F5400 holds
+    4149 non-zero bytes; at the program's first instruction it is all zero. The program's first GEMDOS trap then
+    runs the cleared handler on into the screen, and the ST takes a bus error writing at address $0, PC $F8016
+    (Hatari's report and the 68000 exception frame agree); the program's work is not done.
+  - [RUN] TOS 1.00 clears the range whether or not the PRG fastload bit (bit 0 of the header's flags) is set. TOS
+    1.04 clears it only without the bit: with the bit set GEMDRIVE stayed intact and DLIST.PRG and RCCHECK.PRG ran to
+    their end. RCCHECK.TOS and DLIST.TOS as built have flags 0.
+  - [INFERRED] Why: 3.1 step 7 writes memtop ($436) = reloc = $F4000 during the cartridge's install, after GEMDOS
+    had built its free memory up to the old memtop ($F8000, from the measured TPA end), so the pool still covers
+    GEMDRIVE. A real ST with this firmware should do the same, since it follows from TOS's Pexec and this order; not
+    run on hardware. A program started from the desktop rather than from A:\AUTO was not run.
+  - The emulator reproduces this and does not protect the range.
+- **The ST never sends FRENAME ($0456)** [RUN]: RCCHECK.TOS (as it was before 2026-11-29, which wrote CHECK.TMP and
+  renamed it to CHECK.OUT) from A:\AUTO under TOS 1.04: 53 GEMDRIVE commands came (Fopen, Fread, Fclose, Fcreate,
+  Fwrite, Fdelete), none of them $0456, and CHECK.TMP was left on the card (task 3 runs rc1 and rc2, rerun in task
+  3c). TOS itself got the D: path: in one run it took a bus error writing at address $FFFFFFFF, PC $FC60E0; in
+  another the call failed and RCCHECK waited for its key (task 3c's rerun showed no bus error). This matches the
+  drive test that Gaps 3 records (Frename's test reads a4, which Frename never sets). A program cannot rename a file
+  on D: with this firmware; RCCHECK now writes CHECK.OUT in place and the host waits for its line end.
+- **TOS 1.04's AUTO runner and the emulator's answer time** (task 3b report):
+  - [RUN] The AUTO runner is a process TOS makes with Pexec(5) at $FC0C2C and shrinks to its 256-byte basepage
+    ($A852, Mshrink at $FC0C7A). Its GEMDOS traps run with a7 between $A93C and $A946, inside that basepage.
+    GEMDRIVE's handler adds about 80 bytes before its wait loop (a7 $A8E4 to $A8F4 there). The runner's p_defdrv
+    (basepage +$37, $A889) lies below.
+  - [RUN] When a wait in GEMDRIVE's handler spanned a 50 Hz tick, the timer C interrupt (its `movem.l` at $FC4250)
+    saved the waiting registers over p_defdrv (writer PC $FC4254, SR $2608). Fsfirst("\AUTO\*.PRG") then returned
+    -34 (runs in which Pexec(0) returned without starting the program were also seen; a garbage p_defdrv explains
+    them [INFERRED]).
+  - [RUN] The emulator holds the ST at each wait loop until the host's answer is in (Hatari blocks inside the
+    wait-loop breakpoint on `cart-hold`), so the host's work no longer spans a tick: the TOS 1.04 AUTO program
+    started in 20 of 20 runs, and with the old timing restored (`--cart-latency 40`) it failed in 3 of 3.
+  - [INFERRED] On real hardware the same overlap exists whenever the RP's answer takes long enough for a tick to
+    fall inside the wait. How often that happens on a real ST is not known: the RP's answer time was not measured.
 - **Still silent**, with the emulator's choice: menu keys are accepted in both cases; V only records the choice
   and the next HELLO writes slot 16; the countdown runs from the cartridge's start; the sentinel stays 4 or 5
   across an ST reset because nothing in sections 3 or 9 clears it (whether a real cartridge shows the setup
@@ -1003,8 +1042,9 @@ emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_car
 
 ## Gaps / not covered
 
-1. **Nothing was run.**
-   - No Hatari run, no hardware run, no host prototype.
+1. **Nothing was run on hardware.**
+   - Sections 0 to 9 were written without any run. Section 10 records the Hatari runs since (TOS 1.00 and 1.04, 1 MB,
+     colour); nothing was run on a real ST or a real cartridge.
    - Every RAM breakpoint address for a running system is computed, not observed. They depend on Physbase and slot 10.
    - The 1 MB figures assume Physbase = $F8000.
 2. **Byte order of RP writes comes from reading the code.** The rule that RP byte k appears at ST byte k XOR 1 comes from chandler.h's layout comments and the firmware's own pre-swap comments (HS:1519-1523, GC:153-159). I did not re-read the PIO/DMA code in this pass.
@@ -1016,10 +1056,11 @@ emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_car
    - Dsetpath, Fclose and Fdelete errors appear as -1 (4.5).
    - Fsnext ends with -33, not -49 (4.4).
    - The Fdatime slots overlap the saved basepage (1.4).
-   - Frename's drive-letter test inspects a4, which Frename never sets [READ G:668-672].
+   - Frename's drive-letter test inspects a4, which Frename never sets [READ G:668-672]. Now also seen in Hatari: the
+     ST never sends FRENAME (section 10).
    - Fdatime's test treats the time pointer as a path.
    - Dgetpath with drive 0 does not check the current drive.
-4. **Timing.** The loop-count-to-seconds figures are estimates. How long a debugger stop in Hatari counts against the ST's timeout depends on whether Hatari's emulated CPU is paused during host work. It should be, since a breakpoint stops emulation, but I did not check.
+4. **Timing.** The loop-count-to-seconds figures are estimates. In Hatari the emulator now holds the ST inside the wait-loop breakpoint while the host works (section 10); before that, each wait ran for one to three frames of emulated time, which let TOS 1.04's timer C overwrite the AUTO runner's basepage. How long a real RP takes to answer, and so how often that overwrite happens on a real ST, is not measured.
 5. **Hatari capabilities not checked.**
    - Whether Hatari's debugger can break on data reads in $FBFF00-$FBFFFF (needed for the debug window).
    - Whether Hatari's own cartridge use (its GEMDOS-drive helper) conflicts with an image at $FA0000.
@@ -1032,5 +1073,5 @@ emulated cartridge has shown since (commits f464752 and 41cbdf5, `atari/test_car
    - The tprotocol parser states and the 50 ms reset. These come from an earlier reading that is only summarised here.
 7. **Line numbers.** Citations to EM, TM, DS and display_term were taken from my notes of an earlier reading pass. The rest were re-read in this pass.
 8. **Resolutions.** Medium-resolution rendering of the setup screen is inferred, not checked. The runner's RES result codes (-1 mono, -2 bad rez) come from runner.s and api.md together.
-9. **TOS version.** GEMDRIVE Pexec(0) relies on Pexec mode 6 (TOS 1.04 or later). Behaviour on TOS 1.00/1.02 under this firmware is not analysed.
+9. **TOS version.** GEMDRIVE Pexec(0) relies on Pexec mode 6 (TOS 1.04 or later). Behaviour on TOS 1.00/1.02 under this firmware is not analysed beyond section 10: there TOS clears GEMDRIVE when it loads any AUTO program, so no D: call from an AUTO program was seen on TOS 1.00. TOS 1.02 was not run.
 10. **Sentinel during Pexec.** The sentinel keeps $0502 for the whole program run. The adv hook ignores it ($05xx is masked out). Programs that read $FA2800 themselves are not considered.

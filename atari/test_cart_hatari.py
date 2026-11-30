@@ -10,8 +10,9 @@ started is recorded; the run ends with a check that none is left.
 Cases (default: all):
   tos100, tos104       test_setup_then_g_reaches_desktop under TOS 1.00 (CRC-32 d331af30) or 1.04 (CRC-32 90f4fbff)
   reset100, reset104   test_resets under TOS 1.00 or 1.04
-  rccheck100, rccheck104   test_rccheck_from_a_passes under TOS 1.00 or 1.04
-  dlist100, dlist104   test_d_lists_card_folder under TOS 1.00 or 1.04
+  wipe100, wipe104     test_gemdrive_wiped_by_auto_load under TOS 1.00 or 1.04: assert a reproduced defect
+  dlist104             test_d_lists_card_folder under TOS 1.04 (fastload bit set)
+  rccheck104           test_rccheck_from_a_passes under TOS 1.04 (fastload bit set)
 test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
@@ -29,39 +30,58 @@ test_resets: serve --cart devops; after the HELLO the o key stops the countdown 
   serve keeps in step with the cartridge's writes): a new HELLO, the desktop again with no key, mode "gemdrive". No
   cart error event. Each screen is kept in --work.
 
-test_rccheck_from_a_passes: an A: image (scripts/stdisk.py) with RCCHECK.TOS (from --tools, default
-  /data/retro/build/remote/tools; built with atari/build.sh when absent there) as A:\\AUTO\\RCCHECK.PRG, and
-  scripts/remote.py's CHECK_PATTERN as CHECK.IN in the card's REMOTE folder; serve --cart devops boots from it, G once
-  the HELLO is in (lead ruling 1: RCCHECK starts from A:, never from D:). CHECK.OUT must appear in the card's REMOTE
-  folder and parse (remote.parse_check_out) with seen=1 and big=ok; CHECK.BIG and CHECK.TMP must be gone; cart.log must
-  hold an FOPEN write frame whose bytes start with D:\\REMOTE\\CHECK.IN and a NUL; no cart error event.
+test_gemdrive_wiped_by_auto_load (lead ruling 15): DLIST.TOS (below) as A:\\AUTO\\DLIST.PRG as built, without the
+  fastload bit; serve --cart devops boots from it, G once the HELLO is in. Hatari debugger breakpoints added through
+  ATARI_HATARI (wipe_watch) save, from the emulated ST's own memory, $F4000-$F5400 (GEMDRIVE's relocated code on 1 MB)
+  at TOS's Pexec(0) of the program and again at its first instruction, the program's basepage, and the 68000's
+  exception frame of the first bus error after that. PASS when all of this is seen: that range not all zero before
+  the load, all zero at the first instruction, then a bus error (the bombs) and no finished D:\\LIST.TXT. The PASS
+  line says it asserts a reproduced defect of DevOps v1.1.0 with that TOS and gives the addresses, the TPA, and the
+  fault's address and PC as measured. The cause (task 3 report, finding 1): the cartridge lowers memtop to $F4000
+  after GEMDOS built its free memory up to $F8000, so GEMDRIVE lies in the AUTO program's TPA, which TOS clears when
+  loading it (TOS 1.00 always; TOS 1.04 unless the PRG fastload bit is set). Not compensated in the model (rulings 2
+  and 15). With the bit set, wipe104 fails (GEMDRIVE kept, DLIST runs: the case's red, task 3c report); wipe100 still
+  passes (TOS 1.00 ignores the bit).
 test_d_lists_card_folder: DLIST.TOS (atari/dlist.c, built into --work by atari/build.sh each run) as
-  A:\\AUTO\\DLIST.PRG; the card holds DLIST_CARD plus OUT, a link to a folder outside the card. LIST.TXT, which DLIST
-  writes to D:, must list DLIST_WANT (short names worked out by hand from P 4.4) and nothing else, end the listing with
-  -33, and record the expected results of Dcreate, Dsetpath, Ddelete, Fattrib, Fopen, Fseek and Fclose; the other
-  lines (Dfree's numbers, Dgetpath's, Fread's and Fdatime's bytes) are printed for the report.
-Both: a TOS 1.00 boot that took a bus error and never gave its result is redone once (BOOTFAULT lines, counted in the
-summary), as atari/test_remote_hatari.py does; the AUTO programs go on A: with the PRG fastload bit set (auto_boot).
-Known on 2026-11-29 (task 3 report), each an ST or TOS side property the model does not compensate (lead ruling 2):
-  - TOS 1.00 ignores fastload and clears the whole TPA, which holds GEMDRIVE ($F4000): rccheck100 and dlist100 fail
-    with a bus error before the program's first D: call.
-  - rccheck104 fails at RCCHECK's last step: its CHECK.TMP parses seen=1 big=ok, but Frename never reaches the
-    cartridge (GEMDRIVE's Frename drive test reads a4, P Gaps 3), so CHECK.OUT never appears.
-  Fixed 2026-11-29 (task 3b): on TOS 1.04 the AUTO program often never started. The ST ran on in GEMDRIVE's wait loops
-    while the host answered (a frame or more of emulated time each), the timer C interrupt saved its registers there
-    on the AUTO process's stack, which lies inside its own basepage, and overwrote p_defdrv; Fsfirst then failed (-34)
-    or Pexec returned at once. The ST is now held at each wait loop until its answer is in (cartlink: the hold).
+  A:\\AUTO\\DLIST.PRG with the fastload bit set; the card holds DLIST_CARD plus OUT, a link to a folder outside the
+  card. LIST.TXT, which DLIST writes to D:, must list DLIST_WANT (short names worked out by hand from P 4.4) and
+  nothing else, end the listing with -33, and record the expected results of Dcreate, Dsetpath, Ddelete, Fattrib,
+  Fopen, Fseek and Fclose; the other lines (Dfree's numbers, Dgetpath's, Fread's and Fdatime's bytes) are printed for
+  the report.
+test_rccheck_from_a_passes: an A: image (scripts/stdisk.py) with RCCHECK.TOS (from --tools, default
+  /data/retro/build/remote/tools; built with atari/build.sh when absent there) as A:\\AUTO\\RCCHECK.PRG with the
+  fastload bit set, scripts/remote.py's CHECK_PATTERN as CHECK.IN and an older RCCHECK's leftover CHECK.TMP in the
+  card's REMOTE folder; serve --cart devops boots from it, G once the HELLO is in (lead ruling 1: RCCHECK starts from
+  A:, never from D:). CHECK.OUT must appear in the card's REMOTE folder and parse (remote.parse_check_out, line end
+  included) with seen=1 and big=ok; CHECK.BIG and CHECK.TMP must be gone; no FRENAME ($0456) frame may have come
+  (lead ruling 17: RCCHECK writes CHECK.OUT in place, since the ST never sends a Frename on D:, task 3 finding 2);
+  cart.log must hold an FOPEN write frame whose bytes start with D:\\REMOTE\\CHECK.IN and a NUL; no cart error event.
+dlist104 and rccheck104 (lead ruling 16): the fastload bit on the floppy copies keeps TOS 1.04 from clearing
+  GEMDRIVE (see the wipe cases); each PASS line says so, and a pass there does not show that a program without the
+  bit (RCCHECK.TOS and DLIST.TOS as built have flags 0) works.
+The AUTO boots (auto_boot): a TOS 1.00 boot that took the suite's known bus error at PC $FC583A and never gave its
+  result is redone once (BOOTFAULT lines, counted in the summary), as atari/test_remote_hatari.py does; wipe100 is the
+  one case left that boots TOS 1.00 with an AUTO program.
+Fixed 2026-11-29 (task 3b): on TOS 1.04 the AUTO program often never started. The ST ran on in GEMDRIVE's wait loops
+  while the host answered (a frame or more of emulated time each), the timer C interrupt saved its registers there on
+  the AUTO process's stack, which lies inside its own basepage, and overwrote p_defdrv; Fsfirst then failed (-34) or
+  Pexec returned at once. The ST is now held at each wait loop until its answer is in (cartlink: the hold); an AUTO
+  program that does not start on TOS 1.04 is a regression.
 
 --work defaults to $ATARI_HOME/build/cart-test. Needs hatari. A case whose TOS image or the cartridge image is absent
 is SKIPPED with the reason.
 
 Gaps / not covered: only the colour monitor (low resolution) is exercised; the countdown's end, U, V, X and the keys
 that are not emulated are covered by scripts/test_cartemu.py, not here; nothing is checked on the desktop beyond its
-menu bar (drive D: has no desktop icon without a DESKTOP.INF that names it).
+menu bar (drive D: has no desktop icon without a DESKTOP.INF that names it). Only 1 MB is run, so the wipe range is
+the 1 MB one; nothing here was run on a real ST, so the wipe on hardware is inferred from TOS and the ROM image
+behaving the same there. No case runs RCCHECK.TOS or DLIST.TOS without the fastload bit to completion: from
+A:\\AUTO they cannot get there on this firmware (wipe cases); a start from the desktop is not run.
 """
 import contextlib
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -95,9 +115,9 @@ def cart_rom():
 class Serve:
     """emu.py serve in its own ATARI_HOME under work; stdout events collected"""
 
-    def __init__(self, work, name, *args, card=None):
+    def __init__(self, work, name, *args, card=None, env=None):
         """card: {path under the card folder: bytes, or None for a folder, or ("link", target)} made before serve
-        starts"""
+        starts; env: more environment for serve (ATARI_HATARI for a case that adds its own debugger breakpoints)"""
         self.work = os.path.join(work, name)
         os.makedirs(self.work, exist_ok=True)
         self.home = os.path.join(self.work, "home")
@@ -121,7 +141,8 @@ class Serve:
                     os.symlink(os.path.abspath(src), p)
         base = "/dev/shm" if os.path.isdir("/dev/shm") else self.work
         self.env = dict(os.environ, ATARI_HOME=self.home,
-                        ATARI_EMU_FRAMES=os.path.join(base, f"atari-cart-test-{os.getuid()}-{os.path.basename(work)}-{name}"))
+                        ATARI_EMU_FRAMES=os.path.join(base, f"atari-cart-test-{os.getuid()}-{os.path.basename(work)}-{name}"),
+                        **(env or {}))
         self.run = os.path.join(self.home, "emu", "run")
         self.lines = []
         self.hatari = None
@@ -462,6 +483,14 @@ def cart_log(s):
     return out
 
 
+def read_bin(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 def bus_errors(s):
     try:
         with open(os.path.join(s.run, "hatari.log"), "rb") as f:
@@ -473,19 +502,22 @@ def bus_errors(s):
 BOOT_FAULTS = []          # (case, first bus error line, what was done)
 
 
-def auto_boot(work, case, tos, auto, card, done, seconds=120):
+def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hatari=None):
     """serve --cart devops booting from an A: image whose AUTO folder holds auto [(host file, name)], with the card
     folder made from card (Serve's card); G once the HELLO is in; then wait up to seconds for done(serve) to be true.
+    hatari: a Hatari wrapper for serve (ATARI_HATARI), for a case that adds its own breakpoints.
     Lead ruling 1: a boot that took the suite's rare TOS 1.00 AUTO-boot fault (a bus error at PC $FC583A) and never got
-    there is redone once, and reported; any other bus error fails the case with its line.
-    Each AUTO program goes on the disk with the fastload bit (bit 0 of the PRG header's flags long) set: GEMDRIVE sits
-    at reloc $F4000, inside the free memory GEMDOS built before the cartridge's install wrote memtop $F4000 to $436, so
-    an AUTO program's basepage gets a TPA up to $F8000 and TOS clears that whole TPA when loading it unless fastload is
-    set (TOS 1.04 honours the bit; TOS 1.00 does not, so there GEMDRIVE is wiped before the program runs). Observed
-    2026-11-29 in Hatari, TOS 1.04: without the bit $F4000-$F5400 read all zero at the program's first instruction and
-    the next trap crashed; with it they still held GEMDRIVE and DLIST ran. An ST-side property, not compensated in
-    the model (lead ruling 2). -> (serve, stopped already, None) or (serve, what went wrong)"""
-    fast = os.path.join(work, "fastload")
+    there is redone once, and reported; any other bus error fails the case with its line. Of the cases left, only
+    wipe100 boots TOS 1.00 with an AUTO program, and the fault was seen in this suite's TOS 1.00 AUTO boots (task 3).
+    fastload (lead ruling 16): each AUTO program goes on the disk with the fastload bit (bit 0 of the PRG header's flags
+    long) set, or, with fastload False, as built (flags 0, as RCCHECK.TOS and DLIST.TOS are). GEMDRIVE sits at reloc
+    $F4000, inside the free memory GEMDOS built before the cartridge's install wrote memtop $F4000 to $436, so an AUTO
+    program's basepage gets a TPA up to $F8000 and TOS clears that whole TPA when loading it unless fastload is set
+    (TOS 1.04 honours the bit; TOS 1.00 does not, so there GEMDRIVE is always wiped before the program runs). The
+    wipe100 and wipe104 cases assert that reproduced defect; with the bit set, dlist104 and rccheck104 run, which shows
+    nothing about a program without it. An ST-side property, not compensated in the model (lead ruling 2).
+    -> (serve, stopped already, None) or (serve, what went wrong)"""
+    fast = os.path.join(work, "fastload" if fastload else "asbuilt")
     os.makedirs(fast, exist_ok=True)
     disk = []
     for src, name in auto:
@@ -493,7 +525,8 @@ def auto_boot(work, case, tos, auto, card, done, seconds=120):
             prg = bytearray(f.read())
         if prg[:2] != b"\x60\x1a":
             raise RuntimeError(f"{src} is not a PRG")
-        prg[25] |= FASTLOAD
+        if fastload:
+            prg[25] |= FASTLOAD
         copy = os.path.join(fast, name)
         with open(copy, "wb") as f:
             f.write(prg)
@@ -501,7 +534,7 @@ def auto_boot(work, case, tos, auto, card, done, seconds=120):
     img = floppy(work, disk)
     for attempt in (1, 2):
         s = Serve(work, case if attempt == 1 else f"{case}-retry", "--cart", "devops", "--boot", "floppy", "--tos",
-                  tos, "--image", img, card=card)
+                  tos, "--image", img, card=card, env={"ATARI_HATARI": hatari} if hatari else None)
         why = None
         try:
             if not s.running():
@@ -562,10 +595,18 @@ def command_counts(log):
     return counts
 
 
+STALE_TMP = b"seen=0 write_ms=9 read_ms=9 big=stale\r\n"     # what an older RCCHECK could leave as CHECK.TMP
+
+
 def test_rccheck_from_a_passes(work, check, tos):
-    """RCCHECK.TOS from A:\\AUTO (as RCCHECK.PRG) with the host's CHECK.IN in <card>/REMOTE: CHECK.OUT must parse with
-    seen=1 and big=ok, CHECK.BIG and CHECK.TMP must be gone, the open of CHECK.IN must have come as a write frame
-    carrying that path, and the cartridge must have reported no error"""
+    """RCCHECK.TOS from A:\\AUTO (as RCCHECK.PRG) with the host's CHECK.IN and an older RCCHECK's leftover CHECK.TMP
+    in <card>/REMOTE: CHECK.OUT must parse with seen=1 and big=ok (remote.parse_check_out: the whole line, its end
+    included), CHECK.BIG and CHECK.TMP must be gone, no FRENAME ($0456) frame may have come (lead ruling 17: RCCHECK
+    writes CHECK.OUT in place, since the ST never sends a Frename on D:), the open of CHECK.IN must have come as a
+    write frame carrying that path, and the cartridge must have reported no error.
+    Lead ruling 16: RCCHECK.PRG goes on the floppy with the fastload bit set (auto_boot). Without it TOS clears
+    GEMDRIVE when loading the program (wipe104), so a pass here does not show that RCCHECK.TOS as built (flags 0)
+    works from A:\\AUTO."""
     name = f"rccheck{tos.replace('.', '')}"
     rom = tos100_rom() if tos == "1.00" else tos104_rom()
     if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
@@ -576,21 +617,14 @@ def test_rccheck_from_a_passes(work, check, tos):
     if rccheck is None:
         return check(name, False, "RCCHECK.TOS is neither in the tools folder nor buildable")
     out = lambda s: os.path.join(s.card, "REMOTE", "CHECK.OUT")
-    s, why = auto_boot(work, name, tos, [(rccheck, "RCCHECK.PRG")], {"REMOTE/CHECK.IN": remote.CHECK_PATTERN},
-                       lambda s: os.path.isfile(out(s)))
+    card = {"REMOTE/CHECK.IN": remote.CHECK_PATTERN, "REMOTE/CHECK.TMP": STALE_TMP}
+    s, why = auto_boot(work, name, tos, [(rccheck, "RCCHECK.PRG")], card,
+                       lambda s: remote.parse_check_out(read_bin(out(s)) or b"") is not None)
     if why:
-        tmp = os.path.join(s.card, "REMOTE", "CHECK.TMP")
-        extra = ""
-        if os.path.isfile(tmp):
-            with open(tmp, "rb") as f:
-                extra = f"; CHECK.TMP {remote.parse_check_out(f.read())}"
-            if not any(e["cmd"] == "0x0456" for e in cart_log(s)):
-                extra += (" and no FRENAME frame: RCCHECK's Frename(CHECK.TMP, CHECK.OUT) never reached the cartridge "
-                          "(the ST's Frename drive test reads a4, which Frename never sets: P Gaps 3, G:668-672)")
-        return check(name, False, f"{why}; {diagnosis(s)}{extra}")
+        left = sorted(os.listdir(os.path.join(s.card, "REMOTE")))
+        return check(name, False, f"{why}; {diagnosis(s)}; the card's REMOTE holds {left}")
     problems = []
-    with open(out(s), "rb") as f:
-        text = f.read()
+    text = read_bin(out(s))
     got = remote.parse_check_out(text)
     if not got or not got["seen"] or got["big"] != "ok":
         problems.append(f"CHECK.OUT {text!r} parses as {got}")
@@ -607,8 +641,12 @@ def test_rccheck_from_a_passes(work, check, tos):
     if errors:
         problems.append(f"cart error events: {errors[:3]}")
     counts = command_counts(log)
+    if counts.get("0x0456"):
+        problems.append(f"{counts['0x0456']} FRENAME frames came: RCCHECK should not rename on D:")
     return check(name, not problems, "; ".join(problems) or
-                 f"CHECK.OUT {text.strip().decode()!r}; {len(frames)} write frames, e.g. {json.dumps(opens[0])}; "
+                 f"RCCHECK.PRG with the fastload bit set (lead ruling 16: this does not show that a program without "
+                 f"it works); CHECK.OUT {text.strip().decode()!r} written in place, no FRENAME frame, the leftover "
+                 f"CHECK.TMP and CHECK.BIG gone; {len(frames)} write frames, e.g. {json.dumps(opens[0])}; "
                  f"commands {json.dumps(counts, sort_keys=True)}; logs in {s.run}")
 
 
@@ -626,7 +664,9 @@ DLIST_WANT = [("A.TXT", "20", 5), ("A~1.TXT", "20", 5), ("LONGFI~1", "20", 4), (
 def test_d_lists_card_folder(work, check, tos):
     """DLIST.TOS (atari/dlist.c) from A:\\AUTO: the names, attributes and sizes Fsfirst/Fsnext give for D:\\*.* must be
     DLIST_WANT (no hidden entry, nothing behind a link out of the card, no two entries with one name), the listing's
-    end code -33 (QUIRKS fsnext_end_33), and DLIST's further calls the results the model gives (each line recorded)"""
+    end code -33 (QUIRKS fsnext_end_33), and DLIST's further calls the results the model gives (each line recorded).
+    Lead ruling 16: DLIST.PRG goes on the floppy with the fastload bit set (auto_boot). Without it TOS clears GEMDRIVE
+    when loading the program (wipe104), so a pass here does not show that a program without the bit works."""
     name = f"dlist{tos.replace('.', '')}"
     rom = tos100_rom() if tos == "1.00" else tos104_rom()
     if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
@@ -675,17 +715,133 @@ def test_d_lists_card_folder(work, check, tos):
     log = cart_log(s)
     counts = command_counts(log)
     return check(name, not problems, "; ".join(problems) or
-                 f"listing {entries}; " + "; ".join(f"{k} {' '.join(v)}" for k, v in rest.items()) +
+                 "DLIST.PRG with the fastload bit set (lead ruling 16: this does not show that a program without it "
+                 f"works); listing {entries}; " + "; ".join(f"{k} {' '.join(v)}" for k, v in rest.items()) +
                  f"; {len(write_frames(log))} write frames; commands {json.dumps(counts, sort_keys=True)}; "
                  f"LIST.TXT and logs in {s.work}")
 
 
 test_d_lists_card_folder.__test__ = False
 
+# GEMDRIVE's relocated code on a 1 MB ST (reloc = memtop = $F4000, P 3.4 and 10), the range task 3 found cleared
+WIPE_FROM, WIPE_TO = 0xF4000, 0xF5400
+WORK_GRACE_S = 5.0       # how long the case waits after the bus error before it checks the program's work
+BUS_LINE = re.compile(r"Bus Error (reading|writing) at address \$([0-9a-f]+), PC=\$([0-9a-f]+)", re.I)
+
+
+def wipe_watch(work):
+    """Hatari debugger files that record GEMDRIVE's memory from the emulated ST itself, chained as the Hatari manual's
+    "Chaining breakpoints" does: at TOS's Pexec(0) of the AUTO program (GemdosOpcode $4B, mode 0: the first after
+    boot), WIPE_FROM-WIPE_TO before the program is loaded; at the program's first instruction (pc = TEXT, from its
+    basepage), the same range and the basepage; at the first bus error after that (pc = the bus error vector), the
+    68000's 14-byte exception frame. Each breakpoint runs once and only saves memory (:trace, no stop, no registers
+    printed, so serve's cartridge link is not fed). -> (Hatari wrapper for ATARI_HATARI, {name: file savebin writes});
+    the wrapper removes those files before it starts Hatari, so a retried boot never reads the first boot's."""
+    d = os.path.join(work, "watch")
+    os.makedirs(d, exist_ok=True)
+    out = {n: os.path.join(d, f"{n}.bin") for n in ("pexec", "first", "basepage", "bus")}
+    size = WIPE_TO - WIPE_FROM
+    files = {
+        "start.ini": f"b GemdosOpcode = $4B && OsCallParam = 0 :trace :once :file {d}/pexec.ini\n",
+        "pexec.ini": f"savebin {out['pexec']} ${WIPE_FROM:x} ${size:x}\n"
+                     f"b pc = TEXT :trace :once :file {d}/first.ini\n",
+        "first.ini": f"savebin {out['first']} ${WIPE_FROM:x} ${size:x}\n"
+                     f'savebin {out["basepage"]} "TEXT-$100" $100\n'
+                     f"b pc = ($8) :trace :once :file {d}/bus.ini\n",
+        "bus.ini": f'savebin {out["bus"]} "a7" 14\n',
+    }
+    for n, text in files.items():
+        with open(os.path.join(d, n), "w") as f:
+            f.write(text)
+    wrapper = os.path.join(d, "hatari")
+    with open(wrapper, "w") as f:
+        f.write(f"#!{sys.executable} -I\n"
+                "import os, sys\n"
+                f"for p in {sorted(out.values())!r}:\n"
+                "    if os.path.exists(p):\n"
+                "        os.unlink(p)\n"
+                f"os.execv({shutil.which('hatari')!r}, ['hatari', '--parse', {os.path.join(d, 'start.ini')!r}, "
+                "*sys.argv[1:]])\n")
+    os.chmod(wrapper, 0o755)
+    return wrapper, out
+
+
+def test_gemdrive_wiped_by_auto_load(work, check, tos, fastload=False):
+    """Lead ruling 15: asserts a reproduced defect of DevOps v1.1.0, not a working path. DLIST.TOS goes in A:\\AUTO
+    as built (no fastload bit); from Hatari's own memory (wipe_watch): GEMDRIVE's code at WIPE_FROM-WIPE_TO is not
+    all zero at TOS's Pexec(0) of the program (GEMDRIVE installed, program not yet loaded), it is all zero at the
+    program's first instruction (TOS cleared the TPA, which holds it), and the ST then takes a bus error (the bus
+    error vector runs: bombs) while DLIST's work, D:\\LIST.TXT ending DONE, is not done. PASS when all three are seen,
+    FAIL when any is not, so a change in fidelity shows. fastload True puts the bit on the copy (the TOS 1.04 red:
+    TOS then clears only the bss, assertion 2 fails)."""
+    name = f"wipe{tos.replace('.', '')}"
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
+        print(f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent", flush=True)
+        return None
+    os.makedirs(work, exist_ok=True)
+    dlist = tool(work, "DLIST.TOS", "dlist")
+    if dlist is None:
+        return check(name, False, "DLIST.TOS could not be built (atari/build.sh)")
+    wrapper, out = wipe_watch(work)
+    listing = lambda s: os.path.join(s.card, "LIST.TXT")
+    crash = {}
+
+    def listed(s):
+        data = read_bin(listing(s))
+        return data is not None and data.rstrip().endswith(b"DONE")
+
+    def ended(s):
+        """the bus error came WORK_GRACE_S ago, or the program did its work"""
+        if os.path.isfile(out["bus"]):
+            crash.setdefault(s.work, time.monotonic())
+            return time.monotonic() - crash[s.work] >= WORK_GRACE_S
+        return listed(s)
+    s, why = auto_boot(work, name, tos, [(dlist, "DLIST.PRG")], dict(DLIST_CARD), ended, fastload=fastload,
+                       hatari=wrapper)
+    if why:
+        return check(name, False, f"{why}; {diagnosis(s)}")
+    before, first, page, frame = (read_bin(out[n]) for n in ("pexec", "first", "basepage", "bus"))
+    span = f"${WIPE_FROM:X}-${WIPE_TO:X}"
+    problems = []
+    if before is None or len(before) != WIPE_TO - WIPE_FROM:
+        problems.append(f"no record of {span} at TOS's Pexec(0) of the program")
+    elif not any(before):
+        problems.append(f"{span} read all zero at Pexec(0), before the program was loaded: GEMDRIVE was not there")
+    if first is None or len(first) != WIPE_TO - WIPE_FROM:
+        problems.append("the program's first instruction was never reached")
+    elif any(first):
+        problems.append(f"{span} still held {sum(1 for b in first if b)} non-zero bytes at the program's first "
+                        f"instruction: not wiped")
+    lines = bus_errors(s)
+    if frame is None or len(frame) != 14:
+        problems.append("no bus error after the program's first instruction")
+    elif not lines:
+        problems.append("the bus error vector ran but hatari.log has no Bus Error line")
+    if listed(s):
+        problems.append("the program's work was done: LIST.TXT ends with DONE")
+    if problems:
+        return check(name, False, "; ".join(problems) + f"; {diagnosis(s)}; logs in {s.work}")
+    bp = [int.from_bytes(page[i:i + 4], "big") for i in (0, 4, 8)]           # p_lowtpa, p_hitpa, p_tbase
+    access, stacked = int.from_bytes(frame[2:6], "big"), int.from_bytes(frame[10:14], "big")
+    m = BUS_LINE.search(lines[0])
+    hatari_said = (f"{m.group(1)} at address ${int(m.group(2), 16):X}, PC ${int(m.group(3), 16):X}" if m
+                   else lines[0])
+    return check(name, True,
+                 f"asserts a reproduced defect of DevOps v1.1.0 with TOS {tos}, not a working path: DLIST.PRG in "
+                 f"A:\\AUTO {'WITH' if fastload else 'without'} the fastload bit; GEMDRIVE's code at {span} held "
+                 f"{sum(1 for b in before if b)} non-zero bytes at TOS's Pexec(0) of the program and read all zero at "
+                 f"its first instruction (${bp[2]:X}; TPA ${bp[0]:X}-${bp[1]:X}); then the ST took a bus error "
+                 f"({hatari_said}; exception frame: access address ${access:X}, stacked PC ${stacked:X}) and "
+                 f"LIST.TXT was never completed; logs in {s.work}")
+
+
+test_gemdrive_wiped_by_auto_load.__test__ = False
+
 CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_setup_then_g_reaches_desktop, "1.04"),
          "reset100": (test_resets, "1.00"), "reset104": (test_resets, "1.04"),
-         "rccheck100": (test_rccheck_from_a_passes, "1.00"), "rccheck104": (test_rccheck_from_a_passes, "1.04"),
-         "dlist100": (test_d_lists_card_folder, "1.00"), "dlist104": (test_d_lists_card_folder, "1.04")}
+         "wipe100": (test_gemdrive_wiped_by_auto_load, "1.00"), "wipe104": (test_gemdrive_wiped_by_auto_load, "1.04"),
+         "dlist104": (test_d_lists_card_folder, "1.04"), "rccheck104": (test_rccheck_from_a_passes, "1.04")}
 
 
 def main(argv):

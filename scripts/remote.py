@@ -443,7 +443,11 @@ CHECK_FIELDS = ("seen", "write_ms", "read_ms", "big")
 
 
 def parse_check_out(data):
-    """CHECK.OUT's 'seen=<0|1> write_ms=<n> read_ms=<n> big=<word>' -> dict, or None when it is not that."""
+    """CHECK.OUT's 'seen=<0|1> write_ms=<n> read_ms=<n> big=<word>' and its line end -> dict, or None when it is not
+    that yet. RCCHECK writes CHECK.OUT in place (Frename never reaches the cartridge on D:), so a file without its
+    final \\n can be one the ST has not finished writing."""
+    if not data.endswith(b"\n"):
+        return None
     try:
         f = dict(x.split("=", 1) for x in data.decode("ascii").split() if "=" in x)
     except UnicodeDecodeError:

@@ -31,7 +31,8 @@ A case that raises an exception is reported as FAIL with the exception, and the 
 Cases (default: all):
   check      RCCHECK.TOS with the host's CHECK.IN (scripts/remote.py CHECK_PATTERN) and a stale CHECK.OUT in
              D:\\REMOTE\\: CHECK.OUT must be replaced with seen=1 big=ok (parsed by remote.parse_check_out),
-             CHECK.BIG and CHECK.TMP must be gone, GDBUGS must have refused nothing, and the exit code must be 0
+             nothing else may be left (RCCHECK writes CHECK.OUT in place, with no CHECK.TMP and no Frename, and
+             deletes CHECK.BIG), GDBUGS must have refused nothing, and the exit code must be 0
   check-bad  the same with one byte of CHECK.IN changed: seen=0 and exit code 1
   hello      REMOTE.ACC on TOS 1.00, a stale ACK.TXT and KEYTBL.BIN in D:\\REMOTE\\, batch seq 1 "hello": ACK.TXT
              must become "RC1 <session> 1 ok <x> <y> 0" plus "V REMOTE 1 rom=d331af30 inject=rom menu=<0-5>
