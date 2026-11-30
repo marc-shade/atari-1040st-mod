@@ -27,7 +27,7 @@ const map = atom({ plugin: 'atari-1040st', key: 'map' } as const, null as DiskMa
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 const result = atom({ plugin: 'atari-1040st', key: 'result' } as const, null as DiskResult, { shape: 'result-1' })
 const runner = atom({ plugin: 'atari-1040st', key: 'runner' } as const, 'unknown' as DiskRunner, { shape: 'runner-1' })
-import { asDrive, asMedia, busyText, floppyArgv, holdUntilRunnerIdle, long, parseLines, run, stream, workerArgv, wrongAppHint } from './work'
+import { asDrive, asMedia, busyText, floppyArgv, holdUntilRunnerIdle, long, parseLines, run, sameMachine, stream, workerArgv, wrongAppHint } from './work'
 
 // ---------------------------------------------------------------- the cartridge: which app, Booster
 
@@ -60,7 +60,8 @@ export async function boosterApps($: Dollar, route: Route = realRoute()): Promis
   const ran = await run($, 'booster.py', ['apps'], 60000, true, route)
   if (ran.events.some(e => e.ev === 'apps')) {
     const apps: CartridgeApp[] = ran.events.filter(e => e.ev === 'app').map(e => ({ uuid: s(e.uuid), name: s(e.name), version: optStr(e.version) }))
-    await update($, cartridge, c => (c ? { ...c, apps } : c))
+    // the apps go with the cartridge that listed them, never onto the other machine's state
+    await update($, cartridge, c => (c && sameMachine(c, route) ? { ...c, apps } : c))
   }
   return render(ran)
 }
@@ -552,7 +553,7 @@ export async function summary($: Dollar): Promise<string> {
   const r = await read($, result)
   const im = await read($, images)
   const lines = [
-    c ? `cartridge ${c.host}: ${c.mode}${c.version ? ` ${c.version}` : ''} (${c.detail})` : `cartridge ${cfg.host}: not checked yet`,
+    c ? `cartridge ${c.host}${c.emu ? ' (emulated)' : ''}: ${c.mode}${c.version ? ` ${c.version}` : ''} (${c.detail})` : `cartridge ${cfg.host}: not checked yet`,
     ...(c?.mode === 'devops' && dv?.ok ? [`  DevOps: card ${dv.fs ?? '?'} ${dv.freeB === undefined ? '?' : size(dv.freeB)} free, runner ${dv.runnerActive ? 'active' : 'inactive'}${dv.runnerBusy ? ' (busy)' : ''}`] : []),
     mn ? `STUDIO menu: ${mn.entries.length} of 9 entries, entry 1 after ${mn.wait} s, ${mn.cardSame === true ? 'card copy identical' : mn.cardSame === false ? 'card copy DIFFERS' : 'card copy not compared'}` : 'STUDIO menu: not read yet',
     sh ? `library on this host: ${sh.titles} titles, ${sh.files} files, ${size(sh.bytes)}; ${sh.held} held back` : 'library on this host: not read yet',

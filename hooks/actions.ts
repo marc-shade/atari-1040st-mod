@@ -224,7 +224,8 @@ export const SPECS: Spec[] = [
   { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
   { group: 'top', verb: 'target', usage: 'emu|st', pos: ['to'], need: ['to'],
     help: 'which cartridge cart, card, st and rc reach: emu, the emulated cartridge of an emulator started with --cart devops, or st, the real one (the default; ' +
-      'set again when the emulator ends and at each session start). fm, usb, img, menu, studio, lib and probe always reach the real devices; the pane\'s first line names the target while it is emu' },
+      'set again when the emulator ends and at each session start; after an end nobody asked for, the first cart, card, st or rc command is refused once and sends nothing). ' +
+      'fm, usb, img, menu, studio, lib and probe always reach the real devices; the pane\'s first line names the target while it is emu' },
   { group: 'midi', verb: 'ports', usage: '', help: 'the raw MIDI ports ALSA shows on this host (amidi -l)' },
 
   // ---- the cartridge and Booster
@@ -606,7 +607,7 @@ export async function act($: Dollar, sp: Spec, i: Input): Promise<string> {
   }
   // the cartridge this group reaches (the target decides it for cart, card, st and rc): asked after the yes, so the
   // gates above are the same whichever machine is the target
-  const route = await routeFor($, sp.group)
+  const route = await routeFor($, sp.group, actionName(sp))
   if (typeof route === 'string') return route
   if (why) await note($, `${name.slice(7)}: confirmed, running${route.emu ? ` on the emulated cartridge ${route.host}` : ''}`, 'warn')
   if (sp.plan) {
@@ -677,7 +678,7 @@ export async function command($: Dollar, line: string): Promise<string | undefin
   if (!verb) return helpText(group)
   // `/atari cart devops` reads as `cart launch devops`
   if (group === 'cart' && (APP_LABELS[verb] || /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(verb))) {
-    const route = await routeFor($, 'cart')
+    const route = await routeFor($, 'cart', 'cart_launch')
     return typeof route === 'string' ? route : cartLaunch($, verb, route)
   }
   const sp = SPECS.find(x => x.group === group && x.verb === verb)

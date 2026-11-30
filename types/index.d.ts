@@ -106,6 +106,8 @@ export type DevopsState = {
   lastCommand?: string
   lastExit?: number | null
   error?: string
+  /** true when the emulated cartridge (/atari target emu) reported it; the host is then its 127.0.0.1:PORT */
+  emu?: boolean
   at: number
 } | null
 
@@ -116,6 +118,9 @@ export type CardListing = {
   path: string
   via: 'card' | 'files'
   entries: CardEntry[]
+  /** the cartridge the listing came from (a worker's --host), and whether it is the emulated one */
+  host?: string
+  emu?: boolean
   at: number
 } | null
 
@@ -128,6 +133,8 @@ export type CartridgeState = {
   detail: string
   /** the apps installed on the card, when Booster listed them */
   apps?: CartridgeApp[]
+  /** true when the emulated cartridge (/atari target emu) reported it */
+  emu?: boolean
   at: number
 } | null
 
@@ -315,6 +322,13 @@ export type EmulatedCart = {
  */
 export type AtariTarget = 'st' | 'emu'
 
+/**
+ * The emulator ended while the target was emu, without /atari emu stop (a crash, serve's own end, a reload): when the
+ * mod saw it and why. The first cart, card, st or rc action after it is refused once (`refused` names it); the pane
+ * shows the line until that action is repeated or an emulator starts.
+ */
+export type TargetFallback = { at: number; cause: string; refused?: string } | null
+
 declare module 'claude-code' {
   interface PluginState {
     'atari-1040st': {
@@ -339,6 +353,7 @@ declare module 'claude-code' {
       log: Shaped<LogLine[]>
       emulator: Shaped<EmulatorState>
       target: Shaped<AtariTarget>
+      fallback: Shaped<TargetFallback>
     }
   }
 }

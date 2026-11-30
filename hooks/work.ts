@@ -78,9 +78,9 @@ export function asDevops(ev: Ev): DevopsState {
   }
 }
 
-function asListing(ev: Ev, via: 'card' | 'files'): CardListing {
+function asListing(ev: Ev, via: 'card' | 'files', route: Route): CardListing {
   return {
-    path: s(ev.path, '/'), via, at: now(),
+    path: s(ev.path, '/'), via, at: now(), host: route.host, ...mark(route),
     entries: arr(ev.entries).map(o).map(e => ({ name: s(e.name), size: n(e.size), isDir: e.is_dir === true })),
   }
 }
@@ -137,8 +137,17 @@ export function asMedia(m: Ev): DiskMedia {
   }
 }
 
-/** Fold one worker event into the state the pane draws. `listings: false` keeps a tree walk from replacing the shown folder. */
-export async function absorb($: Dollar, script: Script, ev: Ev, listings = true): Promise<void> {
+/** `emu: true` on what the emulated cartridge reported; nothing on what the configured one did. */
+const mark = (route: Route): { emu?: true } => (route.emu ? { emu: true } : {})
+/** Whether `c` was reported by the machine `route` reaches (the apps Booster listed stay with their own cartridge). */
+export const sameMachine = (c: { emu?: boolean } | null | undefined, route: Route): boolean => (c?.emu === true) === route.emu
+
+/**
+ * Fold one worker event into the state the pane draws. `listings: false` keeps a tree walk from replacing the shown
+ * folder. `route` is the cartridge the worker reached: what the emulated one reports is marked so (`emu`), so the
+ * pane and the summary never show it as the real cartridge's.
+ */
+export async function absorb($: Dollar, script: Script, ev: Ev, listings = true, route: Route = realRoute()): Promise<void> {
   // the emulator's short verbs: only a new screenshot is kept (serve's own events never come through here)
   if (script === 'emu.py') {
     const png = ev.ev === 'emu_shot' && ev.ok === true ? optStr(ev.png) : undefined
@@ -153,25 +162,30 @@ export async function absorb($: Dollar, script: Script, ev: Ev, listings = true)
   }
   switch (ev.ev) {
     case 'cartridge':
-      await update($, cartridge, c => asCartridge(ev, c?.apps))
+      await update($, cartridge, (c): CartridgeState => {
+        const got = asCartridge(ev, sameMachine(c, route) ? c?.apps : undefined)
+        return got && { ...got, ...mark(route) }
+      })
       break
     case 'sidecart': {
       const d = asDevops(ev)
-      await update($, devops, () => d)
+      await update($, devops, (): DevopsState => d && { ...d, ...mark(route) })
       if (d?.ok) {
         await update($, cartridge, (c): CartridgeState => ({
-          host: d.host, mode: 'devops', version: d.version, detail: 'DevOps toolkit: the card folder and the runner', apps: c?.apps, at: now(),
+          host: d.host, mode: 'devops', version: d.version, detail: 'DevOps toolkit: the card folder and the runner', apps: sameMachine(c, route) ? c?.apps : undefined,
+          ...mark(route), at: now(),
         }))
       }
       break
     }
     case 'files':
       await update($, cartridge, (c): CartridgeState => ({
-        host: s(ev.host, cfg.host), mode: 'files', version: optStr(ev.version), detail: 'File and Download manager: the whole card', apps: c?.apps, at: now(),
+        host: s(ev.host, cfg.host), mode: 'files', version: optStr(ev.version), detail: 'File and Download manager: the whole card', apps: sameMachine(c, route) ? c?.apps : undefined,
+        ...mark(route), at: now(),
       }))
       break
     case 'listing':
-      if (listings && (script === 'card.py' || script === 'files.py')) await update($, listing, () => asListing(ev, script === 'files.py' ? 'files' : 'card'))
+      if (listings && (script === 'card.py' || script === 'files.py')) await update($, listing, () => asListing(ev, script === 'files.py' ? 'files' : 'card', route))
       break
     case 'menu': await update($, menu, () => asMenu(ev)); break
     case 'library': await update($, library, () => asLibrary(ev)); break
@@ -191,7 +205,7 @@ export async function run($: Dollar, script: Script, args: readonly string[], ti
   try {
     const r = await $.process.run(workerArgv(script, args, route), { timeoutMs, env: workerEnv(route) })
     const events = parseLines(r.stdout)
-    for (const ev of events) await absorb($, script, ev, listings)
+    for (const ev of events) await absorb($, script, ev, listings, route)
     return { events, code: r.exitCode, stderr: r.stderr }
   } catch (err) {
     return { events: [{ ev: 'error', error: `${script} could not run: ${String(err)}` }], code: null, stderr: '' }
@@ -334,7 +348,7 @@ export async function long($: Dollar, kind: string, dev: Device, script: Script,
     const argv = script === 'floppylab.py' ? floppyArgv('direct', args) : workerArgv(script, args, route)
     const ended = await stream($, r, argv, async ev => {
       events.push(ev)
-      await absorb($, script, ev, listings)
+      await absorb($, script, ev, listings, route)
       if (ev.ev === 'log') {
         const text = s(ev.text)
         await note($, text, text.startsWith('FAILED') ? 'error' : 'info')

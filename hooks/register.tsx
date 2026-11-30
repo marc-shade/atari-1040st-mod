@@ -30,7 +30,8 @@ const TOOL_DESCRIPTION =
   'an emulated ST shown live in the pane\'s Emulator view and driven like rc_*; one at a time; emu_shot returns a PNG path for Read whose pixels are click coordinates; ' +
   'stop ends it too; emu_start with cart: devops gives it an emulated SidecarTridge running DevOps), midi_ports, and status, stop, view, rig, help, target. ' +
   'target (to: emu or st) picks the machine cart_*, card_*, st_* and rc_* reach: emu, the emulated cartridge (refused unless an emulator started with cart: devops runs), ' +
-  'or st, the real cartridge (the default; set again when the emulator ends, for any reason, and at each session start); every other group reaches the real devices whatever the target. ' +
+  'or st, the real cartridge (the default; set again when the emulator ends, for any reason, and at each session start; after an end nobody asked for, a crash or a reload, ' +
+  'the first cart_*, card_*, st_* or rc_* call is refused once and sends nothing, and the call after it reaches the real cartridge); every other group reaches the real devices whatever the target. ' +
   'Call help (optionally with group) for each verb\'s arguments. ' +
   'Disk jobs (st_image, st_write, usb_image, usb_write, usb_verify) start in the background: the pane follows them and status reports ' +
   'the result. Anything that deletes without a backup, overwrites a disk or the ST\'s RAM, replaces or removes an app, changes a ' +

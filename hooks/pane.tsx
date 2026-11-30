@@ -3,7 +3,7 @@ import { atom, read, update } from 'claude-code'
 import type { RenderInput } from 'claude-code'
 
 import type {
-  AtariTarget, AtariView, CardListing, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
+  AtariTarget, AtariView, CardListing, TargetFallback, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
   EmulatorState, ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
 } from '../types'
 import { RIG } from './actions'
@@ -14,7 +14,7 @@ import {
 import { emuInsertUsb } from './emuusb'
 import { cartLine, notEmulatedLine } from './describe'
 import {
-  cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, gridFor, pictureMode, readCells, routeFor, syncView, terminalPictures,
+  cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, fallbackLine, gridFor, pictureMode, readCells, routeFor, syncView, terminalPictures,
 } from './emu'
 import { EMU_IDLE, IDLE, cfg, clock, failed, note, now, size, slot } from './state'
 import type { Dollar, Route } from './state'
@@ -41,6 +41,7 @@ const runner = atom({ plugin: 'atari-1040st', key: 'runner' } as const, 'unknown
 const log = atom({ plugin: 'atari-1040st', key: 'log' } as const, [] as LogLine[], { shape: 'log-1' })
 const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 const target = atom({ plugin: 'atari-1040st', key: 'target' } as const, 'st' as AtariTarget, { shape: 'target-1' })
+const fallback = atom({ plugin: 'atari-1040st', key: 'fallback' } as const, null as TargetFallback, { shape: 'fallback-1' })
 import { long, run } from './work'
 
 const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator']
@@ -120,23 +121,31 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
     const lines = await read($, log)
     const busy = j.kind !== 'idle'
     const spin = Math.floor(now() / 250) % 4
+    const tg = await read($, target)
+    // the box shows whichever cartridge answered last, with its address and (emulated) when it was the emulated
+    // one; a button lights up only from its own machine's state: cart, card and st buttons from the target's,
+    // the others (fm, studio, menu, lib) from the real cartridge's
     const mode = c?.mode ?? 'unknown'
-    const atBooster = mode === 'booster'
-    const manage = mode === 'devops' || mode === 'files'
+    const realMode = c && !c.emu ? c.mode : 'unknown'
+    const tgMode = tg === 'emu' ? (c?.emu ? c.mode : 'unknown') : realMode
+    const atBooster = tgMode === 'booster'
+    const manage = tgMode === 'devops' || tgMode === 'files'
+    const realBooster = realMode === 'booster'
+    const realManage = realMode === 'devops' || realMode === 'files'
     const frac = j.totalTracks ? j.doneTracks / j.totalTracks : 0
     const eta = j.disk && j.totalTracks && j.doneTracks && j.phase === 1 ? (j.elapsed / j.doneTracks) * (j.totalTracks - j.doneTracks) : 0
     const press = (what: string, f: () => Promise<unknown>) => () => { void f().catch(err => failed($, what, err)) }
     // a button of the cart, card or st group reaches the cartridge the target names, as its /atari verb does; a
     // refusal (target emu with no emulated cartridge answering) goes to the log, and nothing is sent
-    const routed = (what: string, group: string, f: (route: Route) => Promise<unknown>) => press(what, async () => {
-      const route = await routeFor($, group)
+    const routed = (what: string, group: string, action: string, f: (route: Route) => Promise<unknown>) => press(what, async () => {
+      const route = await routeFor($, group, action)
       if (typeof route === 'string') await note($, route, 'warn')
       else await f(route)
     })
     const ls = (via: 'card' | 'files', path: string) => via === 'files'
       ? press('listing', () => run($, 'files.py', ['ls', path], 30000))
-      : routed('listing', 'card', route => run($, 'card.py', ['ls', path], 30000, true, route))
-    const tg = await read($, target)
+      : routed('listing', 'card', 'card_ls', route => run($, 'card.py', ['ls', path], 30000, true, route))
+    const fb = await read($, fallback)
     const emRoute = tg === 'emu' ? await routeFor($, 'card') : undefined
     const terminal = e.surface === 'terminal'
     // the room the picture may take: kept for emu start, so serve starts at the grid this pane wants
@@ -246,9 +255,9 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           </Box>
           <Text dimColor wrap="wrap">Studio mode: the Drives Emulator boots /FLOPPIES/STUDIO.ST (TOS 1.04 into RAM, then this menu). Edit with /atari menu add | set | rm | wait, then push; the ST reads the list at its next boot or menu return.</Text>
           <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
-            <Button key="menu" hotkey="l" onPress={press('menu', () => menuRun($, manage ? ['show', '--card'] : ['show']))}>Menu</Button>
-            <Button key="menu-push" hotkey="m" dimColor={!manage} onPress={press('menu push', () => menuRun($, ['push'], 120000))}>Push menu</Button>
-            <Button key="build" hotkey="b" dimColor={!manage} onPress={press('studio build', () => long($, 'studio build', 'cart', 'studio.py', ['build']))}>Build boot disk</Button>
+            <Button key="menu" hotkey="l" onPress={press('menu', () => menuRun($, realManage ? ['show', '--card'] : ['show']))}>Menu</Button>
+            <Button key="menu-push" hotkey="m" dimColor={!realManage} onPress={press('menu push', () => menuRun($, ['push'], 120000))}>Push menu</Button>
+            <Button key="build" hotkey="b" dimColor={!realManage} onPress={press('studio build', () => long($, 'studio build', 'cart', 'studio.py', ['build']))}>Build boot disk</Button>
           </Box>
         </Box>
       )
@@ -291,7 +300,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             </Text>
             <Text wrap="truncate-end">
               <Text dimColor>atari A:  </Text>
-              <Text color={mode === 'devops' ? 'success' : 'inactive'}>{mode === 'devops' ? 'reachable through the DevOps runner' : 'needs DevOps running on the cartridge'}</Text>
+              <Text color={tgMode === 'devops' ? 'success' : 'inactive'}>{tgMode === 'devops' ? 'reachable through the DevOps runner' : 'needs DevOps running on the cartridge'}</Text>
             </Text>
           </Box>
           <Box flexDirection="column" borderStyle="round" borderColor={j.disk ? 'suggestion' : 'subtle'} paddingX={1} marginTop={1}>
@@ -332,7 +341,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
             <Button key="probe" hotkey="p" onPress={press('usb probe', () => usbProbe($))}>Probe USB</Button>
             <Button key="image" hotkey="i" onPress={press('usb image', () => usbImage($))}>Image USB disk</Button>
-            <Button key="atari-image" hotkey="t" dimColor={mode !== 'devops'} onPress={routed('atari image', 'st', route => atariImage($, undefined, route))}>Image drive A:</Button>
+            <Button key="atari-image" hotkey="t" dimColor={tgMode !== 'devops'} onPress={routed('atari image', 'st', 'st_image', route => atariImage($, undefined, route))}>Image drive A:</Button>
             <Button key="watch" hotkey="w" onPress={press('usb watch', () => usbWatch($, 120))}>Watch sensor</Button>
             <Button key="shelf" hotkey="h" onPress={press('image shelf', () => imageShelf($))}>Images</Button>
           </Box>
@@ -349,7 +358,8 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Text wrap="truncate-end">
               <Text weight="bold">{rf ? rf.path : 'card'} </Text>
               {!rf && <Text color="inactive">no listing yet{manage ? ' (r)' : ': needs DevOps or the File Manager'}</Text>}
-              {rf && <Text dimColor>{rf.via === 'files' ? 'whole card' : 'GEMDRIVE folder (D: on the ST)'}, {rf.entries.length} entries, {when(rf.at)}</Text>}
+              {rf && <Text dimColor>{rf.via === 'files' ? 'whole card' : 'GEMDRIVE folder (D: on the ST)'}, {rf.entries.length} entries, {when(rf.at)}, </Text>}
+              {rf && <Text color={rf.emu ? 'warning' : 'text'}>{rf.emu ? `from the emulated cartridge ${rf.host ?? '?'}` : `from the cartridge ${rf.host ?? cfg.host}`}</Text>}
             </Text>
             {rf?.entries.slice(0, 16).map(f => (
               <Text wrap="truncate-end">  {f.isDir ? `${f.name}/` : f.name.padEnd(30)}{f.isDir ? '' : <Text dimColor> {size(f.size).padStart(8)}</Text>}</Text>
@@ -374,9 +384,9 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Button key="ls-floppies" hotkey="g" dimColor={!manage} onPress={ls('card', '/FLOPPIES')}>FLOPPIES</Button>
             <Button key="ls-software" hotkey="o" dimColor={!manage} onPress={ls('card', '/SOFTWARE')}>SOFTWARE</Button>
             <Button key="ls-tools" hotkey="t" dimColor={!manage} onPress={ls('card', '/TOOLS')}>TOOLS</Button>
-            <Button key="ls-card" hotkey="w" dimColor={mode !== 'files'} onPress={ls('files', '/')}>Whole card</Button>
-            <Button key="apps" hotkey="a" dimColor={!atBooster} onPress={routed('apps', 'cart', route => boosterApps($, route))}>Apps</Button>
-            <Button key="info" hotkey="n" dimColor={!atBooster} onPress={routed('device info', 'cart', route => run($, 'booster.py', ['info'], 60000, true, route))}>Device info</Button>
+            <Button key="ls-card" hotkey="w" dimColor={realMode !== 'files'} onPress={ls('files', '/')}>Whole card</Button>
+            <Button key="apps" hotkey="a" dimColor={!atBooster} onPress={routed('apps', 'cart', 'cart_apps', route => boosterApps($, route))}>Apps</Button>
+            <Button key="info" hotkey="n" dimColor={!atBooster} onPress={routed('device info', 'cart', 'cart_info', route => run($, 'booster.py', ['info'], 60000, true, route))}>Device info</Button>
           </Box>
         </Box>
       )
@@ -407,7 +417,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           <Text dimColor wrap="wrap">rig = suits the 1040ST with the D-20 or the Juno-60; other = for a synth that is not here; mono = needs the mono monitor. /atari lib titles [SEQ | TRACKER | CHIP | d20 | juno | shareware | ...], /atari lib programs TITLE gives the D: path for a menu entry, /atari lib verify --fix uploads what is missing.</Text>
           <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
             <Button key="lib-shelf" hotkey="h" onPress={press('library', () => libStatus($))}>Read library</Button>
-            <Button key="lib-verify" hotkey="v" dimColor={!manage} onPress={press('library verify', () => long($, 'library verify', 'cart', 'library.py', ['verify'], false))}>Verify on card</Button>
+            <Button key="lib-verify" hotkey="v" dimColor={!realManage} onPress={press('library verify', () => long($, 'library verify', 'cart', 'library.py', ['verify'], false))}>Verify on card</Button>
           </Box>
         </Box>
       )
@@ -461,18 +471,19 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           )}
           <Text dimColor>{VIEW_TITLES[v]}</Text>
         </Box>
+        {fb && <Text weight="bold" color="warning" wrap="wrap">{fallbackLine(fb)}</Text>}
 
-        <Box flexDirection="column" borderStyle="round" borderColor={manage ? 'success' : atBooster ? 'suggestion' : 'subtle'} paddingX={1} marginTop={1}>
+        <Box flexDirection="column" borderStyle="round" borderColor={mode === 'devops' || mode === 'files' ? 'success' : mode === 'booster' ? 'suggestion' : 'subtle'} paddingX={1} marginTop={1}>
           <Text wrap="truncate-end">
             <Text weight="bold">SidecarTridge </Text>
-            <Text dimColor>{c?.host ?? cfg.host}  </Text>
+            <Text dimColor={!c?.emu} color={c?.emu ? 'warning' : undefined}>{c?.host ?? cfg.host}{c?.emu ? ' (emulated)' : ''}  </Text>
             {!c && <Text color="inactive">not checked yet (c)</Text>}
             {mode === 'devops' && <Text color="success" weight="bold">DevOps {c?.version ?? ''}</Text>}
             {mode === 'devops' && <Text dimColor>  card folder + runner{dv?.ok ? `, up ${clock(dv.uptimeS ?? 0)}` : ''}; Booster needs X on the ST</Text>}
             {mode === 'files' && <Text color="success" weight="bold">File Manager {c?.version ?? ''}</Text>}
             {mode === 'files' && <Text dimColor>  whole card, images, downloads; k returns to Booster</Text>}
-            {atBooster && <Text color="suggestion" weight="bold">Booster {c?.version ?? ''}</Text>}
-            {atBooster && <Text dimColor>  no app running: d DevOps, f File Manager, e studio mode</Text>}
+            {mode === 'booster' && <Text color="suggestion" weight="bold">Booster {c?.version ?? ''}</Text>}
+            {mode === 'booster' && <Text dimColor>  no app running: d DevOps, f File Manager, e studio mode</Text>}
             {c && mode === 'offline' && <Text color="warning" weight="bold">offline</Text>}
             {c && mode === 'offline' && <Text dimColor>  studio mode, another app, or the ST is off; X on a setup screen reaches Booster</Text>}
             {c && mode === 'unknown' && <Text color="warning">{c.detail}</Text>}
@@ -504,12 +515,12 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           ))}
         </Box>
         <Box flexDirection="row" flexWrap="wrap" gap={1}>
-          <Button key="cart" hotkey="c" onPress={routed('cartridge status', 'cart', route => cartStatus($, route))}>Cartridge</Button>
-          <Button key="devops" hotkey="d" dimColor={!atBooster} onPress={routed('launch devops', 'cart', route => cartLaunch($, 'devops', route))}>DevOps</Button>
-          <Button key="files" hotkey="f" dimColor={!atBooster} onPress={routed('launch files', 'cart', route => cartLaunch($, 'files', route))}>File Manager</Button>
+          <Button key="cart" hotkey="c" onPress={routed('cartridge status', 'cart', 'cart_status', route => cartStatus($, route))}>Cartridge</Button>
+          <Button key="devops" hotkey="d" dimColor={!atBooster} onPress={routed('launch devops', 'cart', 'cart_launch', route => cartLaunch($, 'devops', route))}>DevOps</Button>
+          <Button key="files" hotkey="f" dimColor={!atBooster} onPress={routed('launch files', 'cart', 'cart_launch', route => cartLaunch($, 'files', route))}>File Manager</Button>
           {/* studio mode is the studio group's (/atari studio start): the real cartridge whatever the target */}
-          <Button key="studio" hotkey="e" dimColor={!atBooster} onPress={press('launch studio', () => cartLaunch($, 'studio'))}>Studio mode</Button>
-          <Button key="back" hotkey="k" dimColor={mode !== 'files'} onPress={routed('back to Booster', 'cart', route => cartBack($, route))}>To Booster</Button>
+          <Button key="studio" hotkey="e" dimColor={!realBooster} onPress={press('launch studio', () => cartLaunch($, 'studio'))}>Studio mode</Button>
+          <Button key="back" hotkey="k" dimColor={tgMode !== 'files'} onPress={routed('back to Booster', 'cart', 'cart_back', route => cartBack($, route))}>To Booster</Button>
           <Button key="stop" hotkey="s" dimColor={!slot.running && !emuHeld()} onPress={press('stop', () => stopRunning($))}>Stop</Button>
         </Box>
 

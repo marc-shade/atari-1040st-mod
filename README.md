@@ -283,7 +283,19 @@ Which machine a verb reaches is the **target**:
   `/atari status` names the target.
 - The target goes back to st when the emulator ends, however it ends (`emu stop`, `/atari stop`, a crash, its
   own quit), after a reload of the mod (before its first command runs) and at every session start. The reply of
-  `emu stop` says so, and so does the log. A verb sent after that reaches the real cartridge.
+  `emu stop` says so, and so does the log.
+- An end nobody asked for (a crash, serve's own end, a reload of the mod while the target was emu) is not silent:
+  the first `cart`, `card`, `st` or `rc` command after it, typed, called through the tool or pressed in the pane,
+  is refused once and sends nothing. The refusal names the time the mod saw the end and its cause, and says the
+  next call goes to the real cartridge. A line under the pane's first row says the same; it stays until the
+  refused command is repeated or an emulator starts, and `/atari status` shows it too. `emu stop`, `/atari stop`
+  and the end of the session refuse nothing.
+- When the target moves, either way, what the pane and `/atari status` showed of a cartridge (which app runs,
+  the DevOps status, the card listing, Booster's device page, the accessory's last answer) is cleared. What
+  arrives after is labelled with its machine: the SidecarTridge box and the status line add `(emulated)` to the
+  emulated cartridge's address, and the Card view's listing says which cartridge it came from. Buttons light up
+  from their own machine's state: `cart`, `card` and `st` buttons from the target's, the others from the real
+  cartridge's.
 - A job keeps the cartridge it started on to its end: a `st run` started on the emulated cartridge never asks the
   real one for its runner.
 - The `--yes` gates are the same under either target.
@@ -358,7 +370,11 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - Under target emu the one job slot is shared: a job on the emulated cartridge holds off cartridge verbs of the
   real one (fm, menu push, studio build, lib verify) until it ends, and the other way round.
 - The pane's SidecarTridge box, the Card view's listing and `/atari status`'s cartridge line show whichever
-  cartridge answered last; the address shown with them says which one.
+  cartridge answered last, labelled with its machine. Under target emu, an `fm` command (always the real
+  cartridge) can put the real cartridge's state there; the label says so. A job started on one machine that
+  goes on after the target moves writes its machine's state, labelled the same way.
+- The refusal after an unasked end is matched by action name (`card rm`, whatever its arguments), and its time is
+  when the mod saw the end, which for a reload is the first command after it.
 - `/atari stop` ends the emulator with the job, so a stopped job of the emulated cartridge frees its slot at once
   (no runner is left); waiting for the emulated runner after a stop is never exercised.
 - Whether looking up `127.0.0.1:PORT` as a host name (sidecart.py's debug tail, above) sends a DNS query to the

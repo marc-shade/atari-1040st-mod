@@ -7,7 +7,9 @@
 // session end is the engine's: serve must take Hatari with it on any signal (its own contract).
 import { atom, read, update } from 'claude-code'
 
-import type { AtariTarget, AtariView, EmuDisplay, EmuStyle, EmulatorState } from '../types'
+import type {
+  AtariTarget, AtariView, CardListing, CartridgeState, DeviceInfo, DevopsState, EmuDisplay, EmuStyle, EmulatorState, RemoteState, TargetFallback,
+} from '../types'
 import { asCart, describe, render } from './describe'
 import { EMU_GROUPS, EMU_IDLE, PANE, cfg, imagesDir, n, note, now, optNum, optStr, paneNote, quietLog, realRoute, s, workerEnv } from './state'
 import type { Dollar, Ev, Route } from './state'
@@ -17,6 +19,12 @@ import { parseLines, run, workerArgv } from './work'
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
 const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 const target = atom({ plugin: 'atari-1040st', key: 'target' } as const, 'st' as AtariTarget, { shape: 'target-1' })
+const fallback = atom({ plugin: 'atari-1040st', key: 'fallback' } as const, null as TargetFallback, { shape: 'fallback-1' })
+const cartridge = atom({ plugin: 'atari-1040st', key: 'cartridge' } as const, null as CartridgeState, { shape: 'cartridge-1' })
+const device = atom({ plugin: 'atari-1040st', key: 'device' } as const, null as DeviceInfo, { shape: 'device-1' })
+const devops = atom({ plugin: 'atari-1040st', key: 'devops' } as const, null as DevopsState, { shape: 'devops-1' })
+const listing = atom({ plugin: 'atari-1040st', key: 'listing' } as const, null as CardListing, { shape: 'listing-1' })
+const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as RemoteState, { shape: 'remote-1' })
 
 /** How long `emu start` waits for serve's running event before it answers anyway. */
 export const START_WAIT_MS = 45000
@@ -342,9 +350,13 @@ async function serveLoop($: Dollar, h: Held, argv: string[], ended: () => void):
     } catch (err) {
       quietLog($, `emulator end: ${String(err)}`)
     }
-    // the emulated cartridge is gone with it, whatever ended it: its verbs go back to the real cartridge
+    // the emulated cartridge is gone with it, whatever ended it: its verbs go back to the real cartridge. An end
+    // nobody asked for (a crash, serve's own end) also arms the one refusal (ruling 41); emu stop, /atari stop and
+    // the session's end do not.
     try {
-      await targetBack($, h.stopping ? 'info' : 'warn')
+      const em = await read($, emulator)
+      const cause = `${em.reason ?? why}, serve exit ${String(code)}`
+      await targetBack($, h.stopping ? 'info' : 'warn', undefined, h.stopping ? undefined : cause)
     } catch (err) {
       quietLog($, `emulator end, target: ${String(err)}`)
     }
@@ -430,6 +442,8 @@ export async function emuStart($: Dollar, i: StartInput): Promise<string> {
   emu.lastDeny = emu.viewError = undefined
   const outcome = new Promise<Outcome>(resolve => { h.started = o => { h.started = undefined; resolve(o) } })
   try {
+    // an emulator start ends the wait after an unasked end (ruling 41): the line goes, nothing is refused any more
+    await update($, fallback, (): TargetFallback => null)
     await update($, emulator, (x): EmulatorState => ({
       ...x, state: 'starting', reason: undefined, error: undefined, code: undefined, pid: undefined, fps: undefined, speed: undefined, accessory: undefined, aCopy: undefined, bCopy: undefined, cart: undefined,
       a: args.includes('--image') ? args[args.indexOf('--image') + 1] ?? null : null, b: args.includes('--image-b') ? args[args.indexOf('--image-b') + 1] ?? null : null, at: now(),
@@ -503,7 +517,7 @@ export async function reconcile($: Dollar): Promise<void> {
   await update($, emulator, (x): EmulatorState => (!emuHeld() && (x.state === 'running' || x.state === 'starting')
     ? { ...x, state: 'stopped', reason: 'the mod reloaded', pid: undefined, fps: undefined, speed: undefined, accessory: undefined, cart: undefined, at: now() }
     : x))
-  await targetBack($, 'warn', 'the mod reloaded, and the emulated cartridge with it')
+  await targetBack($, 'warn', 'the mod reloaded, and the emulated cartridge with it', 'the mod reloaded, and the emulator with it')
 }
 
 // ---------------------------------------------------------------- the target: which cartridge cart, card, st and rc reach
@@ -511,19 +525,74 @@ export async function reconcile($: Dollar): Promise<void> {
 const REAL_AGAIN = () => `cart, card, st and rc reach the real cartridge at ${cfg.host}`
 
 /**
- * Set the target back to st when it is emu: the note says why (by default, that the emulated cartridge ended).
- * Returns whether it was emu.
+ * Set the target. When it moves, what the pane and the summary hold of a cartridge (which app runs, the DevOps
+ * status, the card listing, Booster's device page, the accessory's last answer) described the other machine, so it
+ * is cleared: nothing the emulated cartridge reported is shown as the real one's, or the other way round. Returns
+ * whether it moved.
  */
-export async function targetBack($: Dollar, level: 'info' | 'warn', why = 'the emulated cartridge ended'): Promise<boolean> {
+async function moveTarget($: Dollar, to: AtariTarget): Promise<boolean> {
+  const was = await read($, target)
+  await update($, target, (): AtariTarget => to)
+  if (was === to) return false
+  await update($, cartridge, (): CartridgeState => null)
+  await update($, devops, (): DevopsState => null)
+  await update($, listing, (): CardListing => null)
+  await update($, device, (): DeviceInfo => null)
+  await update($, remote, (): RemoteState => null)
+  return true
+}
+
+/**
+ * Set the target back to st when it is emu: the note says why (by default, that the emulated cartridge ended).
+ * `cause`, for an end nobody asked for, arms the one refusal (ruling 41). Returns whether it was emu.
+ */
+export async function targetBack($: Dollar, level: 'info' | 'warn', why = 'the emulated cartridge ended', cause?: string): Promise<boolean> {
   if ((await read($, target)) !== 'emu') return false
-  await update($, target, (): AtariTarget => 'st')
-  await note($, `target is st again: ${why}; ${REAL_AGAIN()}`, level)
+  await moveTarget($, 'st')
+  if (cause) await update($, fallback, (): TargetFallback => ({ at: now(), cause }))
+  await note($, `target is st again: ${why}; ${REAL_AGAIN()}` +
+    (cause ? '. The next cart, card, st or rc command is refused once, so that it reaches the real cartridge only when repeated' : ''), level)
   return true
 }
 
 /** Session start: every session begins on the real cartridge. */
 export async function targetAtStart($: Dollar): Promise<void> {
-  await update($, target, (): AtariTarget => 'st')
+  await moveTarget($, 'st')
+}
+
+/** `card_rm` as the command line writes it: `card rm` */
+const spoken = (action: string) => action.replace('_', ' ').replace(/_/g, '-')
+
+/** The emulator's unasked end in one sentence: when the mod saw it, and why. */
+export function fallbackText(f: NonNullable<TargetFallback>): string {
+  return `The emulator ended at ${new Date(f.at).toISOString().slice(11, 19)} UTC (${f.cause}) while the target was emu, so the target is st again.`
+}
+
+/** The pane's line while the refusal is armed or waits for its repeat. */
+export function fallbackLine(f: NonNullable<TargetFallback>): string {
+  return `${fallbackText(f)} ` + (f.refused
+    ? `/atari ${spoken(f.refused)} was refused once; repeated, it goes to the real cartridge at ${cfg.host}, as every cart, card, st and rc command now does.`
+    : `The next cart, card, st or rc command is refused once; the call after it goes to the real cartridge at ${cfg.host}.`)
+}
+
+/**
+ * Target st after an unasked end: the first cart, card, st or rc action is refused once, naming the time and the
+ * cause; every call after it reaches the real cartridge, and repeating the refused action takes the line away.
+ */
+async function afterUnaskedEnd($: Dollar, action: string): Promise<Route | string> {
+  const f = await read($, fallback)
+  if (!f) return realRoute()
+  if (!f.refused) {
+    await update($, fallback, (x): TargetFallback => x && { ...x, refused: action })
+    await note($, `/atari ${spoken(action)} refused once: the emulator ended while the target was emu`, 'warn')
+    return `/atari ${spoken(action)}: nothing was sent. ${fallbackText(f)} The next call goes to the real cartridge at ${cfg.host}: ` +
+      `repeat it to send it there, or /atari emu start --cart devops and /atari target emu for the emulated one.`
+  }
+  if (f.refused === action) {
+    await update($, fallback, (): TargetFallback => null)
+    await note($, `/atari ${spoken(action)} repeated: it goes to the real cartridge at ${cfg.host}`, 'info')
+  }
+  return realRoute()
 }
 
 /** The emulated cartridge's address when one answers now (an emulator this module holds, running, with an interface). */
@@ -534,9 +603,11 @@ function liveCart(em: EmulatorState): string | undefined {
 /**
  * The cartridge a verb of `group` reaches: the configured one, unless the target is emu and the group is cart, card,
  * st or rc. Under emu with no emulated cartridge answering, a refusal in words: never the real cartridge instead.
+ * After an unasked end of the emulator, the first `action` of those groups is refused once (afterUnaskedEnd).
  */
-export async function routeFor($: Dollar, group: string): Promise<Route | string> {
-  if (!EMU_GROUPS.has(group) || (await read($, target)) !== 'emu') return realRoute()
+export async function routeFor($: Dollar, group: string, action: string = group): Promise<Route | string> {
+  if (!EMU_GROUPS.has(group)) return realRoute()
+  if ((await read($, target)) !== 'emu') return afterUnaskedEnd($, action)
   const h = emu.held
   const api = liveCart(await read($, emulator))
   if (!h || !api) {
@@ -550,7 +621,7 @@ export async function routeFor($: Dollar, group: string): Promise<Route | string
 export async function setTarget($: Dollar, to: string): Promise<string> {
   const want = to.trim().toLowerCase()
   if (want === 'st') {
-    await update($, target, (): AtariTarget => 'st')
+    await moveTarget($, 'st')
     await note($, `target st: ${REAL_AGAIN()}`, 'info')
     return `target st: ${REAL_AGAIN()} again`
   }
@@ -561,7 +632,7 @@ export async function setTarget($: Dollar, to: string): Promise<string> {
   if (!em.cart) return 'target emu refused: this emulator was started without --cart devops, so it has no cartridge. /atari emu stop, then /atari emu start --cart devops'
   const api = liveCart(em)
   if (!api) return 'target emu refused: the emulated cartridge reported no HTTP interface (serve\'s cart.api is empty)'
-  await update($, target, (): AtariTarget => 'emu')
+  await moveTarget($, 'emu')
   await note($, `target emu: cart, card, st and rc go to the emulated cartridge ${api}`, 'warn')
   return `target emu: cart, card, st and rc now reach the emulated cartridge at ${api} (card folder ${em.cart.card}); ` +
     'fm, usb, img, menu, studio, lib and probe still reach the real devices. /atari target st goes back; the target is st again once the emulator ends.'
@@ -569,7 +640,10 @@ export async function setTarget($: Dollar, to: string): Promise<string> {
 
 /** The target in one line, for /atari status. */
 export async function targetLine($: Dollar): Promise<string> {
-  if ((await read($, target)) !== 'emu') return `target st: every group reaches the real devices (cartridge ${cfg.host})`
+  if ((await read($, target)) !== 'emu') {
+    const f = await read($, fallback)
+    return `target st: every group reaches the real devices (cartridge ${cfg.host})${f ? `. ${fallbackLine(f)}` : ''}`
+  }
   const api = liveCart(await read($, emulator))
   return api ? `target emu: cart, card, st and rc go to the emulated cartridge at ${api}; fm, usb, img, menu, studio, lib and probe reach the real devices`
     : 'target emu, but no emulated cartridge answers now: cart, card, st and rc are refused until /atari target st (or the emulator\'s end) sets it back'
