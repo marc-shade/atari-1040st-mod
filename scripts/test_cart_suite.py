@@ -4,6 +4,7 @@ have. The cart.log entries are shaped like the real ones (task 3c lead run, task
 starts nothing and collects no Hatari case (only the names below are imported)."""
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -228,6 +229,29 @@ class Task7Helpers(unittest.TestCase):
 
     def test_watch_marks_of_a_missing_file_is_empty(self):
         self.assertEqual(suite.watch_marks(run_folder({})), [])
+
+    def test_runner_card_skips_fails_or_gives_nop0(self):
+        """the checks every runner case shares before its boot (runner_session and runload use the same one)"""
+        d = tempfile.mkdtemp(prefix="t7card-")
+        self.addCleanup(shutil.rmtree, d, True)
+        good = bytes(28) + suite.NOP0_TEXT + bytes(4)
+        with open(os.path.join(d, "good.tos"), "wb") as f:
+            f.write(good)
+        with open(os.path.join(d, "bad.tos"), "wb") as f:
+            f.write(bytes(36))
+        with mock.patch.object(suite, "tos_case", return_value="SKIP x: TOS 1.00 image absent"):
+            self.assertEqual(suite.runner_card("x", "1.00"), ("skip", "SKIP x: TOS 1.00 image absent"))
+        with mock.patch.object(suite, "tos_case", return_value=None):
+            with mock.patch.object(suite, "NOP0", os.path.join(d, "absent.tos")):
+                kind, why = suite.runner_card("x", "1.00")
+                self.assertEqual(kind, "skip")
+                self.assertIn("absent.tos is absent", why)
+            with mock.patch.object(suite, "NOP0", os.path.join(d, "bad.tos")):
+                kind, why = suite.runner_card("x", "1.00")
+                self.assertEqual(kind, "fail")
+                self.assertIn("not the Pterm0 program", why)
+            with mock.patch.object(suite, "NOP0", os.path.join(d, "good.tos")):
+                self.assertEqual(suite.runner_card("x", "1.00"), ("ok", good))
 
     def test_gemdos_memory_walks_both_lists(self):
         ram = bytearray(0x100000)

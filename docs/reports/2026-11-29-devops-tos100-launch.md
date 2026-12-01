@@ -1,15 +1,21 @@
 # Starting a program from D: on TOS 1.00 with DevOps 1.1.0 (task 7, measured in Hatari)
 
-**Yes, it fails every time, and the cause is in DevOps 1.1.0's own loader running on TOS 1.00.** When you double-click
-a program on D:, GEMDRIVE loads it itself and then asks TOS to start it with Pexec mode 6. TOS 1.00 has no mode 6
-and answers -32. So the program never runs. GEMDRIVE never gives back the memory it took for the program, so the
-desktop is left owning every free byte (955,454 of them). The desktop's next memory request gets nothing, and it
-writes through that empty pointer. The result is a bus error (two bombs). Then GEM starts again, back at the desktop.
-In 1 of 19 launches, the 68000 froze instead.
+**For a 42-byte test program, yes: it failed in all 19 launches watched, and the cause is in DevOps 1.1.0's own
+loader running on TOS 1.00.** When you double-click a program on D:, GEMDRIVE loads it itself and then asks TOS to
+start it with Pexec mode 6. TOS 1.00 has no mode 6 and answers -32. So the program never runs. GEMDRIVE never gives
+back the memory it took for the program, so the desktop is left owning every free byte (955,454 of them). The
+desktop's next memory request gets nothing, and it writes through that empty pointer. The result is a bus error.
+TOS shows that as two bombs. The bombs were never seen on screen; the count is inferred from the bus error vector
+having run. What came next differed: GEM started again, back at the desktop, in 18 of the 19 launches, and the 68000
+froze in 1.
 
-The runner path breaks the same way: `run` returns -32 and keeps the memory. The next `load` then gets -39 ("no
-memory") from TOS. GEMDRIVE uses that error number as an address, which gives an address error, and the machine
-froze in every such run (6 of 6).
+Only the one 42-byte program was tried. A bigger program that GEMDRIVE still manages to load should meet the same
+refusal, because TOS 1.00 refuses by the mode number alone. That is inferred from where TOS refuses it, not run. A
+program too big for the free memory (the firmware review's missing size check) was not tested.
+
+The runner path breaks the same way, here with the runner's 36-byte NOP0.TOS: `run` returns -32 and keeps the memory.
+The next `load` then gets -39 ("no memory") from TOS. GEMDRIVE uses that error number as an address, which gives an
+address error, and the machine froze in every such run (6 of 6).
 
 The same boot on TOS 1.04 is the control, and it works: the program runs, exits with its code, and all memory comes
 back. The difference between the two TOS versions is the one TOS 1.00 lacks, Pexec mode 6.
@@ -19,11 +25,14 @@ The cartridge's Raspberry Pi side is our emulation. Nothing here was run on the 
 
 ## What this means for the ST
 
-- **A double-click or the runner's `run` cannot start a program on D: on TOS 1.00 with this firmware.** Any program,
-  any size. The test program here is 42 bytes and does nothing but exit with code 7.
-- **The runner's `load` followed by `exec` does start a program on TOS 1.00** (the suite's runner100 case, in
-  Hatari), as long as no failed `run` came before it. That is the start path for ST computer use on TOS 1.00. Programs
-  TOS loads from A: clear the memory GEMDRIVE lives in (the earlier finding, lead ruling 15).
+- **A double-click or the runner's `run` did not start a program on D: on TOS 1.00 with this firmware**, in any
+  launch watched. The programs were a 42-byte one that only exits with code 7 (the desktop) and a 36-byte one that
+  only exits (the runner). Other programs are expected to fail the same way (see above), but none was run.
+- **The runner's `load` followed by `exec` does start a program on TOS 1.00** (NOP0.TOS, the suite's runner100
+  case, in Hatari), as long as no failed `run` came before it. That is the start path for ST computer use on TOS
+  1.00. Starting from A: has a problem of its own: a program TOS loads from A:\AUTO without the fastload bit clears
+  the memory GEMDRIVE lives in (the earlier finding, lead ruling 15, the wipe100 case). A launch from an A: window on
+  the desktop was not run.
 - **The runner's -32 fits.** The real ST already returned -32 for `run` on 2026-11-23, which matches the first
   half of this path on hardware.
 - **After one failed `run`, the next `load` crashes the machine** (it froze in 6 of 6 runs in Hatari). Reset before
@@ -56,7 +65,7 @@ The program is RAN7.TOS: `Pterm(7)` and nothing else.
 | What TOS saw underneath | mode 5 gives basepage $EBCE, then mode 6 gives -32 | mode 5 gives basepage $F096, the program runs |
 | Free memory before / after | 955,454 / **0** bytes | 954,232 / 954,232 bytes |
 | Who holds it afterwards | the desktop process ($A20E): blocks $EBCE (955,442 bytes) and $EBC2 (12) | nobody, it came back |
-| Then | bus error writing $0 at PC $FECF48 (2 bombs), GEM starts again | the desktop, no fault |
+| Then | bus error writing $0 at PC $FECF48 (2 bombs by the vector, not seen on screen), GEM starts again (18 of 19) | the desktop, no fault |
 | GEMDRIVE's code at $F4000 | intact (4,149 non-zero bytes before and after) | intact |
 
 The bus error comes from the desktop itself. Two frames after Pexec returns, the AES asks for 35,092 bytes (the
@@ -223,6 +232,8 @@ overlap is measured. That this is what halts the 68000 is inferred.
   answering may show something else there.
 - The extra start was caught once, with its fault. Why the AES's table entry was 0 is not known, and whether it can
   happen with a real mouse was not tested.
+- One program per path was run: RAN7.TOS (42 bytes) from the desktop, NOP0.TOS (36 bytes) through the runner. That
+  other programs fail the same way is inferred from where TOS 1.00 refuses mode 6, not measured.
 - Prediction 2 (no size check) and prediction 6 (A: launches after D:) were not tested.
 - Launching from an A: window on the desktop was not run. The A: problem above is from the AUTO folder case (lead
   ruling 15) and is inferred to apply to the desktop too.

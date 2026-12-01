@@ -966,35 +966,72 @@ def runner_state(s):
     return runner_req(s, "state").get("body") or {}
 
 
-def runner_session(work, name, tos, steps):
-    """serve --cart devops booting TOS from the blank floppy with NOP0.TOS at D:\\TOOLS; U once the HELLO is in; the
-    runner's DONE_HELLO awaited (GET adv: hook_vector vbl); then steps(serve, problems, seen). Every case also needs no
-    cart error event and no bus error. -> check's value, or None when skipped"""
+def tos_case(name, tos):
+    """the SKIP line's reason when this TOS image or the cartridge image is absent, else None"""
     rom = tos100_rom() if tos == "1.00" else tos104_rom()
     if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
-        print(f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent", flush=True)
-        return None
+        return f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent"
+    return None
+
+
+def runner_card(name, tos):
+    """what every runner case needs before its boot: this TOS image, the cartridge image and NOP0.TOS, the Pterm0
+    program -> ("ok", NOP0's bytes); ("skip", the SKIP line) when an image or NOP0 is absent; ("fail", why) when NOP0
+    is not Pterm0"""
+    skip = tos_case(name, tos)
+    if skip:
+        return "skip", skip
     if not os.path.isfile(NOP0):
-        print(f"SKIP {name}: {NOP0} is absent", flush=True)
-        return None
+        return "skip", f"SKIP {name}: {NOP0} is absent"
     with open(NOP0, "rb") as f:
         nop0 = f.read()
     if nop0[28:32] != NOP0_TEXT:
-        return name, False, f"{NOP0} is not the Pterm0 program this case expects (text {nop0[28:32].hex()})"
+        return "fail", f"{NOP0} is not the Pterm0 program this case expects (text {nop0[28:32].hex()})"
+    return "ok", nop0
+
+
+def runner_boot(work, tos, nop0, env=None):
+    """serve --cart devops booting TOS from the blank floppy with NOP0.TOS at D:\\TOOLS (env: more environment for
+    serve, such as a case's own ATARI_HATARI); U once the HELLO is in; the runner's DONE_HELLO awaited (GET adv:
+    hook_vector vbl) -> (serve, None) ready for the case's steps, or (serve, why) with serve already stopped"""
     os.makedirs(work, exist_ok=True)
-    problems, seen = [], []
-    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, card={"TOOLS/NOP0.TOS": nop0})
+    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, card={"TOOLS/NOP0.TOS": nop0}, env=env)
+    why = None
     try:
         if not s.running():
-            return name, False, f"serve --cart never reached running: {s.events()[-3:]}"
-        if not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
-            return name, False, "the cartridge saw no HELLO within 30 s"
-        time.sleep(1.0)
-        code, ev = s.short("tap", U_SCANCODE)
-        if code:
-            return name, False, f"tap U: {code} {ev}"
-        if not wait_until(lambda: (runner_req(s, "adv").get("body") or {}).get("hook_vector") == "vbl", 30, step=0.5):
-            return name, False, f"no DONE_HELLO with the VBL hook within 30 s of U: {runner_req(s, 'adv')}"
+            why = f"serve --cart never reached running: {s.events()[-3:]}"
+        elif not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
+            why = "the cartridge saw no HELLO within 30 s"
+        else:
+            time.sleep(1.0)
+            code, ev = s.short("tap", U_SCANCODE)
+            if code:
+                why = f"tap U: {code} {ev}"
+            elif not wait_until(lambda: (runner_req(s, "adv").get("body") or {}).get("hook_vector") == "vbl", 30,
+                                step=0.5):
+                why = f"no DONE_HELLO with the VBL hook within 30 s of U: {runner_req(s, 'adv')}"
+    except BaseException:
+        s.stop()                          # as the callers' finally did before the boot moved here; then it goes on up
+        raise
+    if why:
+        s.stop()
+    return s, why
+
+
+def runner_session(work, name, tos, steps):
+    """runner_card, runner_boot, then steps(serve, problems, seen). Every case also needs no cart error event, no bus
+    error and serve's own exit 0. -> check's value, or None when skipped"""
+    kind, got = runner_card(name, tos)
+    if kind == "skip":
+        print(got, flush=True)
+        return None
+    if kind == "fail":
+        return name, False, got
+    s, why = runner_boot(work, tos, got)
+    if why:
+        return name, False, why
+    problems, seen = [], []
+    try:
         steps(s, problems, seen)
         s.shot("after")
         errors = s.events("cart", "error")
@@ -1243,14 +1280,6 @@ def quiet(s, seconds=4.0, limit=30.0):
     return False
 
 
-def tos_case(name, tos):
-    """the SKIP line's reason when this TOS image or the cartridge image is absent, else None"""
-    rom = tos100_rom() if tos == "1.00" else tos104_rom()
-    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
-        return f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent"
-    return None
-
-
 def test_launch_from_d_on_tos100(work, check, tos):
     """Task 7: RAN7.TOS (Pterm(7)) on the card, started twice from a D: window on the desktop, driven by the keyboard's
     mouse (floppy boot: no REMOTE.ACC). TOS 1.00 asserts a reproduced defect of DevOps v1.1.0, not a working path:
@@ -1411,33 +1440,19 @@ def test_load_after_failed_run_on_tos100(work, check, tos):
     through it as a basepage pointer: an address error writing $FFFFFFE1 (-39 + 8) at PC $F4D4E; the load is never
     answered. TOS 1.04, the control: the run exits 0, its memory comes back, and the load's basepage is the run's."""
     name = f"runload{tos.replace('.', '')}"
-    skip = tos_case(name, tos)
-    if skip:
-        print(skip, flush=True)
+    kind, got = runner_card(name, tos)
+    if kind == "skip":
+        print(got, flush=True)
         return None
-    if not os.path.isfile(NOP0):
-        print(f"SKIP {name}: {NOP0} is absent", flush=True)
-        return None
-    with open(NOP0, "rb") as f:
-        nop0 = f.read()
-    if nop0[28:32] != NOP0_TEXT:
-        return check(name, False, f"{NOP0} is not the Pterm0 program this case expects (text {nop0[28:32].hex()})")
+    if kind == "fail":
+        return check(name, False, got)
     os.makedirs(work, exist_ok=True)
     wrapper, dumps = pexec_watch(work, tos, 5, 2)
-    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, card={"TOOLS/NOP0.TOS": nop0},
-              env={"ATARI_HATARI": wrapper})
+    s, why = runner_boot(work, tos, got, env={"ATARI_HATARI": wrapper})
+    if why:
+        return check(name, False, why)
     problems, seen = [], []
     try:
-        if not s.running():
-            return check(name, False, f"serve --cart never reached running: {s.events()[-3:]}")
-        if not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
-            return check(name, False, "the cartridge saw no HELLO within 30 s")
-        time.sleep(1.0)
-        code, ev = s.short("tap", U_SCANCODE)
-        if code:
-            return check(name, False, f"tap U: {code} {ev}")
-        if not wait_until(lambda: (runner_req(s, "adv").get("body") or {}).get("hook_vector") == "vbl", 30, step=0.5):
-            return check(name, False, f"no DONE_HELLO with the VBL hook within 30 s of U: {runner_req(s, 'adv')}")
         r = runner_req(s, "run", "path=/TOOLS/NOP0.TOS")
         st = wait_idle(s) if r.get("status") == 202 else {}
         exit_code = st.get("last_exit_code")
