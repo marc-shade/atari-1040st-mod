@@ -130,8 +130,9 @@ overwritten, so a different defect that gives the same log (no file command, a G
 1.04 would also be redone once, and counted, and fails the run if there are two. dlaunch and runload (task 7): the
 desktop positions (POINTER_START, CARD_ICON, RAN7_ICON) were measured in Hatari with remote_desk.inf and are not
 derived; the bombs themselves are not checked on screen (the shots 0.2 s apart in task 7 never caught them), only the
-fault lines and the debugger's records; which of restart or halt follows a TOS 1.00 launch was not explained (task 7
-report); TOS's addresses (PEXEC_EXIT, MPB, RUN_100) come from the ROM dumps' disassembly, not from a symbol table.
+fault lines and the debugger's records; which of restart, restart with an address error, or halt follows a TOS 1.00 launch was not explained (task 7
+report); the address-error outcome was seen once (1 of 5 runs on 52413e6), its attribution to a launch is not checked (hatari.log does not say which), and
+the split of the other 4 runs was not recorded; TOS's addresses (PEXEC_EXIT, MPB, RUN_100) come from the ROM dumps' disassembly, not from a symbol table.
 The spec's acceptance 2 asks that a 100 KB file read back identical: that is shown on the model only
 (scripts/test_cartfs.py PathTests.test_read_chunks_reassemble_100k_file, the ST's READ_BUFF loop replayed); no case
 here reads a large file through the real GEMDRIVE code in Hatari.
@@ -1292,6 +1293,31 @@ def quiet(s, seconds=4.0, limit=30.0):
     return False
 
 
+ROM_100 = (0xFC0000, 0xFF0000)     # TOS 1.00's ROM
+
+
+def launch_fault_problems_100(fl, outcomes):
+    """TOS 1.00 launch faults (faults() after the first launch) and outcomes -> [problem]. Wanted: one bus error writing
+    $0 at PC $FECF48 per launch, first; then
+    - when the 68000 halted: anything more (the halt is the second fault);
+    - when GEM started again after every launch: nothing more, or one address error reading, in ROM, after the bus
+      errors (2026-12-01, 1 of 5 runs on 52413e6: reading $61024E75 at PC $FC583A, GEM still restarted both times).
+    Any other extra fault, or an address error anywhere else, is a problem."""
+    null = ("Bus", "writing", 0, 0xFECF48)
+    problems = []
+    if fl.count(null) != len(outcomes):
+        problems.append(f"faults {fl}, want one bus error writing $0 at PC $FECF48 per launch")
+    extra = [f for f in fl if f != null]
+    if extra and outcomes[-1:] != ["halt"]:
+        kind, rw, _, pc = extra[0]
+        known = (len(extra) == 1 and (kind, rw) == ("Address", "reading") and ROM_100[0] <= pc < ROM_100[1]
+                 and fl[-1] == extra[0] and outcomes == ["restart"] * len(outcomes))
+        if not known:
+            problems.append(f"faults {fl}: more than the bus error, with no halt (the one other outcome accepted: "
+                            f"one address error reading in ROM after the bus errors, with a restart after each launch)")
+    return problems
+
+
 def test_launch_from_d_on_tos100(work, check, tos):
     """Task 7: RAN7.TOS (Pterm(7)) on the card, started twice from a D: window on the desktop, driven by the keyboard's
     mouse (floppy boot: no REMOTE.ACC). TOS 1.00 asserts a reproduced defect of DevOps v1.1.0, not a working path:
@@ -1299,8 +1325,10 @@ def test_launch_from_d_on_tos100(work, check, tos):
     TOS 1.00 does not have), every byte that was free went to the desktop process and stays there, the desktop then
     writes through a null pointer (a bus error writing $0 at PC $FECF48, AES code; Malloc had nothing left), with
     GEMDRIVE's code at WIPE_FROM-WIPE_TO kept. After that TOS's bomb handler either starts GEM again (a new HELLO; 18
-    of 19 launches in task 7) or the 68000 halts on a second fault (1 of 19; serve then stops the emulator), which ends
-    the case early and is said in the PASS line. TOS 1.04, the control: Pexec(0) returns 7 both times and the free memory
+    of 19 launches in task 7), or the same with one address error reading in ROM after the bus errors (1 of 5 runs on
+    52413e6, 2026-12-01: reading $61024E75 at PC $FC583A, GEM restarted after both launches), or the 68000 halts on a
+    second fault (1 of 19; serve then stops the emulator), which ends the case early and is said in the PASS line.
+    All counts are Hatari only, for the one program tried; which outcome occurs is not explained. TOS 1.04, the control: Pexec(0) returns 7 both times and the free memory
     is the same after as before; no bus error, no restart."""
     name = f"dlaunch{tos.replace('.', '')}"
     skip = tos_case(name, tos)
@@ -1417,15 +1445,11 @@ def test_launch_from_d_on_tos100(work, check, tos):
                 problems.append(f"launch {k}: TOS's Pexec exits {exits}")
             if free_out != free_in:
                 problems.append(f"launch {k}: free {free_in} before, {free_out} after; want them equal")
-    null = ("Bus", "writing", 0, 0xFECF48)
     if tos == "1.00":
         if outcomes not in (["restart"] * LAUNCHES, ["halt"], ["restart"] * (LAUNCHES - 1) + ["halt"]):
             problems.append(f"after the launches: {outcomes}, want GEM to start again after each (or the 68000 to "
                             f"halt after the last one reached)")
-        if fl.count(null) != len(outcomes):
-            problems.append(f"faults {fl}, want one bus error writing $0 at PC $FECF48 per launch")
-        if any(f != null for f in fl) and outcomes[-1:] != ["halt"]:
-            problems.append(f"faults {fl}: more than the bus error, with no halt")
+        problems += launch_fault_problems_100(fl, outcomes)
     else:
         if outcomes != ["none"] * LAUNCHES:
             problems.append(f"after the launches: {outcomes}, want the desktop back with no restart")

@@ -174,7 +174,7 @@ asks TOS for Pexec mode 6, which TOS 1.04 introduced, and TOS 1.00 answers -32. 
 TOS 1.00 and the real DevOps ST code, for one 42-byte program launched from the desktop and one 36-byte program
 started by the runner ([report](docs/reports/2026-11-29-devops-tos100-launch.md)): each launch from a D: window
 (19 watched) never started the program and left all free memory taken, then the desktop took a bus error, after
-which GEM started again (18 of 19) or the 68000 halted (1 of 19). After a failed runner `run`, the next `load`
+which GEM started again (18 of 19), or the 68000 halted (1 of 19); one later run of 5 also took an address error in ROM before GEM started again. After a failed runner `run`, the next `load`
 halted the ST (6 of 6). **After a failed `run`, switch the ST off and on before loading any program.** None of
 this was run on the real ST, apart from the -32 a real 1040ST returned for `run`, and a launch from an A: window
 was not run either. The transport check `RCCHECK.TOS` is therefore run from the floppy.

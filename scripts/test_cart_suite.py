@@ -222,6 +222,47 @@ class AutoBoot(unittest.TestCase):
         self.assertEqual(boots, 1)
 
 
+class LaunchFaults100(unittest.TestCase):
+    """launch_fault_problems_100: the faults a TOS 1.00 launch from a D: window may leave (dlaunch100)"""
+    BUS = ("Bus", "writing", 0, 16699208)
+    RESTART2 = ["restart", "restart"]
+
+    def test_bus_error_per_launch_with_restarts_passes(self):
+        self.assertEqual(suite.launch_fault_problems_100([self.BUS, self.BUS], self.RESTART2), [])
+
+    def test_bus_error_then_halt_with_more_faults_passes(self):
+        self.assertEqual(suite.launch_fault_problems_100([self.BUS, ("Address", "reading", 1, 0xFC4D96)], ["halt"]), [])
+
+    def test_address_error_after_the_bus_errors_then_restarts_passes(self):
+        """2026-12-01 failing run on 52413e6 (1 of 5): bus error twice, an address error reading $61024E75 at PC
+        $FC583A in ROM, and GEM started again after both launches"""
+        fl = [self.BUS, self.BUS, ("Address", "reading", 1627541109, 16537658)]
+        self.assertEqual(suite.launch_fault_problems_100(fl, self.RESTART2), [])
+
+    def test_address_error_before_a_bus_error_fails(self):
+        fl = [self.BUS, ("Address", "reading", 1627541109, 16537658), self.BUS]
+        self.assertTrue(suite.launch_fault_problems_100(fl, self.RESTART2))
+
+    def test_address_error_outside_rom_fails(self):
+        fl = [self.BUS, self.BUS, ("Address", "reading", 1627541109, 0x1000)]
+        self.assertTrue(suite.launch_fault_problems_100(fl, self.RESTART2))
+
+    def test_address_error_writing_fails(self):
+        fl = [self.BUS, self.BUS, ("Address", "writing", 1627541109, 16537658)]
+        self.assertTrue(suite.launch_fault_problems_100(fl, self.RESTART2))
+
+    def test_two_address_errors_fail(self):
+        a = ("Address", "reading", 1627541109, 16537658)
+        self.assertTrue(suite.launch_fault_problems_100([self.BUS, self.BUS, a, a], self.RESTART2))
+
+    def test_another_bus_error_fails(self):
+        fl = [self.BUS, self.BUS, ("Bus", "writing", 0x1FFC0A4A, 0xFC4D96)]
+        self.assertTrue(suite.launch_fault_problems_100(fl, self.RESTART2))
+
+    def test_missing_bus_error_fails(self):
+        self.assertTrue(suite.launch_fault_problems_100([self.BUS], self.RESTART2))
+
+
 def run_folder(files):
     """a fake serve whose run folder holds files {name: text}"""
     d = tempfile.mkdtemp(prefix="t7run")

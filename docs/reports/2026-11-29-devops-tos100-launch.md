@@ -69,7 +69,7 @@ The program is RAN7.TOS: `Pterm(7)` and nothing else.
 | What TOS saw underneath | mode 5 gives basepage $EBCE, then mode 6 gives -32 | mode 5 gives basepage $F096, the program runs |
 | Free memory before / after | 955,454 / **0** bytes | 954,232 / 954,232 bytes |
 | Who holds it afterwards | the desktop process ($A20E): blocks $EBCE (955,442 bytes) and $EBC2 (12) | nobody, it came back |
-| Then | bus error writing $0 at PC $FECF48 (2 bombs by the vector, not seen on screen), GEM starts again (18 of 19) | the desktop, no fault |
+| Then | bus error writing $0 at PC $FECF48 (2 bombs by the vector, not seen on screen), GEM starts again (18 of 19, plus 1 run of 5 on 52413e6 with an address error first, below) | the desktop, no fault |
 | GEMDRIVE's code at $F4000 | intact (4,149 non-zero bytes before and after) | intact |
 
 The bus error comes from the desktop itself. Two frames after Pexec returns, the AES asks for 35,092 bytes (the
@@ -83,7 +83,14 @@ What followed the bus error, over all TOS 1.00 desktop launches watched (19):
 - **1:** the GEMDOS call the bomb handler makes ended in two address errors at its return instruction ($FC4D96),
   then a bus error writing $1FFC0A4A, and the 68000 halted. In Hatari that looks like a frozen screen.
 
-Which of the two happens was not explained.
+- **Third outcome (2026-12-01, Hatari only, same program):** on tree 52413e6 the `dlaunch100` case ran 5 times: 4 PASS,
+  1 FAIL. The failing run logged the two bus errors writing $0 at PC $FECF48, then an address error reading $61024E75
+  at PC $FC583A (in ROM), and GEM started again after both launches (logs in `/data/tmp/t7g-main/dlaunch100/`). The
+  case now accepts it: one address error, reading, in ROM, after the bus errors, with a restart after each launch.
+  The count is 1 of 5 runs (2 launches in that run), kept apart from the 19 launches above; the other 4 runs' outcome
+  split (restart or halt) was not recorded here.
+
+Which of the outcomes happens was not explained.
 
 Screens, TOS 1.00 (all under `/data/retro/build/sidecart-emu/task7/evidence/step1/plain-100-a/`):
 
