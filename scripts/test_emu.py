@@ -362,8 +362,9 @@ class CartAnswerTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="emu-cart-")
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def serve(self, latency_ms=0, mute=None):
+    def serve(self, latency_ms=0, mute=None, mute_count=None):
         args = ["--cart", "devops", "--cart-latency", str(latency_ms)] + (["--cart-mute", str(mute)] if mute else [])
+        args += ["--cart-mute-count", str(mute_count)] if mute_count else []
         o = emu.parse_serve(args)
         o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", card=os.path.join(self.tmp, "card"),
                  cart_rom=synthetic(), font=FONT)
@@ -458,6 +459,24 @@ class CartAnswerTest(unittest.TestCase):
         self.assertEqual(len(got), 1)
         self.assertEqual(got[0][1][-1], "w l $fa2804 $f6f6f6f6")
         self.assertEqual(s.cart_info()["commands"], 2)
+
+    def test_a_mute_count_silences_the_retries_too(self):
+        """--cart-mute 1 --cart-mute-count 3: the command and its next two retries go unanswered (each retry is a frame
+        of its own, not a repeat, as above), the fourth frame is answered; the log marks all four"""
+        s = self.serve(mute=1, mute_count=3)
+        self.assertEqual(s.cart_info()["muted"], [1, 2, 3])
+        h = hello(token=0xF6F6F6F6)
+        self.give(s, h, h, h)
+        s.flush(time.monotonic() + 0.1)
+        self.assertEqual(self.answers(), [])
+        self.give(s, h)
+        s.flush(time.monotonic() + 0.1)
+        got = self.answers()
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0][1][-1], "w l $fa2804 $f6f6f6f6")
+        log = [json.loads(l) for l in open(os.path.join(self.tmp, "cart.log"))]
+        self.assertEqual([(e["n"], e["muted"], e["dup"]) for e in log],
+                         [(1, True, False), (2, True, False), (3, True, False), (4, False, False)])
 
     def test_cart_img_follows_every_write(self):
         """Hatari reloads cart.img on a cold reset (observed): the file holds what the RP holds"""
@@ -765,10 +784,17 @@ class ArgsTest(unittest.TestCase):
         self.assertEqual((r["cart"], r["boot"], r["mem"], r["cart_latency"], r["cart_mute"]), ("devops", "floppy", 1, 0, []))
         r = emu.parse_serve(["--cart", "devops", "--boot", "floppy", "--cart-latency", "150", "--cart-mute", "3"])
         self.assertEqual((r["boot"], r["cart_latency"], r["cart_mute"]), ("floppy", 150, [3]))
+        r = emu.parse_serve(["--cart", "devops", "--cart-mute", "3", "--cart-mute-count", "4"])
+        self.assertEqual(r["cart_mute"], [3, 4, 5, 6])
+        r = emu.parse_serve(["--cart", "devops", "--cart-mute", "7", "--cart-mute-count", "1000"])
+        self.assertEqual(r["cart_mute"], list(range(7, 1007)))
         self.assertIsNone(emu.parse_serve([])["cart"])
         for args in (("--cart", "booster"), ("--cart-latency", "10"), ("--cart-mute", "1"),
                      ("--cart", "devops", "--cart-latency", "-1"), ("--cart", "devops", "--cart-latency", "10001"),
-                     ("--cart", "devops", "--cart-mute", "0")):
+                     ("--cart", "devops", "--cart-mute", "0"), ("--cart-mute-count", "2"),
+                     ("--cart", "devops", "--cart-mute-count", "2"),
+                     ("--cart", "devops", "--cart-mute", "1", "--cart-mute-count", "0"),
+                     ("--cart", "devops", "--cart-mute", "1", "--cart-mute-count", "1001")):
             with self.assertRaises(emu.EmuError, msg=args) as cm:
                 emu.parse_serve(list(args))
             self.assertEqual(cm.exception.code, 4, args)

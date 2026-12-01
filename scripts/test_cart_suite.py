@@ -201,5 +201,69 @@ class AutoBoot(unittest.TestCase):
         self.assertEqual(boots, 1)
 
 
+def run_folder(files):
+    """a fake serve whose run folder holds files {name: text}"""
+    d = tempfile.mkdtemp(prefix="t7run")
+    for n, text in files.items():
+        with open(os.path.join(d, n), "w", encoding="latin-1") as f:
+            f.write(text)
+    return type("S", (), {"run": d})()
+
+
+def e_line(v):
+    """the debugger's answer to e, as hatari.out holds it"""
+    return f"= %{v:b} (bin), #{v} (dec), ${v:x} (hex)\n"
+
+
+class Task7Helpers(unittest.TestCase):
+    """pexec_watch's records, GEMDOS's memory lists, the fault lines and the mouse keys (task 7)"""
+
+    def test_watch_marks_reads_the_three_records_in_order(self):
+        out = "".join(["> e $7B000001\n", e_line(0x7B000001), "> e pc\n", e_line(0xFE3616), e_line(1158),
+                       e_line(0x7A000000), e_line(0x00060000 | 0x1234), e_line(0xFFFFFFE0), e_line(1158),
+                       "  value at ($4d1c).l = $50000\n",
+                       e_line(0x7C000001), e_line(0xFFFFFFE0), e_line(1158)])
+        marks = suite.watch_marks(run_folder({"hatari.out": out}))
+        self.assertEqual(marks, [("in", 1, 0xFE3616, 1158), ("exit", 6, -32, 1158), ("out", 1, -32, 1158)])
+
+    def test_watch_marks_of_a_missing_file_is_empty(self):
+        self.assertEqual(suite.watch_marks(run_folder({})), [])
+
+    def test_gemdos_memory_walks_both_lists(self):
+        ram = bytearray(0x100000)
+        put = lambda a, v: ram.__setitem__(slice(a, a + 4), v.to_bytes(4, "big"))
+        mpb = suite.MPB["1.00"]
+        put(mpb, 0x5000)                     # mp_mfl -> one free MD
+        put(0x5000 + 4, 0xEBC2), put(0x5000 + 8, 955454)
+        put(mpb + 4, 0x5100)                 # mp_mal -> two MDs
+        put(0x5100, 0x5200), put(0x5100 + 4, 0xA20E), put(0x5100 + 8, 256), put(0x5100 + 12, 0xA102)
+        put(0x5200 + 4, 0xA202), put(0x5200 + 8, 12), put(0x5200 + 12, 0xA102)
+        free, alloc = suite.gemdos_memory(bytes(ram), "1.00")
+        self.assertEqual(free, [(0xEBC2, 955454)])
+        self.assertEqual(alloc, [(0xA20E, 256, 0xA102), (0xA202, 12, 0xA102)])
+
+    def test_faults_reads_bus_and_address_errors(self):
+        log = ("INFO : Inserted disk\n"
+               "WARN : Bus Error writing at address $0, PC=$fecf48 addr_e3=fecf48 op_e3=1ac6\n"
+               "WARN : Address Error writing at address $ffffffe1, PC=$f4d4e addr_e3=f4d4e op_e3=2947\n")
+        self.assertEqual(suite.faults(run_folder({"hatari.log": log})),
+                         [("Bus", "writing", 0, 0xFECF48), ("Address", "writing", 0xFFFFFFE1, 0xF4D4E)])
+
+    def test_mouse_groups_moves_by_eights_then_ones_and_double_clicks(self):
+        g = suite.mouse_groups(("move", -17, 0), "dclick")
+        left = [["hatari-event keydown 0x38", "hatari-event keypress 0x4b", "hatari-event keyup 0x38"]] * 2
+        fine = [["hatari-event keydown 0x38", "hatari-event keydown 0x2a", "hatari-event keypress 0x4b",
+                 "hatari-event keyup 0x2a", "hatari-event keyup 0x38"]]
+        click = [["hatari-event keydown 0x38", "hatari-event keydown 0x52"], ["hatari-event keyup 0x52"],
+                 ["hatari-event keydown 0x52"], ["hatari-event keyup 0x52", "hatari-event keyup 0x38"]]
+        self.assertEqual(g, left + fine + click)
+
+    def test_ran7_is_a_42_byte_program_that_exits_7(self):
+        self.assertEqual(len(suite.RAN7), 42)
+        self.assertEqual(suite.RAN7[:2], b"\x60\x1a")
+        self.assertEqual(int.from_bytes(suite.RAN7[2:6], "big"), len(suite.RAN7_TEXT))
+        self.assertEqual(suite.RAN7[28:38], suite.RAN7_TEXT)
+
+
 if __name__ == "__main__":
     unittest.main()

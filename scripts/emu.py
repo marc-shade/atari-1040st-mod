@@ -40,6 +40,9 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
     --cart-latency MS     0..10000: each answer is sent this long after its command (default 0); the ST is released
                           at once and runs its wait loop meanwhile, as with a slow RP
     --cart-mute N         the Nth command (counted from 1) gets no answer, so the ST's timeout path runs
+    --cart-mute-count K   with --cart-mute: K commands from the Nth on get no answer (1 to 1000, default 1); each
+                          retry the ST makes of a command it got no answer to counts as a command, so K counts
+                          frames, and a run stopped before K is used up stays silent from the Nth to its end
   Events: {"ev":"emu","state":"starting",...} once; {"ev":"emu","state":"running","pid","tos","rom","rom_crc",
   "monitor","mem","boot","a","b","copy","a_copy","b_copy","run","frames",...,"kept"?} once the first picture is
   decoded (a_copy / b_copy: true a writable working copy, false write-protected, null empty; kept: where earlier
@@ -49,7 +52,7 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
   most every 2 s;
   {"ev":"emu","state":"stopped","reason","code"} last (code: Hatari's exit status); {"ev":"error","error"}.
   With --cart the running and status events (and the status verb) carry "cart": {"app","version","mode":
-  "setup"|"gemdrive"|"runner","card","latency_ms","muted":[N],"commands","not_emulated":[...],"api":
+  "setup"|"gemdrive"|"runner","card","latency_ms","muted":[N,...],"commands","not_emulated":[...],"api":
   "127.0.0.1:<port>"}, and a register dump the link cannot pair is reported as {"ev":"cart","state":"error","error"}
   while serve goes on. "api" is the cartridge's HTTP interface (cartapi.py, P 7) on a free loopback port, so the
   workers that drive the real cartridge drive this one with SIDECART_HOST=127.0.0.1:<port>; it closes with serve.
@@ -152,6 +155,7 @@ MAX_PAIRS = 1024
 CARTS = ("devops",)             # the cartridge apps emulated
 CART_IMG, CART_BP, CART_LOG = "cart.img", "cart-bp.ini", "cart.log"
 CART_LATENCY_MAX_MS = 10000
+CART_MUTE_COUNT_MAX = 1000
 ANSWERS_KEPT = 64               # answer files older than this many answers are removed (long since read by Hatari)
 CART_LOG_MAX = 4 * 1024 * 1024  # cart.log is rotated to cart.log.1 at 4 MB: at most about 8 MB of command log a run
 
@@ -783,16 +787,19 @@ def _style(o, default):
 
 SERVE_SPEC = {"--image": "str", "--image-b": "str", "--tos": "str", "--monitor": "str", "--mem": "int", "--boot": "str",
               "--copy": "flag", "--fps": "int", "--tools": "str", "--cols": "int", "--rows": "int", "--style": "str",
-              "--cart": "str", "--cart-latency": "int", "--cart-mute": "int"}
+              "--cart": "str", "--cart-latency": "int", "--cart-mute": "int",
+              "--cart-mute-count": "int"}
 
 
 def _parse_cart(o, r):
-    """--cart APP [--cart-latency MS] [--cart-mute N] into r (cart, cart_latency, cart_mute), the boot made A:"""
+    """--cart APP [--cart-latency MS] [--cart-mute N [--cart-mute-count K]] into r (cart, cart_latency, cart_mute: the
+    numbers of the commands that get no answer), the boot made A:"""
     cart = o.get("--cart")
     r["cart"], r["cart_latency"], r["cart_mute"] = cart, 0, []
     if cart is None:
-        if "--cart-latency" in o or "--cart-mute" in o:
-            raise EmuError(BAD_ARGS, "--cart-latency and --cart-mute act on an emulated cartridge: give --cart devops")
+        if "--cart-latency" in o or "--cart-mute" in o or "--cart-mute-count" in o:
+            raise EmuError(BAD_ARGS, "--cart-latency, --cart-mute and --cart-mute-count act on an emulated cartridge: "
+                                     "give --cart devops")
         return
     if cart not in CARTS:
         raise EmuError(BAD_ARGS, f"--cart takes {', '.join(CARTS)} (the cartridge app emulated), not {cart!r}")
@@ -808,7 +815,11 @@ def _parse_cart(o, r):
     if "--cart-mute" in o:
         if o["--cart-mute"] < 1:
             raise EmuError(BAD_ARGS, f"--cart-mute counts commands from 1, not {o['--cart-mute']}")
-        r["cart_mute"] = [o["--cart-mute"]]
+        count = _bounded(o, "--cart-mute-count", 1, CART_MUTE_COUNT_MAX, 1)
+        r["cart_mute"] = list(range(o["--cart-mute"], o["--cart-mute"] + count))
+    elif "--cart-mute-count" in o:
+        raise EmuError(BAD_ARGS, "--cart-mute-count says how many commands from --cart-mute's on get no answer: give "
+                                 "--cart-mute N with it")
 
 
 def parse_serve(args):

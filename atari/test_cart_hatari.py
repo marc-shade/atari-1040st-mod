@@ -16,6 +16,8 @@ Cases (default: all):
   runner100, runner104 test_runner_load_exec under TOS 1.00 or 1.04
   run100, run104       test_runner_run_on_tos100_reports_minus_32 under TOS 1.00 or 1.04
   workers100, workers104 test_workers_drive_emulated_runner under TOS 1.00 or 1.04
+  dlaunch100, dlaunch104 test_launch_from_d_on_tos100 under TOS 1.00 (a reproduced defect) or 1.04 (the control)
+  runload100, runload104 test_load_after_failed_run_on_tos100 under TOS 1.00 (a reproduced defect) or 1.04
 test_setup_then_g_reaches_desktop:
   A plain floppy boot (no cartridge) is shot first. Then serve --cart devops --boot floppy: the running event says
   cart.mode "setup"; once the cartridge has seen its first command (the ST's HELLO) the screen is shot: not blank, at
@@ -68,6 +70,25 @@ test_runner_load_exec and test_runner_run_on_tos100_reports_minus_32 (runner_ses
   /TOOLS/NOP0.TOS and last_exit_code -32 under TOS 1.00 (GEMDRIVE turns the runner's Pexec(0) into a mode 6, which TOS
   1.00 does not have, P 4.7; the real ST measured -32 on 2026-11-23) and 0 under TOS 1.04, GEMDRIVE's PEXEC frame
   carrying mode 0, runner frames DONE_HELLO and DONE_EXECUTE. No cart error event and no bus error in any.
+test_launch_from_d_on_tos100 (task 7): A:\\DESKTOP.INF is atari/remote_desk.inf (drive D: as the icon CARD), the
+  card holds RAN7.TOS (made here: Pterm(7)); after G the desktop is driven by the keyboard's mouse (Alternate + arrows,
+  Alternate + Insert; serve's keys op): CARD double-clicked (a D: window: an Fsfirst on D: must follow), RAN7.TOS
+  double-clicked, twice. Hatari debugger files (pexec_watch) record each Pexec(0) at the trap and on its return with
+  all of RAM, and every Pexec's mode and result at TOS's common exit; GEMDOS's memory lists are read from the dumps
+  (MPB). TOS 1.00: each launch's Pexec(0) returns -32 after TOS's exits "mode 5, a basepage" and "mode 6, -32", the
+  free memory goes from about 955,000 bytes to 0 with every byte of it owned by the desktop process that called
+  Pexec, GEMDRIVE's code is still there, then one bus error writing $0 at PC $FECF48 per launch and either a new
+  HELLO (GEM started again) or a halt of the 68000 (serve stops Hatari), which ends the case. TOS 1.04: 7 twice, the
+  free memory the same before and after, no fault, no restart. A bus error reading $FFFF8610 at PC $FC9558 before the
+  first launch (BOOT_FAULT_104: 2 of 9 such TOS 1.04 boots in task 7, TOS then starts again) is counted as a boot
+  fault (BOOTFAULT line), not a failure. Keys are sent only once the cartridge traffic has been quiet for 4 s (quiet):
+  sent sooner after a desktop appeared they were followed three times by one more TOS 1.00 start with no fault logged.
+test_load_after_failed_run_on_tos100 (lead ruling 26): runner_session's boot with pexec_watch on Pexec mode 5 (the
+  calls GEMDRIVE's loader makes); run then load of D:\\TOOLS\\NOP0.TOS. TOS 1.00: the run ends -32 (TOS's exit "mode 6,
+  -32"), its Pexec(5) TPA is still allocated with no free memory at the load's Pexec(5), which returns -39, then an
+  address error writing $FFFFFFE1 (-39 + 8) at PC $F4D4E (GEMDRIVE stores through Pexec's result as a basepage) and the
+  load is never answered (the 68000 then halts: serve stops Hatari). TOS 1.04: the run ends 0, the load gets the run's
+  basepage again and answers 200 with it, the free memory at both Pexec(5)s is the same.
 dlist104 and rccheck104 (lead ruling 16): the fastload bit on the floppy copies keeps TOS 1.04 from clearing
   GEMDRIVE (see the wipe cases); each PASS line says so, and a pass there does not show that a program without the
   bit (RCCHECK.TOS and DLIST.TOS as built have flags 0) works.
@@ -104,7 +125,11 @@ A:\\AUTO they cannot get there on this firmware (wipe cases); a start from the d
 fault was measured in Hatari only (not run on a real ST); the $FC60E0 landing of it was not caught under a watch, so
 that it is the same mechanism as the $FC9378 one is inferred; the recognition does not check which cell was
 overwritten, so a different defect that gives the same log (no file command, a GEMDRIVE LOCK, no cart error) on TOS
-1.04 would also be redone once, and counted, and fails the run if there are two.
+1.04 would also be redone once, and counted, and fails the run if there are two. dlaunch and runload (task 7): the
+desktop positions (POINTER_START, CARD_ICON, RAN7_ICON) were measured in Hatari with remote_desk.inf and are not
+derived; the bombs themselves are not checked on screen (the shots 0.2 s apart in task 7 never caught them), only the
+fault lines and the debugger's records; which of restart or halt follows a TOS 1.00 launch was not explained (task 7
+report); TOS's addresses (PEXEC_EXIT, MPB, RUN_100) come from the ROM dumps' disassembly, not from a symbol table.
 """
 import contextlib
 import json
@@ -831,6 +856,12 @@ def wipe_watch(work):
                      f"b pc = ($8) :trace :once :file {d}/bus.ini\n",
         "bus.ini": f'savebin {out["bus"]} "a7" 14\n',
     }
+    return hatari_wrapper(d, files, out), out
+
+
+def hatari_wrapper(d, files, out):
+    """writes the debugger files {name: text} into d and a Hatari wrapper for ATARI_HATARI that removes the files savebin
+    writes (out's paths), so a retried boot never reads an earlier one's, then runs hatari with --parse d/start.ini"""
     for n, text in files.items():
         with open(os.path.join(d, n), "w") as f:
             f.write(text)
@@ -844,7 +875,7 @@ def wipe_watch(work):
                 f"os.execv({shutil.which('hatari')!r}, ['hatari', '--parse', {os.path.join(d, 'start.ini')!r}, "
                 "*sys.argv[1:]])\n")
     os.chmod(wrapper, 0o755)
-    return wrapper, out
+    return wrapper
 
 
 def test_gemdrive_wiped_by_auto_load(work, check, tos, fastload=False):
@@ -1070,6 +1101,409 @@ def test_runner_run_on_tos100_reports_minus_32(work, check, tos):
 
 test_runner_run_on_tos100_reports_minus_32.__test__ = False
 
+# Task 7: what GEMDOS does when a program on D: is started. Addresses read from Marc's ROM dumps with
+# m68k-linux-gnu-objdump (task 7 report): Pexec's common exit (unlk a6: the mode is the word at 8(a6), the result in
+# d0) and the memory parameter block Malloc's first fit walks (mp_mfl, mp_mal; MD = {link, start, length, owner}).
+PEXEC_EXIT = {"1.00": 0xFC8316, "1.04": 0xFC8696}
+MPB = {"1.00": 0x56EC, "1.04": 0x5328}
+RUN_100 = 0x602C                  # TOS 1.00's current process (run)
+RAN7_TEXT = bytes.fromhex("3f3c00073f3c004c4e41")           # move.w #7,-(sp); move.w #$4C,-(sp); trap #1: Pterm(7)
+RAN7 = bytes.fromhex("601a0000000a" + "00" * 22) + RAN7_TEXT + bytes(4)    # PRG header (text 10 bytes), no fixups
+RAN7_EXIT = 7
+LAUNCHES = 2
+POINTER_START = (160, 100)        # where GEM puts the pointer when the desktop starts (low resolution)
+CARD_ICON = (48, 124)             # remote_desk.inf's D: icon ("#M 00 02 00 FF D CARD"), measured on both TOS
+RAN7_ICON = (48, 60)              # RAN7.TOS's icon in the D: window (remote_desk.inf's first #W slot), measured
+ALT, SHIFT, INSERT = 0x38, 0x2A, 0x52
+ARROWS = {"left": 0x4B, "right": 0x4D, "up": 0x48, "down": 0x50}
+FAULT_LINE = re.compile(r"(Bus|Address) Error (reading|writing) at address \$([0-9a-f]+), PC=\$([0-9a-f]+)", re.I)
+EINVFN, ENSMEM = -32, -39
+# Seen in 2 of 9 TOS 1.04 floppy boots to the desktop with remote_desk.inf in task 7, right after G while GEM starts
+# (Hatari also logs FDC DMA pushes to $3F86x6, outside RAM); TOS then starts again and the second boot is normal. Not
+# traced. Counted as a boot fault (BOOTFAULT line) when it comes before the first launch.
+BOOT_FAULT_104 = ("Bus", "reading", 0xFFFF8610, 0xFC9558)
+HEX_VALUE = re.compile(r"\$([0-9a-f]+) \(hex\)")       # the debugger's e output: "= ... $1f (hex)"
+
+
+def pexec_watch(work, tos, mode, calls):
+    """Hatari debugger files chained as wipe_watch's are: the first calls GEMDOS Pexec calls of this mode
+    (GemdosOpcode $4B, OsCallParam mode) are recorded at the trap #1 (marker $7B00000n, pc, VBL; all 1 MB of RAM in
+    inN.bin) and at the instruction after it, back in the caller (marker $7C00000n, d0, VBL; RAM in outN.bin); TOS's
+    Pexec exit (PEXEC_EXIT) records every Pexec's mode and result (marker $7A000000, the long at 8(a6), d0, VBL). The
+    values go to hatari.out with the debugger's e command (echo aborts Hatari 2.6.1). At most 3 of these breakpoints
+    exist at once: with the 24 serve sets, Hatari 2.6.1 aborted (4 runs) or crashed (1) each time a debugger file
+    added a 32nd breakpoint (task 7).
+    -> (wrapper for ATARI_HATARI, {name: path savebin writes})"""
+    d = os.path.join(work, "watch")
+    os.makedirs(d, exist_ok=True)
+    out = {f"{k}{n}": os.path.join(d, f"{k}{n}.bin") for n in range(1, calls + 1) for k in ("in", "out")}
+    arm = lambda n: f"b GemdosOpcode = $4B && OsCallParam = {mode} :trace :once :file {d}/in{n}.ini\n"
+    files = {"start.ini": arm(1) + f"b pc = ${PEXEC_EXIT[tos]:x} :trace :file {d}/exit.ini\n",
+             "exit.ini": "e $7A000000\ne (a6+8)\ne d0\ne VBL\n"}
+    for n in range(1, calls + 1):
+        files[f"in{n}.ini"] = (f"e $7B00000{n}\ne pc\ne VBL\nsavebin {out[f'in{n}']} $0 $100000\n"
+                               f'b pc = "pc+2" :trace :once :file {d}/out{n}.ini\n')
+        files[f"out{n}.ini"] = (f"e $7C00000{n}\ne d0\ne VBL\nsavebin {out[f'out{n}']} $0 $100000\n"
+                                + (arm(n + 1) if n < calls else ""))
+    return hatari_wrapper(d, files, out), out
+
+
+def signed(v):
+    return v - (1 << 32) if v & 0x80000000 else v
+
+
+def watch_marks(s):
+    """pexec_watch's records in hatari.out, in order: ("exit", mode, d0, VBL), ("in", n, pc, VBL), ("out", n, d0, VBL)"""
+    try:
+        with open(os.path.join(s.run, "hatari.out"), "rb") as f:
+            text = f.read().decode("latin-1").splitlines()
+    except FileNotFoundError:
+        return []
+    vals = [int(m.group(1), 16) for line in text if line.startswith("= ") and (m := HEX_VALUE.search(line))]
+    marks = []
+    for i, v in enumerate(vals):
+        if v == 0x7A000000 and i + 3 < len(vals):
+            marks.append(("exit", vals[i + 1] >> 16, signed(vals[i + 2]), vals[i + 3]))
+        elif v >> 4 in (0x7B00000, 0x7C00000) and 0 < v & 0xF and i + 2 < len(vals):
+            marks.append(("in" if v >> 24 == 0x7B else "out", v & 0xF, signed(vals[i + 1]) if v >> 24 == 0x7C
+                          else vals[i + 1], vals[i + 2]))
+    return marks
+
+
+def gemdos_memory(ram, tos):
+    """GEMDOS's memory lists in a RAM dump -> (free [(start, length)], allocated [(start, length, owner)])"""
+    L = lambda a: int.from_bytes(ram[a:a + 4], "big") if 0 <= a <= len(ram) - 4 else 0
+    lists = []
+    for off in (0, 4):
+        mds, a = [], L(MPB[tos] + off)
+        while a and len(mds) < 200:
+            mds.append((L(a + 4), L(a + 8), L(a + 12)))
+            a = L(a)
+        lists.append(mds)
+    return [(a, n) for a, n, _ in lists[0]], lists[1]
+
+
+def faults(s):
+    """hatari.log's bus and address errors -> [(kind, "reading"|"writing", address, PC)]"""
+    try:
+        with open(os.path.join(s.run, "hatari.log"), "rb") as f:
+            text = f.read().decode("latin-1")
+    except FileNotFoundError:
+        return []
+    return [(m.group(1), m.group(2), int(m.group(3), 16), int(m.group(4), 16)) for m in FAULT_LINE.finditer(text)]
+
+
+def mouse_groups(*actions):
+    """key groups for serve's keys op that drive GEM's pointer with the keyboard (Alternate + arrow moves it 8 pixels,
+    Alternate + Shift + arrow 1, Alternate + Insert is the left button): ("move", dx, dy) or "dclick" """
+    ev = lambda kind, sc: f"hatari-event key{kind} 0x{sc:02x}"
+    groups = []
+    for a in actions:
+        if a == "dclick":
+            groups += [[ev("down", ALT), ev("down", INSERT)], [ev("up", INSERT)], [ev("down", INSERT)],
+                       [ev("up", INSERT), ev("up", ALT)]]
+            continue
+        _, dx, dy = a
+        for delta, (minus, plus) in ((dx, ("left", "right")), (dy, ("up", "down"))):
+            key = ARROWS[minus if delta < 0 else plus]
+            big, small = divmod(abs(delta), 8)
+            groups += [[ev("down", ALT), ev("press", key), ev("up", ALT)]] * big
+            groups += [[ev("down", ALT), ev("down", SHIFT), ev("press", key), ev("up", SHIFT), ev("up", ALT)]] * small
+    return groups
+
+
+def desk(s, *actions):
+    """sends mouse_groups(actions) through serve's keys op (emu.send_keys, run with this serve's environment)"""
+    groups = mouse_groups(*actions)
+    r = subprocess.run([sys.executable, "-I", "-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import emu; "
+                        "print(emu.send_keys(json.loads(sys.argv[2])))", SCRIPTS, json.dumps(groups)],
+                       env=s.env, capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(f"keys {actions}: {r.returncode} {r.stdout} {r.stderr[-400:]}")
+
+
+def move(a, b):
+    return ("move", b[0] - a[0], b[1] - a[1])
+
+
+def count(s, cmd):
+    return sum(1 for e in cart_log(s) if e["cmd"] == cmd and not e["dup"])
+
+
+def quiet(s, seconds=4.0, limit=30.0):
+    """waits until cart.log has not grown for seconds (the ST has stopped talking to the cartridge) -> bool"""
+    last, since, t0 = None, time.monotonic(), time.monotonic()
+    while time.monotonic() - t0 < limit:
+        n = len(cart_log(s))
+        if n != last:
+            last, since = n, time.monotonic()
+        elif time.monotonic() - since >= seconds:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def tos_case(name, tos):
+    """the SKIP line's reason when this TOS image or the cartridge image is absent, else None"""
+    rom = tos100_rom() if tos == "1.00" else tos104_rom()
+    if rom_crc(rom) != (TOS100_CRC if tos == "1.00" else TOS104_CRC) or not os.path.isfile(cart_rom()):
+        return f"SKIP {name}: TOS {tos} image or cartridge image {cart_rom()} absent"
+    return None
+
+
+def test_launch_from_d_on_tos100(work, check, tos):
+    """Task 7: RAN7.TOS (Pterm(7)) on the card, started twice from a D: window on the desktop, driven by the keyboard's
+    mouse (floppy boot: no REMOTE.ACC). TOS 1.00 asserts a reproduced defect of DevOps v1.1.0, not a working path:
+    each launch's Pexec(0) returns -32 (GEMDRIVE's loader got a basepage from Pexec(5), then handed TOS a mode 6, which
+    TOS 1.00 does not have), every byte that was free went to the desktop process and stays there, the desktop then
+    writes through a null pointer (a bus error writing $0 at PC $FECF48, AES code; Malloc had nothing left), with
+    GEMDRIVE's code at WIPE_FROM-WIPE_TO kept. After that TOS's bomb handler either starts GEM again (a new HELLO; 18
+    of 19 launches in task 7) or the 68000 halts on a second fault (1 of 19; serve then stops the emulator), which ends
+    the case early and is said in the PASS line. TOS 1.04, the control: Pexec(0) returns 7 both times and the free memory
+    is the same after as before; no bus error, no restart."""
+    name = f"dlaunch{tos.replace('.', '')}"
+    skip = tos_case(name, tos)
+    if skip:
+        print(skip, flush=True)
+        return None
+    os.makedirs(work, exist_ok=True)
+    wrapper, dumps = pexec_watch(work, tos, 0, LAUNCHES)
+    img = floppy(work, [(os.path.join(HERE, "remote_desk.inf"), "/", "DESKTOP.INF")])
+    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, "--image", img,
+              card={"RAN7.TOS": RAN7}, env={"ATARI_HATARI": wrapper})
+    problems, seen, outcomes = [], [], []
+    try:
+        if not s.running():
+            return check(name, False, f"serve --cart never reached running: {s.events()[-3:]}")
+        if not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
+            return check(name, False, "the cartridge saw no HELLO within 30 s")
+        time.sleep(1.0)
+        code, ev = s.short("tap", G_SCANCODE)
+        if code:
+            return check(name, False, f"tap G: {code} {ev}")
+        if not settled_desktop(s, "desktop"):
+            return check(name, False, f"no desktop within 60 s of G; logs in {s.work}")
+        # GEM's start-up traffic over first: a TOS 1.04 boot that faulted (BOOT_FAULT_104) starts again about then
+        quiet(s)
+        if not settled_desktop(s, "desktop"):
+            return check(name, False, f"no settled desktop after G's start-up traffic; logs in {s.work}")
+        booted = faults(s)
+        at = POINTER_START
+        for k in range(1, LAUNCHES + 1):
+            if at == POINTER_START:
+                listed, boots = count(s, "0x044e"), hellos(s)
+                desk(s, move(at, CARD_ICON), "dclick")
+                if not wait_until(lambda: count(s, "0x044e") > listed, 20, step=0.5):
+                    again = "; a new HELLO came instead, no fault logged" if hellos(s) > boots else ""
+                    return check(name, False, f"launch {k}: no Fsfirst on D: after the double-click on CARD{again}; "
+                                              f"outcomes so far {outcomes}; logs in {s.work}")
+                settled_desktop(s, f"window-{k}")
+                desk(s, move(CARD_ICON, RAN7_ICON))
+                at = RAN7_ICON
+            s.shot(f"pre-launch-{k}")
+            boots = hellos(s)
+            desk(s, "dclick")
+            if not wait_until(lambda: any(m[:2] == ("out", k) for m in watch_marks(s)), 30, step=0.5):
+                return check(name, False, f"launch {k}: no Pexec(0) came back within 30 s of the double-click "
+                                          f"({watch_marks(s)[-4:]}); logs in {s.work}")
+            wait_until(lambda: hellos(s) > boots or s.events("emu", "stopped"), 20, step=0.5)
+            if hellos(s) > boots:
+                outcomes.append("restart")
+                # GEM started again: the pointer is back in the middle, the window closed. Keys sent about 4 s after
+                # the new HELLO were twice followed by one more start with no fault logged (task 7), so the
+                # cartridge traffic has to be over first.
+                quiet(s)
+                at = POINTER_START
+            elif s.events("emu", "stopped"):
+                outcomes.append("halt")     # the 68000 stopped (Hatari's halt dialog; serve gave up on it)
+                break
+            else:
+                outcomes.append("none")
+            if not settled_desktop(s, f"after-launch-{k}"):
+                problems.append(f"launch {k}: no settled desktop within 60 s")
+        errors = s.events("cart", "error")
+        if errors:
+            problems.append(f"cart error events: {errors[:3]}")
+    finally:
+        stop = s.stop()
+    if stop[1] != 0 and outcomes[-1:] != ["halt"]:
+        problems.append(f"serve exit {stop}")
+    marks, fl = watch_marks(s), faults(s)
+    if fl[:len(booted)] != booted:
+        problems.append(f"hatari.log's faults changed: {booted} at the desktop, {fl} at the end")
+    for f in booted:
+        if tos == "1.04" and f == BOOT_FAULT_104:
+            BOOT_FAULTS.append((name, f"{f[0]} Error {f[1]} at address ${f[2]:X}, PC=${f[3]:X} before the first "
+                                      f"launch", "boot went on"))
+        else:
+            problems.append(f"a fault before the first launch: {f}")
+    seen.append(f"faults before the first launch {[(k_, rw, f'${a:X}', f'${pc:X}') for k_, rw, a, pc in booted]}")
+    fl = fl[len(booted):]
+    for k in range(1, len(outcomes) + 1):
+        i = next((j for j, m in enumerate(marks) if m[:2] == ("in", k)), None)
+        o = next((j for j, m in enumerate(marks) if m[:2] == ("out", k)), None)
+        before, after = read_bin(dumps[f"in{k}"]), read_bin(dumps[f"out{k}"])
+        if i is None or o is None or o < i or before is None or after is None:
+            problems.append(f"launch {k}: the Pexec(0) record is incomplete ({marks})")
+            continue
+        exits = [(m[1], m[2]) for m in marks[i:o] if m[0] == "exit"]
+        result = marks[o][2]
+        free_in, alloc_in = gemdos_memory(before, tos)
+        free_out, alloc_out = gemdos_memory(after, tos)
+        kept = [sum(1 for b in ram[WIPE_FROM:WIPE_TO] if b) for ram in (before, after)]
+        took = [md for md in alloc_out if md not in alloc_in]
+        run = int.from_bytes(before[RUN_100:RUN_100 + 4], "big") if tos == "1.00" else None
+        seen.append(f"launch {k}: Pexec(0) at PC ${marks[i][2]:X} returned {result}; TOS's Pexec exits "
+                    f"{[(mode, d0 if d0 < 0 else f'${d0:X}') for mode, d0 in exits]}; free "
+                    f"{sum(n for _, n in free_in)} bytes before, {sum(n for _, n in free_out)} after; blocks taken "
+                    f"{[(f'${a:X}', n, f'${o_:X}') for a, n, o_ in took]}; GEMDRIVE {kept[0]}/{kept[1]} non-zero bytes")
+        if not all(kept):
+            problems.append(f"launch {k}: GEMDRIVE's code at ${WIPE_FROM:X}-${WIPE_TO:X} read all zero")
+        if tos == "1.00":
+            if result != EINVFN:
+                problems.append(f"launch {k}: Pexec(0) returned {result}, want {EINVFN}")
+            if [m for m, _ in exits] != [5, 6] or not exits[0][1] > 0 or exits[1][1] != EINVFN:
+                problems.append(f"launch {k}: TOS's Pexec exits {exits}, want a mode 5 basepage then mode 6 {EINVFN}")
+            if free_out or not free_in:
+                problems.append(f"launch {k}: free {free_in} before, {free_out} after; want all of it taken")
+            if sum(n for _, n, _ in took) != sum(n for _, n in free_in) or any(o_ != run for _, _, o_ in took):
+                problems.append(f"launch {k}: blocks taken {took}, want all {sum(n for _, n in free_in)} free bytes "
+                                f"owned by the caller ${run:X}")
+        else:
+            if result != RAN7_EXIT:
+                problems.append(f"launch {k}: Pexec(0) returned {result}, want RAN7's exit code {RAN7_EXIT}")
+            if not any(mode == 5 and d0 > 0 for mode, d0 in exits) or any(d0 < 0 for _, d0 in exits):
+                problems.append(f"launch {k}: TOS's Pexec exits {exits}")
+            if free_out != free_in:
+                problems.append(f"launch {k}: free {free_in} before, {free_out} after; want them equal")
+    null = ("Bus", "writing", 0, 0xFECF48)
+    if tos == "1.00":
+        if outcomes not in (["restart"] * LAUNCHES, ["halt"], ["restart"] * (LAUNCHES - 1) + ["halt"]):
+            problems.append(f"after the launches: {outcomes}, want GEM to start again after each (or the 68000 to "
+                            f"halt after the last one reached)")
+        if fl.count(null) != len(outcomes):
+            problems.append(f"faults {fl}, want one bus error writing $0 at PC $FECF48 per launch")
+        if any(f != null for f in fl) and outcomes[-1:] != ["halt"]:
+            problems.append(f"faults {fl}: more than the bus error, with no halt")
+    else:
+        if outcomes != ["none"] * LAUNCHES:
+            problems.append(f"after the launches: {outcomes}, want the desktop back with no restart")
+        if fl:
+            problems.append(f"faults {fl}")
+    seen.append(f"after each launch {outcomes}; faults {[(k_, rw, f'${a:X}', f'${pc:X}') for k_, rw, a, pc in fl]}; "
+                f"logs and shots in {s.work}")
+    if problems:
+        return check(name, False, "; ".join(problems + seen))
+    lead = (f"asserts a reproduced defect of DevOps v1.1.0 with TOS 1.00, not a working path: a program started "
+            f"from a D: window never runs, the desktop loses all free memory to it and takes a bus error; "
+            if tos == "1.00" else "the TOS 1.04 control: RAN7 ran both times and all memory came back; ")
+    return check(name, True, lead + "; ".join(seen))
+
+
+test_launch_from_d_on_tos100.__test__ = False
+
+
+def test_load_after_failed_run_on_tos100(work, check, tos):
+    """Lead ruling 26 (task 4 concern 1): the runner's run then load of D:\\TOOLS\\NOP0.TOS, with the Pexec(5) calls
+    of GEMDRIVE's loader watched (pexec_watch). TOS 1.00 asserts a reproduced defect of DevOps v1.1.0: the run's
+    Pexec(5) gives a basepage, the mode 6 that follows gets -32 (the run's exit code) and the loader never frees the
+    TPA, so at the load's Pexec(5) GEMDOS has no free memory, that call returns -39 (ENSMEM), and GEMDRIVE stores
+    through it as a basepage pointer: an address error writing $FFFFFFE1 (-39 + 8) at PC $F4D4E; the load is never
+    answered. TOS 1.04, the control: the run exits 0, its memory comes back, and the load's basepage is the run's."""
+    name = f"runload{tos.replace('.', '')}"
+    skip = tos_case(name, tos)
+    if skip:
+        print(skip, flush=True)
+        return None
+    if not os.path.isfile(NOP0):
+        print(f"SKIP {name}: {NOP0} is absent", flush=True)
+        return None
+    with open(NOP0, "rb") as f:
+        nop0 = f.read()
+    if nop0[28:32] != NOP0_TEXT:
+        return check(name, False, f"{NOP0} is not the Pterm0 program this case expects (text {nop0[28:32].hex()})")
+    os.makedirs(work, exist_ok=True)
+    wrapper, dumps = pexec_watch(work, tos, 5, 2)
+    s = Serve(work, "cart", "--cart", "devops", "--boot", "floppy", "--tos", tos, card={"TOOLS/NOP0.TOS": nop0},
+              env={"ATARI_HATARI": wrapper})
+    problems, seen = [], []
+    try:
+        if not s.running():
+            return check(name, False, f"serve --cart never reached running: {s.events()[-3:]}")
+        if not wait_until(lambda: hellos(s) >= 1, 30, step=0.5):
+            return check(name, False, "the cartridge saw no HELLO within 30 s")
+        time.sleep(1.0)
+        code, ev = s.short("tap", U_SCANCODE)
+        if code:
+            return check(name, False, f"tap U: {code} {ev}")
+        if not wait_until(lambda: (runner_req(s, "adv").get("body") or {}).get("hook_vector") == "vbl", 30, step=0.5):
+            return check(name, False, f"no DONE_HELLO with the VBL hook within 30 s of U: {runner_req(s, 'adv')}")
+        r = runner_req(s, "run", "path=/TOOLS/NOP0.TOS")
+        st = wait_idle(s) if r.get("status") == 202 else {}
+        exit_code = st.get("last_exit_code")
+        ld = runner_req(s, "load", "path=/TOOLS/NOP0.TOS")
+        loaded = (ld.get("body") or {}).get("basepage") if ld.get("status") == 200 else None
+        if tos == "1.00":
+            halted = wait_until(lambda: s.p.poll() is not None, 30, step=0.5)
+            seen.append(f"serve {'stopped' if halted else 'still running'}: "
+                        f"{[e.get('reason') for e in s.events('emu', 'stopped')]}")
+        else:
+            s.shot("after")
+        errors = s.events("cart", "error")
+        if errors:
+            problems.append(f"cart error events: {errors[:3]}")
+    finally:
+        stop = s.stop()
+    marks, fl = watch_marks(s), faults(s)
+    rets = {m[1]: m[2] for m in marks if m[0] == "out"}
+    exits = [(m[1], m[2]) for m in marks if m[0] == "exit"]
+    mem = {n: gemdos_memory(ram, tos) for n, p in dumps.items() if (ram := read_bin(p)) is not None}
+    free = {n: sum(x for _, x in v[0]) for n, v in mem.items()}
+    seen[:0] = [f"run {r.get('status')}, exit code {exit_code}; load answered {ld.get('status')} "
+                f"{ld.get('body') or ld.get('error')}; GEMDRIVE's Pexec(5) returned "
+                f"{[f'${v:X}' if isinstance(v, int) and v > 0 else v for v in (rets.get(1), rets.get(2))]}; "
+                f"TOS's Pexec exits {[(mode, d0 if d0 < 0 else f'${d0:X}') for mode, d0 in exits]}; free at the "
+                f"calls {free}; faults {[(k_, rw, f'${a:X}', f'${pc:X}') for k_, rw, a, pc in fl]}"]
+    first = rets.get(1)
+    if not (isinstance(first, int) and first > 0):
+        problems.append("the run's Pexec(5) gave no basepage")
+    elif tos == "1.00":
+        if exit_code != EINVFN or (6, EINVFN) not in exits:
+            problems.append(f"the run: exit code {exit_code}, TOS's exits {exits}; want mode 6 refused with {EINVFN}")
+        if rets.get(2) != ENSMEM:
+            problems.append(f"the load's Pexec(5) returned {rets.get(2)}, want {ENSMEM}")
+        if "in2" not in mem or free["in2"] or not any(a == first for a, _, _ in mem["in2"][1]):
+            problems.append(f"at the load's Pexec(5): {mem.get('in2')}; want no free memory and the run's TPA "
+                            f"(${first:X}) still allocated")
+        else:
+            owner = [(f"${a:X}", n, f"${o:X}") for a, n, o in mem["in2"][1] if a == first]
+            seen.append(f"the run's TPA still allocated at the load: {owner}")
+        want = ("Address", "writing", (ENSMEM + 8) & 0xFFFFFFFF, 0xF4D4E)
+        if not fl or fl[0] != want:
+            problems.append(f"first fault {fl[:1]}, want an address error writing $FFFFFFE1 at PC $F4D4E")
+        if ld.get("status") == 200:
+            problems.append("the load was answered 200")
+    else:
+        if exit_code != NOP0_EXIT:
+            problems.append(f"the run's exit code {exit_code}, want {NOP0_EXIT}")
+        if rets.get(2) != first or loaded != first:
+            problems.append(f"the load's basepage {rets.get(2)} (runner: {loaded}), want the run's ${first:X}")
+        if "in2" not in mem or free.get("in2") != free.get("in1"):
+            problems.append(f"free memory {free}: the run's memory did not come back")
+        if fl:
+            problems.append(f"faults {fl}")
+        if stop[1] != 0:
+            problems.append(f"serve exit {stop}")
+    seen.append(f"logs in {s.work}")
+    if problems:
+        return check(name, False, "; ".join(problems + seen))
+    lead = ("asserts a reproduced defect of DevOps v1.1.0 with TOS 1.00, not a working path: the failed run leaks its "
+            "TPA and the next load stores through Pexec's -39; " if tos == "1.00" else "the TOS 1.04 control; ")
+    return check(name, True, lead + "; ".join(seen))
+
+
+test_load_after_failed_run_on_tos100.__test__ = False
+
 SIDECART = os.path.join(SCRIPTS, "sidecart.py")
 RAMLOAD_SIZES = (8192, 65536)      # one adv/load chunk (P 7.3.6), then eight
 
@@ -1155,7 +1589,10 @@ CASES = {"tos100": (test_setup_then_g_reaches_desktop, "1.00"), "tos104": (test_
          "run100": (test_runner_run_on_tos100_reports_minus_32, "1.00"),
          "run104": (test_runner_run_on_tos100_reports_minus_32, "1.04"),
          "workers100": (test_workers_drive_emulated_runner, "1.00"),
-         "workers104": (test_workers_drive_emulated_runner, "1.04")}
+         "workers104": (test_workers_drive_emulated_runner, "1.04"),
+         "dlaunch100": (test_launch_from_d_on_tos100, "1.00"), "dlaunch104": (test_launch_from_d_on_tos100, "1.04"),
+         "runload100": (test_load_after_failed_run_on_tos100, "1.00"),
+         "runload104": (test_load_after_failed_run_on_tos100, "1.04")}
 
 
 def main(argv):
