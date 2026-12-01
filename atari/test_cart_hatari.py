@@ -1245,21 +1245,29 @@ def faults(s):
 
 def mouse_groups(*actions):
     """key groups for serve's keys op that drive GEM's pointer with the keyboard (Alternate + arrow moves it 8 pixels,
-    Alternate + Shift + arrow 1, Alternate + Insert is the left button): ("move", dx, dy) or "dclick" """
+    Alternate + Shift + arrow 1, Alternate + Insert is the left button): ("move", dx, dy) or "dclick".
+    Alternate is held from the first group to the last, and every press or release of Alternate or Shift is a group of
+    its own, a fifo write (KEY_PACE_S) away from any arrow or Insert. GEM's AES queues a fork when its dispatcher sees
+    the shift state change, through forkq (TOS 1.00 $FE42D2, 1.04 $FDE254), which reads and bumps its tail index without
+    masking interrupts; the mouse packet an Alternate + arrow or Insert makes is queued through forkq from the keyboard
+    interrupt. With both keys in one group their bytes come 1.28 ms apart, and that interrupt sometimes lands inside the
+    dispatcher's forkq: one slot is written twice and the next is counted but never written. While that slot is still
+    the zero it was at GEM's start, the dispatcher calls address 0, the 68000 takes an illegal instruction, the desktop
+    dies and TOS starts again (a new HELLO, no bus or address error in hatari.log). Seen in Hatari on TOS 1.00 and 1.04."""
     ev = lambda kind, sc: f"hatari-event key{kind} 0x{sc:02x}"
-    groups = []
+    groups = [[ev("down", ALT)]]
     for a in actions:
         if a == "dclick":
-            groups += [[ev("down", ALT), ev("down", INSERT)], [ev("up", INSERT)], [ev("down", INSERT)],
-                       [ev("up", INSERT), ev("up", ALT)]]
+            groups += [[ev("down", INSERT)], [ev("up", INSERT)], [ev("down", INSERT)], [ev("up", INSERT)]]
             continue
         _, dx, dy = a
         for delta, (minus, plus) in ((dx, ("left", "right")), (dy, ("up", "down"))):
             key = ARROWS[minus if delta < 0 else plus]
             big, small = divmod(abs(delta), 8)
-            groups += [[ev("down", ALT), ev("press", key), ev("up", ALT)]] * big
-            groups += [[ev("down", ALT), ev("down", SHIFT), ev("press", key), ev("up", SHIFT), ev("up", ALT)]] * small
-    return groups
+            groups += [[ev("press", key)]] * big
+            if small:
+                groups += [[ev("down", SHIFT)]] + [[ev("press", key)]] * small + [[ev("up", SHIFT)]]
+    return groups + [[ev("up", ALT)]]
 
 
 def desk(s, *actions):
@@ -1378,9 +1386,9 @@ def test_launch_from_d_on_tos100(work, check, tos):
             wait_until(lambda: hellos(s) > boots or s.events("emu", "stopped"), 20, step=0.5)
             if hellos(s) > boots:
                 outcomes.append("restart")
-                # GEM started again: the pointer is back in the middle, the window closed. Keys sent about 4 s after
-                # the new HELLO were twice followed by one more start with no fault logged (task 7), so the
-                # cartridge traffic has to be over first.
+                # GEM started again: the pointer is back in the middle, the window closed. The cartridge traffic
+                # has to be over first. (The extra start with no fault logged after keys sent about 4 s after the
+                # new HELLO, twice in task 7, was most likely the AES fork-queue race mouse_groups describes.)
                 quiet(s)
                 at = POINTER_START
             elif s.events("emu", "stopped"):

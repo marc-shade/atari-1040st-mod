@@ -336,12 +336,20 @@ class Task7Helpers(unittest.TestCase):
 
     def test_mouse_groups_moves_by_eights_then_ones_and_double_clicks(self):
         g = suite.mouse_groups(("move", -17, 0), "dclick")
-        left = [["hatari-event keydown 0x38", "hatari-event keypress 0x4b", "hatari-event keyup 0x38"]] * 2
-        fine = [["hatari-event keydown 0x38", "hatari-event keydown 0x2a", "hatari-event keypress 0x4b",
-                 "hatari-event keyup 0x2a", "hatari-event keyup 0x38"]]
-        click = [["hatari-event keydown 0x38", "hatari-event keydown 0x52"], ["hatari-event keyup 0x52"],
-                 ["hatari-event keydown 0x52"], ["hatari-event keyup 0x52", "hatari-event keyup 0x38"]]
-        self.assertEqual(g, left + fine + click)
+        left = [["hatari-event keypress 0x4b"]] * 2
+        fine = [["hatari-event keydown 0x2a"], ["hatari-event keypress 0x4b"], ["hatari-event keyup 0x2a"]]
+        click = [["hatari-event keydown 0x52"], ["hatari-event keyup 0x52"], ["hatari-event keydown 0x52"],
+                 ["hatari-event keyup 0x52"]]
+        self.assertEqual(g, [["hatari-event keydown 0x38"]] + left + fine + click + [["hatari-event keyup 0x38"]])
+
+    def test_mouse_groups_never_put_a_modifier_change_next_to_another_key(self):
+        # a modifier byte 1.28 ms ahead of an arrow or Insert byte lets the keyboard interrupt's forkq land inside the
+        # AES dispatcher's forkq (see mouse_groups); every Alternate or Shift press or release goes in a group alone
+        for actions in ((("move", -112, 24), "dclick"), (("move", 0, -64),), (("move", 13, -5),), ("dclick",)):
+            for group in suite.mouse_groups(*actions):
+                mods = [line for line in group if line.split()[1] in ("keydown", "keyup")
+                        and int(line.split()[2], 16) in (suite.ALT, suite.SHIFT)]
+                self.assertTrue(not mods or len(group) == 1, f"{actions}: {group}")
 
     def test_ran7_is_a_42_byte_program_that_exits_7(self):
         self.assertEqual(len(suite.RAN7), 42)
