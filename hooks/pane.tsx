@@ -14,7 +14,7 @@ import {
 import { emuInsertUsb } from './emuusb'
 import { cartLine, notEmulatedLine } from './describe'
 import {
-  cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, fallbackLine, gridFor, pictureMode, readCells, routeFor, syncView, terminalPictures,
+  cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, fallbackLine, gridFor, liveCart, pictureMode, readCells, routeFor, syncView, terminalPictures,
 } from './emu'
 import { EMU_IDLE, IDLE, cfg, clock, failed, note, now, size, slot } from './state'
 import type { Dollar, Route } from './state'
@@ -146,7 +146,9 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       ? press('listing', () => run($, 'files.py', ['ls', path], 30000))
       : routed('listing', 'card', 'card_ls', route => run($, 'card.py', ['ls', path], 30000, true, route))
     const fb = await read($, fallback)
-    const emRoute = tg === 'emu' ? await routeFor($, 'card') : undefined
+    // the header's address is a lookup: a draw never calls routeFor, which may spend ruling 41's one refusal (a state
+    // write, which the host also denies while drawing), so a draw never changes what the next verb does
+    const emApi = tg === 'emu' ? liveCart(await read($, emulator)) : undefined
     const terminal = e.surface === 'terminal'
     // the room the picture may take: kept for emu start, so serve starts at the grid this pane wants
     if (terminal) {
@@ -466,7 +468,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
           <Text weight="bold" color="claude">{busy ? SPIN[spin] : '◉'} ATARI 1040ST</Text>
           {tg === 'emu' && (
             <Text weight="bold" color="warning" wrap="truncate-end">
-              {emRoute && typeof emRoute !== 'string' ? `target emu: cart, card, st and rc go to the emulated cartridge ${emRoute.host}` : 'target emu: no emulated cartridge answers, so cart, card, st and rc are refused'}
+              {emApi ? `target emu: cart, card, st and rc go to the emulated cartridge ${emApi}` : 'target emu: no emulated cartridge answers, so cart, card, st and rc are refused'}
             </Text>
           )}
           <Text dimColor>{VIEW_TITLES[v]}</Text>

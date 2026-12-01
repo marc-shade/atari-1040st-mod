@@ -106,10 +106,12 @@ Still there (task 3d, the real firmware plus the real TOS 1.04, no answer latenc
   in Hatari. The emulated cartridge is not changed to hide it. The suite recognises it (auto_start_fault): a TOS 1.04
   boot whose result never came, with no GEMDRIVE file command in cart.log, at least one LOCK from GEMDRIVE's RAM copy
   and no cart error event from serve; a bus error line (PC $FC9378, $FC60E0 or none) may or may not be there. Such a
-  boot is redone once (AUTOFAULT line, counted in the summary as "AUTO start faults"); if the second boot also gives no
-  result the case fails and the record says "retry failed". More than one such fault in one suite run fails the run
-  even when every case passed (auto_fault_cap): the known rate does not explain it, so the hold (task 3b) is the first
-  thing to check. Any other AUTO program that does not start on TOS 1.04 is a regression.
+  boot is redone once (AUTOFAULT line, counted in the summary as "AUTO start faults", with the cases they came in);
+  if the second boot also gives no result the case fails and the record says "retry failed". The fault in more than
+  one case of one suite run fails the run even when every case passed (auto_fault_cap): the known rate does not
+  explain it, so the hold (task 3b) is the first thing to check. A TOS 1.04 AUTO program that does not start fails its
+  case, unless its boot meets that recognition (or shows the TOS 1.00 boot fault's line, lead ruling 1): then it is
+  redone once first, whatever the cause (see Gaps).
 The picture folder of each serve (ATARI_EMU_FRAMES) carries the suite's process id, so two suite runs at once do not
   share one.
 
@@ -130,6 +132,9 @@ desktop positions (POINTER_START, CARD_ICON, RAN7_ICON) were measured in Hatari 
 derived; the bombs themselves are not checked on screen (the shots 0.2 s apart in task 7 never caught them), only the
 fault lines and the debugger's records; which of restart or halt follows a TOS 1.00 launch was not explained (task 7
 report); TOS's addresses (PEXEC_EXIT, MPB, RUN_100) come from the ROM dumps' disassembly, not from a symbol table.
+The spec's acceptance 2 asks that a 100 KB file read back identical: that is shown on the model only
+(scripts/test_cartfs.py PathTests.test_read_chunks_reassemble_100k_file, the ST's READ_BUFF loop replayed); no case
+here reads a large file through the real GEMDRIVE code in Hatari.
 """
 import contextlib
 import json
@@ -587,13 +592,20 @@ def auto_start_fault(tos, never_came, log, cart_errors):
             f"the known ST-side AUTO start fault of task 3d")
 
 
+def fault_cases(faults):
+    """-> the cases with an AUTO start fault, each once, in the order first recorded (a case whose retry also failed
+    has two records)"""
+    return list(dict.fromkeys(case for case, _, _ in faults))
+
+
 def auto_fault_cap(faults):
-    """-> a line to print when a suite run recognised more than one AUTO start fault (the known rate does not explain
-    that), else None"""
-    if len(faults) <= 1:
+    """-> a line to print when a suite run recognised the AUTO start fault in more than one case (the known rate does
+    not explain that), else None. Counted by case: a case whose retry also failed is one case, and fails by itself"""
+    cases = fault_cases(faults)
+    if len(cases) <= 1:
         return None
-    return (f"{len(faults)} AUTO start faults in one run: more than the known ST-side rate ({KNOWN_AUTO_FAULT_RATE}) "
-            f"explains; check the hold (task 3b) first")
+    return (f"AUTO start faults in {len(cases)} cases ({', '.join(cases)}) in one run: more than the known ST-side rate "
+            f"({KNOWN_AUTO_FAULT_RATE}) explains; check the hold (task 3b) first")
 
 
 def auto_boot(work, case, tos, auto, card, done, seconds=120, fastload=True, hatari=None):
@@ -1658,7 +1670,8 @@ def main(argv):
     for case, fault, what in AUTO_FAULTS:
         print(f"AUTOFAULT {case}: {fault} ({what})", flush=True)
     print(f"cart hatari tests: {sum(results)} pass, {len(results) - sum(results)} fail, {skipped} skip; "
-          f"{len(BOOT_FAULTS)} boot faults; {len(AUTO_FAULTS)} AUTO start faults; {len(LEDGER)} processes started, "
+          f"{len(BOOT_FAULTS)} boot faults; {len(AUTO_FAULTS)} AUTO start faults in {len(fault_cases(AUTO_FAULTS))} "
+          f"case{'' if len(fault_cases(AUTO_FAULTS)) == 1 else 's'}; {len(LEDGER)} processes started, "
           f"{len(left)} left running", flush=True)
     capped = auto_fault_cap(AUTO_FAULTS)
     if capped:

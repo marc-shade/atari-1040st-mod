@@ -1338,8 +1338,9 @@ ROM image; [INFERRED] inside this section marks what is reasoned from those runs
     fall inside the wait. How often that happens on a real ST is not known: the RP's answer time was not measured.
 - **TOS 1.04's AUTO start fault: an interrupt inside GEMDRIVE's trap handler** (task 3d report; the real firmware and
   the real TOS 1.04 with no answer latency; `atari/test_cart_hatari.py` treats it as a known fault, see below):
-  - [RUN] The AUTO runner's supervisor stack lies inside its own basepage ($A852). Without an interrupt, GEMDRIVE's
-    handler, and the nested GEMDOS call it makes for its drive test, take that stack down to $A8D2 (run p1, every
+  - [RUN] The AUTO runner's supervisor stack lies inside its own basepage: the basepage is the 256 bytes from $A852
+    to $A951, and the stack runs near its top. Without an interrupt, GEMDRIVE's handler, and the nested GEMDOS call
+    it makes for its drive test, take that stack down to $A8D2 (run p1, every
     instruction with a7 below $A930 recorded). From a LOCK send to the UNLOCK send of each of the runner's GEMDOS
     calls is about 2,300 CPU cycles (621 of 628 one-frame stretches in 214 runs are exactly 2,324 cycles; the other 7
     are 2,492 or 3,304 with a timer C handler inside; 14 more cross a frame boundary).

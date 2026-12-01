@@ -37,8 +37,12 @@ The cartridge's Raspberry Pi side is our emulation. Nothing here was run on the 
   half of this path on hardware.
 - **After one failed `run`, the next `load` crashes the machine** (it froze in 6 of 6 runs in Hatari). Reset before
   trying again.
-- **On a real ST under TOS 1.00, a program load after a failed run will likely halt the ST, and nothing in the mod
-  warns about it yet.**
+- **On a real ST under TOS 1.00, a program load after a failed run will likely halt the ST.** The mod's code warns
+  only in `scripts/sidecart.py` (usage lines 36-38, and a comment at line 247): `run` is "TOS 1.04+ only", and the
+  loader "leaks the TPA, so the NEXT run bombs". That names the wrong consequence: in Hatari the next `load` halted
+  the ST (6 of 6), and a `run` after a failed `run` was not tried here. sidecart.py is left unchanged on this branch
+  (lead ruling 45); correcting its text is a follow-up for the owner. The README now carries the warning: after a
+  failed `run`, switch the ST off and on before loading any program.
 - On TOS 1.04 the D: launch above works. RAN7 has no fastload bit.
 - **If the cartridge's Pi stops answering, the ST shows nothing at first.** There is no bomb and no message. Each
   GEMDRIVE command waits 15.5 s (6 tries of 2.58 s), and then the ST carries on as if it had worked. Opening D: that

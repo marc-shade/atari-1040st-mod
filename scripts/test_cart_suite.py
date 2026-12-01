@@ -39,10 +39,8 @@ class Decision(unittest.TestCase):
         self.assertTrue(suite.auto_start_fault("1.04", True, lead_shape(), []))
 
     def test_k285_shape_ending_at_lock_is_a_fault(self):
-        self.assertTrue(suite.auto_start_fault("1.04", True, k285_shape(), []))
-
-    def test_never_ran_with_no_bus_error_is_a_fault(self):
-        # the decision does not look at hatari.log: a run with no bus error line is the same input
+        # the decision takes no bus error input (it does not read hatari.log): a run with no bus error line is this
+        # same input, and AutoBoot.test_fault_with_no_bus_error_says_so covers how auto_boot records one
         self.assertTrue(suite.auto_start_fault("1.04", True, k285_shape(), []))
 
     def test_reason_says_what_was_checked(self):
@@ -82,6 +80,28 @@ class Cap(unittest.TestCase):
         msg = suite.auto_fault_cap([("dlist104", "no bus error", "retried"), ("rccheck104", "x", "retried")])
         self.assertIn("2 in 855", msg)
         self.assertIn("hold", msg)
+        self.assertIn("2 cases (dlist104, rccheck104)", msg)
+
+    def test_one_case_whose_retry_failed_is_one_case(self):
+        # M3e-3: its two records (retried, retry failed) are one case; the case fails by itself
+        faults = [("dlist104", "no bus error", "retried"), ("dlist104", "no bus error", "retry failed")]
+        self.assertIsNone(suite.auto_fault_cap(faults))
+        self.assertEqual(suite.fault_cases(faults), ["dlist104"])
+
+    def test_the_summary_counts_faults_and_cases(self):
+        faults = [("dlist104", "no bus error", "retried"), ("dlist104", "no bus error", "retry failed")]
+        with mock.patch.object(suite, "AUTO_FAULTS", faults), \
+                mock.patch.object(suite, "CASES", {"fake": (lambda w, check, tos: check("fake", True, "ok"), "1.04")}), \
+                mock.patch.object(suite.shutil, "which", return_value="/usr/bin/hatari"), \
+                mock.patch.object(suite, "LEDGER", []), \
+                mock.patch("builtins.print") as said:
+            with tempfile.TemporaryDirectory() as d:
+                self.assertEqual(suite.main(["x", "--work", d, "fake"]), 0)
+        lines = [str(c.args[0]) for c in said.call_args_list if c.args]
+        summary = [x for x in lines if x.startswith("cart hatari tests:")]
+        self.assertEqual(len(summary), 1, lines)
+        self.assertIn("2 AUTO start faults in 1 case;", summary[0])
+        self.assertFalse([x for x in lines if x.startswith("FAIL ")], lines)
 
     def test_main_exits_non_zero_with_every_case_passed(self):
         with mock.patch.object(suite, "AUTO_FAULTS", [("a", "no bus error", "retried"), ("b", "no bus error", "retried")]), \

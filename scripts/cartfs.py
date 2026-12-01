@@ -25,7 +25,9 @@ counterpart: not kept.
 Gaps / not covered: the short names are made fresh at each look, so an entry added or removed can renumber a "~n"
 name another entry had (a FAT card keeps them); a link checked here could be swapped before the host call that follows
 (the card folder is the owner's); names are latin-1 on the ST side, so a host name outside latin-1 can be listed (by its
-short name) but not created; DOS times are local time, clamped to 1980-2107.
+short name) but not created; DOS times are local time, clamped to 1980-2107. Fsfirst (cartemu.Cartridge._fsfirst)
+matches its pattern against an entry's host name as well as its short name, which P 4.4 step 5 does not say: a pattern
+can find an entry whose listed short name it does not match (*.JPEG finds photo.jpeg, listed as PHOTO.JPE).
 """
 import collections
 import os

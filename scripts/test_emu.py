@@ -615,6 +615,22 @@ class CartHoldTest(unittest.TestCase):
         s.flush(time.monotonic() + 1)
         self.assertEqual(len(self.written), 1, "the answer is not lost")
 
+    def test_a_release_that_fails_with_an_os_error_is_reported_and_the_answer_goes_through_the_fifo(self):
+        """M3-3: the link's release can fail with an OSError of its own (here its os.stat of a hold fifo that is
+        gone); it is reported as a CartError is, and the answer stays queued for the command fifo"""
+        s = self.serve()
+        os.remove(os.path.join(self.tmp, cartlink.HOLD))
+        g = [x for x in s.o["cart_rom"][1].sites if x.copy == "gemdrive-ram"][0]
+        for line in (dump(g.send, [0x403, 0, 0, 0x3774, 0, 0, 0, 0xFFFF]) +
+                     dump(g.wait[0], [0, 0, 0x12340004, 0, 0, 0, 0, 0x6FFFF])):
+            s.on_cart_line(line)
+        errors = [kw.get("error", "") for e, kw in self.events if e == "cart" and kw.get("state") == "error"]
+        self.assertEqual(len(errors), 1, self.events)
+        self.assertRegex(errors[0], r"^FileNotFoundError: .*cart-hold.*; 1 answer\(s\) go through the command fifo "
+                                    r"instead$")
+        s.flush(time.monotonic() + 1)
+        self.assertEqual(len(self.written), 1, "the answer is not lost")
+
 
 class CartRunnerOpTest(unittest.TestCase):
     """Lead ruling 24: the runner op forwards a request to Cartridge.runner_post inside serve's own loop and replies

@@ -1287,15 +1287,17 @@ class Serve:
         """Release the ST held at the wait loop it just reached (cartlink: the hold), handing it every cartridge write
         due by now, in the order made (so the answer to the command that loop waits on, unless a --cart-latency
         delays it, and any redraw queued before it), none of which then goes through the fifo. A release Hatari does
-        not take is reported; those writes stay queued for the fifo."""
+        not take, or one the host fails (an OSError, such as a hold fifo that is gone), is reported; those writes stay
+        queued for the fifo."""
         n = 0
         while n < len(self.cartq) and self.cartq[n][0] <= now:
             n += 1
         lines = [line[len("hatari-debug "):] for _, line in self.cartq[:n]]
         try:
             self.link.release(lines)
-        except cartemu.CartError as e:
-            self.say("cart", state="error", error=f"{e}; {n} answer(s) go through the command fifo instead")
+        except (cartemu.CartError, OSError) as e:
+            why = f"{type(e).__name__}: {e}" if isinstance(e, OSError) else str(e)
+            self.say("cart", state="error", error=f"{why}; {n} answer(s) go through the command fifo instead")
             return
         del self.cartq[:n]
 

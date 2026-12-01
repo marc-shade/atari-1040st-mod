@@ -164,6 +164,13 @@ QUIRKS = {
                                      "swapped: '\\' arrives as an empty string, '\\SUB' as 'S\\BU' and a stale byte"),
     "fread_odd_tail": ("4.6", "an odd READ_BUFF count: the last byte goes one past the count, so the ST's last byte is "
                               "whatever that cell held"),
+    "fread_count_not_decremented": ("4.6", "READ_BUFF reads min(d4, 4096) bytes, d4 being the original request, which "
+                                           "the ST never decrements, and d5 (bytes still wanted) unused: a request "
+                                           "that is not a multiple of 4096, on a file with more data, gets a whole "
+                                           "final 4096-byte chunk, past the caller's buffer, and a count above the "
+                                           "request"),
+    "status_long_read_as_word": ("4.5", "Dsetpath, Fclose and Fdelete write their status as a long and the ST reads "
+                                        "a word, its high half: 0 stays 0 and every error reaches the ST as -1"),
     "fdatime_no_times": ("4.8", "Fdatime neither reads nor sets file times: the low words of d5 and d6 go to the words "
                                 "at +0 of $FA4124 and $FA4120, status 0; the ST reads bytes +2,+3 of each"),
     "fdatime_slots_in_basepage": ("1.4", "the Fdatime slots $FA4120-$FA412B lie inside the saved basepage "
@@ -743,7 +750,8 @@ class Cartridge:
 
     def _dsetpath(self, c):
         """P 4.3: a leading 'X:' dropped; an absolute path replaces the current one, a relative one is appended after
-        '\\'; it must be a folder under the card folder, else -34 and nothing changes. The status is a long (P 1.4)."""
+        '\\'; it must be a folder under the card folder, else -34 and nothing changes. The status is a long (P 1.4)
+        that the ST reads as a word, so -34 reaches it as -1 (QUIRKS status_long_read_as_word)."""
         s = self._st_path(c)
         try:
             if len(s) >= 2 and s[1] == ":":
@@ -814,7 +822,7 @@ class Cartridge:
         return [(R_FOPEN, _long(r))]
 
     def _fclose(self, c):
-        """P 4.3: long 0 or -37 (the ST reads its high word, P 4.5)"""
+        """P 4.3: long 0 or -37 (the ST reads its high word, P 4.5: QUIRKS status_long_read_as_word)"""
         try:
             r = 0 if self._handles.close(c.regs.get("d3", 0)) else cartfs.E_BAD_HANDLE
         except OSError:
@@ -823,7 +831,7 @@ class Cartridge:
 
     def _fdelete(self, c):
         """P 4.5: long 0, also for a missing file (QUIRKS fdelete_missing_ok); -34 (no such folder, or refused); -36
-        (a folder, a read-only file, the host refuses)"""
+        (a folder, a read-only file, the host refuses); the ST reads its high word (QUIRKS status_long_read_as_word)"""
         try:
             p = self._host(self._st_path(c))
             if os.path.isdir(p):
@@ -950,7 +958,8 @@ class Cartridge:
 
     def _read_buff(self, c):
         """P 4.6: d3 handle, d4 the request (min(d4, 4096) bytes are read), d5 bytes still wanted (not used by the
-        RP). The count long, then the data in natural order (QUIRKS fread_odd_tail); -37; -93 on a read error"""
+        RP: QUIRKS fread_count_not_decremented). The count long, then the data in natural order (QUIRKS
+        fread_odd_tail); -37; -93 on a read error"""
         fd = self._handles.fd(c.regs.get("d3", 0))
         if fd is None:
             return [(R_READ_N, _long(cartfs.E_BAD_HANDLE))]

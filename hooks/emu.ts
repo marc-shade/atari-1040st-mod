@@ -568,7 +568,7 @@ export function fallbackText(f: NonNullable<TargetFallback>): string {
   return `The emulator ended at ${new Date(f.at).toISOString().slice(11, 19)} UTC (${f.cause}) while the target was emu, so the target is st again.`
 }
 
-/** The pane's line while the refusal is armed or waits for its repeat. */
+/** The pane's line while the refusal is armed, and after it until the next cart, card, st or rc call. */
 export function fallbackLine(f: NonNullable<TargetFallback>): string {
   return `${fallbackText(f)} ` + (f.refused
     ? `/atari ${spoken(f.refused)} was refused once; repeated, it goes to the real cartridge at ${cfg.host}, as every cart, card, st and rc command now does.`
@@ -577,7 +577,8 @@ export function fallbackLine(f: NonNullable<TargetFallback>): string {
 
 /**
  * Target st after an unasked end: the first cart, card, st or rc action is refused once, naming the time and the
- * cause; every call after it reaches the real cartridge, and repeating the refused action takes the line away.
+ * cause; the call after it, whatever it is, reaches the real cartridge and takes the line away. It writes state, so
+ * only a verb or a button calls it (through routeFor), never a draw.
  */
 async function afterUnaskedEnd($: Dollar, action: string): Promise<Route | string> {
   const f = await read($, fallback)
@@ -588,15 +589,16 @@ async function afterUnaskedEnd($: Dollar, action: string): Promise<Route | strin
     return `/atari ${spoken(action)}: nothing was sent. ${fallbackText(f)} The next call goes to the real cartridge at ${cfg.host}: ` +
       `repeat it to send it there, or /atari emu start --cart devops and /atari target emu for the emulated one.`
   }
-  if (f.refused === action) {
-    await update($, fallback, (): TargetFallback => null)
-    await note($, `/atari ${spoken(action)} repeated: it goes to the real cartridge at ${cfg.host}`, 'info')
-  }
+  await update($, fallback, (): TargetFallback => null)
+  await note($, `/atari ${spoken(action)}${f.refused === action ? ' repeated' : ''}: it goes to the real cartridge at ${cfg.host}`, 'info')
   return realRoute()
 }
 
-/** The emulated cartridge's address when one answers now (an emulator this module holds, running, with an interface). */
-function liveCart(em: EmulatorState): string | undefined {
+/**
+ * The emulated cartridge's address when one answers now (an emulator this module holds, running, with an interface).
+ * A lookup with no write: what the pane's header uses in place of routeFor.
+ */
+export function liveCart(em: EmulatorState): string | undefined {
   return emuHeld() && em.state === 'running' ? em.cart?.api : undefined
 }
 
@@ -622,6 +624,8 @@ export async function setTarget($: Dollar, to: string): Promise<string> {
   const want = to.trim().toLowerCase()
   if (want === 'st') {
     await moveTarget($, 'st')
+    // asked for by name: the real cartridge is what the caller wants, so no refusal waits and the pane's line goes
+    await update($, fallback, (): TargetFallback => null)
     await note($, `target st: ${REAL_AGAIN()}`, 'info')
     return `target st: ${REAL_AGAIN()} again`
   }

@@ -555,7 +555,8 @@ class QuirkTests(unittest.TestCase):
                                                "short_name_13", "busy_empty_body", "done_clears_busy_unchecked",
                                                "adv_meminfo_full_submit", "meminfo_timeout_zero_snapshot",
                                                "load_timeout_records", "wait_ends_on_any_busy_clear",
-                                               "path_cut_to_126"})
+                                               "path_cut_to_126", "fread_count_not_decremented",
+                                               "status_long_read_as_word"})
         for key, (section, what) in cartemu.QUIRKS.items():
             self.assertRegex(section, r"^\d+(\.\d+)*$", key)
             self.assertTrue(what, key)

@@ -182,6 +182,8 @@ type Rig = {
   worker?: (argv: string[]) => { code: number; lines: string } | undefined
   /** the target an earlier copy of the mod left in the store: answered until the mod writes its own */
   staleTarget?: string
+  /** asked at each read of the target: a value it returns is answered for that read in place of the stored one */
+  targetRead?: () => string | undefined
 }
 type Seen = {
   ran: string[][]; spawned: string[][]; blits: Record<string, unknown>[]; sets: string[]; reads: string[]; opens: number; emulator?: Record<string, unknown>
@@ -271,6 +273,11 @@ function engine(on: On, rig: Rig): Seen {
     if (staleTarget && (e as unknown as { key?: string }).key === 'target') {
       const read = (got as { value?: { version?: number } }).value
       return { value: { ...read, value: { shape: 'target-1', value: staleTarget } } } as unknown as typeof got
+    }
+    const once = (e as unknown as { key?: string }).key === 'target' ? rig.targetRead?.() : undefined
+    if (once) {
+      const read = (got as { value?: { version?: number } }).value
+      return { value: { ...read, value: { shape: 'target-1', value: once } } } as unknown as typeof got
     }
     return got
   })
@@ -1780,7 +1787,7 @@ test('a target change clears what the pane and the summary show of a cartridge, 
   await ui.unmount()
 })
 
-test('after an unasked end under target emu: the state is cleared, the first card rm is refused once with the time and the cause, and the pane line stays until it is repeated', async ($, on) => {
+test('after an unasked end under target emu: the state is cleared, the first card rm is refused once with the time and the cause, and the pane line stays until the next verb', async ($, on) => {
   const { seen, serve, clock } = await underEmu($, on, { worker: byHost })
   await cmd($, 'card ls')
   await cmd($, 'st status')
@@ -1805,16 +1812,16 @@ test('after an unasked end under target emu: the state is cleared, the first car
   expect(first).toMatch(re(`The next call goes to the real cartridge at ${REAL}: repeat it to send it there`))
   expect(seen.calls.length).toBe(from)
   expect(await line()).toMatch(re(`/atari card rm was refused once; repeated, it goes to the real cartridge at ${REAL}`))
-  // the call after the refusal goes to the real cartridge, whatever it is; the line waits for the refused one
+  // the call after the refusal goes to the real cartridge, whatever it is, and takes the line away
   from = seen.calls.length
   await cmd($, 'card ls')
   expect(hostsSince(seen, from)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
-  expect(await line()).toMatch(/card rm was refused once/)
+  expect(await line()).toBeUndefined()
+  expect(seen.log.some(l => l.level === 'info' && re(`/atari card ls: it goes to the real cartridge at ${REAL}`).test(l.text))).toBe(true)
   from = seen.calls.length
   expect(await cmd($, 'card rm /A.TXT --yes')).not.toMatch(/nothing was sent/)
   expect(offTarget('card rm', hostsSince(seen, from), REAL)).toEqual([])
   expect(hostsSince(seen, from)[0]?.script).toBe('card.py')
-  expect(await line()).toBeUndefined()
   await ui.unmount()
 })
 
@@ -1830,11 +1837,10 @@ test('the tool and the pane meet the same one refusal; status names it', async (
   await ui.press({ key: 'cart' })
   expect(await waitFor(() => seen.log.some(l => /\/atari cart status refused once/.test(l.text)))).toBe(true)
   expect(seen.calls.length).toBe(from)
+  expect(await ui.find({ type: 'Text', text: /cart status was refused once/ })).toBeDefined()
   expect(await tool($, { action: 'card_rm', remote: '/A.TXT', confirm: true })).not.toMatch(/nothing was sent/)
   expect(offTarget('card rm', hostsSince(seen, from), REAL)).toEqual([])
-  // the refused one was cart status: the line stays until it is repeated, from the pane or the command
-  expect(await ui.find({ type: 'Text', text: /cart status was refused once/ })).toBeDefined()
-  await cmd($, 'cart status')
+  // the refused one was cart status; the next call, through the tool and another verb, takes the line away
   expect(await ui.find({ type: 'Text', text: /^The emulator ended at / })).toBeUndefined()
   await ui.unmount()
 })
@@ -1871,4 +1877,61 @@ test('an emulator start takes the line away, and nothing is refused after it', a
   const from = seen.calls.length
   expect(await cmd($, 'card ls')).not.toMatch(/nothing was sent/)
   expect(hostsSince(seen, from)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
+})
+
+// ---------------------------------------------------------------- final fix wave: a draw never spends the refusal
+
+test('a pane draw in the crash window spends no refusal: the next card ls is still refused and nothing is sent', async ($, on) => {
+  // The window (final review I1): the draw reads the target as emu just before serve's crash path sets it back to st
+  // and arms the refusal, and its later reads see st. A target read that answers emu once, after the crash path has
+  // run, puts the reads in that order.
+  let early: string | undefined
+  const { seen, serve, clock } = await underEmu($, on, { targetRead: () => { const t = early; early = undefined; return t } })
+  serve.send(...HATARI_DIED)
+  serve.end(3)
+  await clock.settle()
+  expect(seen.targets[seen.targets.length - 1]).toBe('st')
+  await quiet(seen)
+  early = 'emu'
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  // the draw took the early read (it saw emu once, then st) and was drawn, not skipped
+  expect(early).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /ATARI 1040ST/ })).toBeDefined()
+  await ui.unmount()
+  expect(seen.log.filter(l => /^\/atari .* refused once:/.test(l.text)).map(l => l.text)).toEqual([])
+  const from = seen.calls.length
+  expect(await cmd($, 'card ls')).toMatch(/^\/atari card ls: nothing was sent\. The emulator ended at \d\d:\d\d:\d\d UTC \(hatari exited, serve exit 3\)/)
+  expect(seen.calls.slice(from)).toEqual([])
+})
+
+test('an explicit target st after an unasked end takes the pane line away, before or after the refusal, and nothing is refused after it', async ($, on) => {
+  const { seen, serve, clock } = await underEmu($, on)
+  serve.send(...HATARI_DIED)
+  serve.end(3)
+  await clock.settle()
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = async () => (await ui.find({ type: 'Text', text: /^The emulator ended at / }))?.text
+  expect(await line()).toMatch(/The next cart, card, st or rc command is refused once/)
+  // before the refusal: the command
+  expect(await cmd($, 'target st')).toMatch(re(`target st: cart, card, st and rc reach the real cartridge at ${REAL} again`))
+  expect(await line()).toBeUndefined()
+  expect(await cmd($, 'status')).not.toMatch(/The emulator ended at/)
+  await quiet(seen)
+  let from = seen.calls.length
+  expect(await cmd($, 'card ls')).not.toMatch(/nothing was sent/)
+  expect(hostsSince(seen, from)).toEqual([{ script: 'card.py', host: REAL, env: REAL }])
+  // after the refusal: the tool
+  await startedCart($, serve)
+  expect(await cmd($, 'target emu')).toMatch(/^target emu:/)
+  serve.send(...HATARI_DIED)
+  serve.end(3)
+  await clock.settle()
+  await quiet(seen)
+  from = seen.calls.length
+  expect(await cmd($, 'st status')).toMatch(/^\/atari st status: nothing was sent\./)
+  expect(seen.calls.length).toBe(from)
+  expect(await line()).toMatch(/st status was refused once/)
+  expect(await tool($, { action: 'target', to: 'st' })).toMatch(/^target st:/)
+  expect(await line()).toBeUndefined()
+  await ui.unmount()
 })

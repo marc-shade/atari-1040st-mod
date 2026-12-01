@@ -163,11 +163,21 @@ A later install replaces the three kit files, reuses their temporary names, and 
 3. Copy `REMOTE.ACC`, `DESKTOP.INF` and `RCCHECK.TOS` from `D:\REMOTE\` to the root of `A:\`.
 4. Reboot with the floppy in drive A: so TOS loads the accessory.
 
-Start programs from A:, never from D:. On TOS 1.00 the DevOps v1.1.0 GEMDRIVE cannot start a program from D:
-(it asks TOS for a Pexec mode that TOS 1.04 introduced): the first try does nothing and keeps all free memory,
-the second can bomb. This is read from the firmware's source and matches the -32 measured on a real 1040ST for
-the runner's `run`; the desktop case itself has not been reproduced. The transport check `RCCHECK.TOS` is
-therefore run from the floppy.
+**On DevOps v1.1.0 these steps do not give working ST computer use, on the real ST or under `/atari target emu`.**
+REMOTE.ACC publishes `ACK.TXT` and `SCREEN.PI` by renaming a file on D:, and this firmware hands a rename of a D:
+path to TOS when D: is not the current drive (seen in Hatari with the program started from A:; section 10 and
+Gaps item 3 of [the protocol reference](docs/reference/md-devops-protocol.md)), so neither file reaches the card; a
+follow-up will make REMOTE.ACC write them in place, as `RCCHECK.TOS` already does.
+
+Start programs from A:, never from D:. On TOS 1.00 the DevOps v1.1.0 GEMDRIVE cannot start a program from D:. It
+asks TOS for Pexec mode 6, which TOS 1.04 introduced, and TOS 1.00 answers -32. Measured in Hatari with the real
+TOS 1.00 and the real DevOps ST code, for one 42-byte program launched from the desktop and one 36-byte program
+started by the runner ([report](docs/reports/2026-11-29-devops-tos100-launch.md)): each launch from a D: window
+(19 watched) never started the program and left all free memory taken, then the desktop took a bus error, after
+which GEM started again (18 of 19) or the 68000 halted (1 of 19). After a failed runner `run`, the next `load`
+halted the ST (6 of 6). **After a failed `run`, switch the ST off and on before loading any program.** None of
+this was run on the real ST, apart from the -32 a real 1040ST returned for `run`, and a launch from an A: window
+was not run either. The transport check `RCCHECK.TOS` is therefore run from the floppy.
 
 Use `/atari help rc` for the arguments. The `atari` tool exposes the same verbs as `rc_*` actions.
 
@@ -254,6 +264,10 @@ reach the real cartridge on the LAN.
   `--mem 2` or `4` with it, and never passes the C: boot.
 - `--cart-latency MS` (0 to 10000) makes the cartridge answer each command that much later; `--cart-mute N`
   leaves the Nth command (counted from 1) unanswered, so the ST's timeout path runs. Both need `--cart devops`.
+- It keeps its state across `/atari emu reset`, `--cold` included: the cartridge side runs on in serve, and what it
+  wrote into its window is loaded again with a cold reset, as for a cartridge powered from its own USB port. Only
+  `/atari emu stop` (then a new start) gives a fresh one. The reference does not say how the real cartridge is
+  powered, so a cold reset here does not model a cartridge that loses power with the ST.
 - The Emulator view shows a cartridge line (app, build, the mode the setup screen left it in, the card folder,
   the HTTP address, latency and mute) and the list of what is not emulated. `/atari emu status` says the same.
 
@@ -288,8 +302,10 @@ Which machine a verb reaches is the **target**:
   the first `cart`, `card`, `st` or `rc` command after it, typed, called through the tool or pressed in the pane,
   is refused once and sends nothing. The refusal names the time the mod saw the end and its cause, and says the
   next call goes to the real cartridge. A line under the pane's first row says the same; it stays until the
-  refused command is repeated or an emulator starts, and `/atari status` shows it too. `emu stop`, `/atari stop`
-  and the end of the session refuse nothing.
+  next `cart`, `card`, `st` or `rc` command after the refusal (any one, not only the refused one), `/atari target
+  st` or an emulator start, and `/atari status` shows it too. `/atari target st` before the refusal also takes it
+  away: nothing is refused after it. `emu stop`, `/atari stop` and the end of the session refuse nothing. Drawing
+  the pane never spends the refusal.
 - When the target moves, either way, what the pane and `/atari status` showed of a cartridge (which app runs,
   the DevOps status, the card listing, Booster's device page, the accessory's last answer) is cleared. What
   arrives after is labelled with its machine: the SidecarTridge box and the status line add `(emulated)` to the
@@ -369,12 +385,16 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   `SIDECART_HOST`. The mod has not driven a live serve with a cartridge inside a Claude Code session.
 - Under target emu the one job slot is shared: a job on the emulated cartridge holds off cartridge verbs of the
   real one (fm, menu push, studio build, lib verify) until it ends, and the other way round.
+- `st ramload` under target emu goes 8 KiB a chunk, and each chunk after the first took 11 to 14 ms in the Hatari
+  cases (workers100 and workers104, 2026-11-30), so a large load takes seconds: about 6 to 7 s for 4 MiB at that
+  rate (a load that large was not run). The real cartridge's rate was not measured.
 - The pane's SidecarTridge box, the Card view's listing and `/atari status`'s cartridge line show whichever
   cartridge answered last, labelled with its machine. Under target emu, an `fm` command (always the real
   cartridge) can put the real cartridge's state there; the label says so. A job started on one machine that
   goes on after the target moves writes its machine's state, labelled the same way.
-- The refusal after an unasked end is matched by action name (`card rm`, whatever its arguments), and its time is
-  when the mod saw the end, which for a reload is the first command after it.
+- After the one refusal that follows an unasked end, the next `cart`, `card`, `st` or `rc` command goes to the real
+  cartridge whatever it is, not only a repeat of the refused one. The time the refusal names is when the mod saw the
+  end, which for a reload is the first command after it.
 - `/atari stop` ends the emulator with the job, so a stopped job of the emulated cartridge frees its slot at once
   (no runner is left); waiting for the emulated runner after a stop is never exercised.
 - Whether looking up `127.0.0.1:PORT` as a host name (sidecart.py's debug tail, above) sends a DNS query to the

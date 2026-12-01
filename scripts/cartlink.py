@@ -22,8 +22,11 @@ the answer files, or nothing). Without the hold the ST spent tens of millisecond
 under GEMDRIVE's saved registers and overwrote TOS 1.04's AUTO basepage (task 3b report). Answers that are not ready
 at the hold (a --cart-latency) still go through the command fifo as `hatari-debug parse FILE`.
 
-Gaps / not covered: nothing here was run against Hatari (the next task starts it): the quoted-expression length of
-`savebin` and the `w` syntax follow the spike's real output and the task brief; see the smoke script's output in the task report.
+Gaps / not covered: the link has run against Hatari 2.6.1 only (atari/test_cart_hatari.py's cases); no other version.
+A send-entry breakpoint does not hold the ST, so serve can read a send's dump after the ST has gone on. A write frame
+that the runner's interrupt hook sends from the same code copy in that time saves its buffer over cart-buf-<copy>.bin
+before serve has read the first one's, and the first command then carries the hook's bytes. By the task 4 review's
+reading only two MEMINFO write frames can overlap that way; no Hatari run provoked it.
 The hold relies on two things seen with Hatari 2.6.1 only: its parse of a fifo blocks until a writer closes it, and the
 breakpoint's register dump reaches serve's pipe before Hatari blocks. A signal that interrupted Hatari's open of the
 hold would let the ST run on unanswered (Hatari prints "Interrupted system call"); serve then reports the failed

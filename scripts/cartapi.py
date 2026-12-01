@@ -88,7 +88,9 @@ The idle rule (P 7.4.0) is a socket timeout on the request and an upload body: i
 the RP's 4-second sweeper closes between 20 and 24 s, and it does not run while a handler waits for the ST or while an
 answer waits to be acknowledged (P counts no traffic in either direction; here such a connection is held until the
 peer acknowledges or closes, or the kernel gives up). lwIP's retransmission give-up is not modelled (P: its timing not
-determined); the host kernel's own give-up applies instead.
+determined); the host kernel's own give-up applies instead. The idle-limit test
+(test_a_silent_connection_is_closed_after_the_idle_limit) failed once during task 5 and passed 5 of 5 when rerun; that
+failure's output was not kept and its cause was never traced (lead ruling 37 (d)).
 """
 import collections
 import errno

@@ -455,13 +455,7 @@ class ConcurrencyTests(ApiCase):
         self.wait_sentinel(S_LOAD)
         t2, b2 = self.background("GET", "/api/v1/runner")
         time.sleep(0.2)
-        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as s:
-            try:
-                s.sendall(b"GET /api/v1/ping HTTP/1.1\r\nHost: x\r\n\r\n")
-                got = s.recv(4096)
-            except (ConnectionResetError, BrokenPipeError):
-                got = b""
-        self.assertEqual(got, b"")
+        self.assertTrue(self.refused())                     # a reset met inside connect() is the abort too (ruling 36)
         self.st(frame(DONE_LOAD, 0x7A000))
         for t in (t1, t2):
             t.join(5)
@@ -708,7 +702,7 @@ class ConcurrencyTests(ApiCase):
         time.sleep(0.2)
         self.assertTrue(self.refused())                     # the debug log and the silent one hold both slots
         silent.settimeout(5)
-        self.assertEqual(silent.recv(4096)[:0], b"")       # closed by the server (no answer is owed)
+        self.assertEqual(silent.recv(4096), b"")           # closed by the server, with no answer (none is owed)
         time.sleep(0.5)
         self.assertEqual(self.call("GET", "/api/v1/ping")[0], 200)
         log.settimeout(0.2)
