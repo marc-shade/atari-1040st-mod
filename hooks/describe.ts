@@ -1,5 +1,5 @@
 // What a worker's JSON lines say, as text for the command's reply and the tool's result.
-import type { EmulatedCart } from '../types'
+import type { EmulatedCart, LibraryShelf, StudioMenu } from '../types'
 import { arr, cfg, clock, n, o, optNum, optStr, s, size } from './state'
 import type { Ev } from './state'
 
@@ -205,7 +205,7 @@ export function describe(ev: Ev): string[] {
         ...es.map(e => `  ${n(e.n)}  ${s(e.label).padEnd(34)} ${s(e.path)}`)]
     }
     case 'build': return [`${s(ev.image)} built and on the card at ${s(ev.remote)}${ev.verified ? ', every file read back identical' : ' (A READ-BACK DIFFERED)'}`]
-    case 'title': return [`  ${`${s(ev.category)}/${s(ev.dir)}`.padEnd(18)} ${s(ev.title).padEnd(40)} ${s(ev.licence, '?').padEnd(14)} ${s(ev.rig, '?').padEnd(6)} ${s(ev.screen).padEnd(11)} ${s(ev.program)}`]
+    case 'title': return [`  ${`${s(ev.category)}/${s(ev.dir)}`.padEnd(18)} ${s(ev.title).padEnd(40)} ${s(ev.licence, '?').padEnd(14)} ${s(ev.rig, '?').padEnd(6)} ${s(ev.screen).padEnd(11)} ${s(ev.program)}${s(ev.vs) ? `   VS-1680: ${vsPhrase(s(ev.vs), s(ev.vs_basis))}` : ''}`]
     case 'shelf': {
       const cats = arr(ev.categories).map(o)
       return [`library ${s(ev.root)}: ${n(ev.titles)} titles, ${n(ev.files)} files, ${size(n(ev.bytes))}; ${arr(ev.held).length} more held back (not on the card)`,
@@ -334,4 +334,34 @@ export function render(ran: Ran, cap = 300): string {
     lines.push(ran.code === 0 ? 'done (the worker reported nothing)' : ran.code === 4 ? 'the worker refused these arguments (exit 4)' : `the worker ended with exit ${String(ran.code)}`)
   }
   return lines.length > cap ? [...lines.slice(0, cap), `... ${lines.length - cap} more lines`].join('\n') : lines.join('\n')
+}
+
+// ---------------------------------------------------------------- the Roland VS-1680
+
+/** What titles.tsv's vs column means to a person: spp, clock, no, or empty (not known). */
+export function vsMeaning(vs: string): string {
+  return vs === 'spp' ? 'follows clock and song position' : vs === 'clock' ? 'follows clock (starts from the top after a locate)'
+    : vs === 'no' ? 'does not follow' : 'not known'
+}
+
+/** How the vs value is known: hatari, docs, or neither. The real VS-1680 is never one of them. */
+export function vsBasisWord(basis: string): string {
+  return basis === 'hatari' ? 'Hatari' : basis === 'docs' ? 'docs' : ''
+}
+
+/** "follows clock and song position (Hatari)": the meaning and, when known, its basis. */
+export function vsPhrase(vs: string, basis: string): string {
+  const word = vsBasisWord(basis)
+  return `${vsMeaning(vs)}${word ? ` (${word})` : ''}`
+}
+
+/** The Studio view's one line: which STUDIO menu entries follow the VS-1680. A program the library does not hold simply never matches. */
+export function vsStudioLine(sh: LibraryShelf, menu: StudioMenu | null, cubase: { program: string; vs: string; basis: string }): string {
+  if (!sh) return 'read the library (h in Library) to see which entries follow the VS-1680'
+  const known = [...sh.vsPrograms, ...(cubase.vs === 'spp' || cubase.vs === 'clock' ? [{ program: cubase.program, title: 'Cubase Lite', vs: cubase.vs, basis: cubase.basis }] : [])]
+  const hits = (menu?.entries ?? []).flatMap(en => {
+    const f = known.find(k => k.program.toLowerCase() === en.path.toLowerCase())
+    return f ? [`${en.n} ${en.label} (${f.vs === 'spp' ? 'song position' : 'clock only'})`] : []
+  })
+  return hits.length ? `follow the VS-1680: ${hits.join(', ')}` : 'no menu entry is marked to follow the VS-1680'
 }

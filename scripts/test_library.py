@@ -89,6 +89,46 @@ class LibraryCase(unittest.TestCase):
         return FakeCard({"/SOFTWARE/SEQ/ALPHA/ALPHA.PRG": b"A" * 64, "/SOFTWARE/SEQ/ALPHA/DATA/SONG.MID": b"M" * 10})
 
 
+class StatusVsTest(LibraryCase):
+    def titles(self, *rows):
+        with open(library.TITLES, "w", encoding="utf-8") as f:
+            f.write("# category\tdir\ttitle\tprogram\tlicence\trig\tscreen\tnote\tvs\tvs_basis\n")
+            for r in rows:
+                f.write("\t".join(r) + "\n")
+
+    def title_event(self):
+        code, events = self.main("status")
+        self.assertEqual(code, 0)
+        return [e for e in events if e["ev"] == "title" and e["dir"] == "ALPHA"][0]
+
+    def test_a_ten_column_row_carries_vs_and_its_basis(self):
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n", "spp", "hatari"))
+        e = self.title_event()
+        self.assertEqual((e["vs"], e["vs_basis"]), ("spp", "hatari"))
+
+    def test_an_eight_column_row_reads_empty(self):
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n"))
+        e = self.title_event()
+        self.assertEqual((e["vs"], e["vs_basis"]), ("", ""))
+        self.assertEqual(e["note"], "n")
+
+    def test_mixed_case_reads_lower_case(self):
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n", "SPP", "Docs"))
+        e = self.title_event()
+        self.assertEqual((e["vs"], e["vs_basis"]), ("spp", "docs"))
+
+    def test_unknown_values_read_empty(self):
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n", "maybe", "guess"))
+        e = self.title_event()
+        self.assertEqual((e["vs"], e["vs_basis"]), ("", ""))
+
+    def test_clock_and_no_are_kept(self):
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n", "clock", ""))
+        self.assertEqual(self.title_event()["vs"], "clock")
+        self.titles(("SEQ", "ALPHA", "Alpha", "ALPHA.PRG", "free", "d20", "any", "n", "no", "docs"))
+        self.assertEqual(self.title_event()["vs"], "no")
+
+
 class VerifyTest(LibraryCase):
     def test_a_category_the_library_does_not_have_is_an_error_not_a_complete_check(self):
         code, evs = self.main("verify", "--cat", "SEQUENCERS", card=self.card_with_library())

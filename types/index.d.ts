@@ -215,6 +215,10 @@ export type LibraryShelf = {
   /** titles the table marks for the D-20, and for the Juno-60, as "Title (licence)" */
   d20: string[]
   juno: string[]
+  /** titles that follow a Roland VS-1680's MIDI clock, as "Title: follows clock and song position (Hatari)" */
+  vs: string[]
+  /** the same titles by program (the D: path the title event carries), for matching STUDIO menu entries; vs is spp or clock */
+  vsPrograms: { program: string; title: string; vs: string; basis: string }[]
   at: number
 } | null
 

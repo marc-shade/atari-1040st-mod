@@ -6,7 +6,7 @@ its drive A:), a USB floppy drive on the host, floppy image files, a STUDIO boot
 It also runs an emulated ST (Hatari on the host) live in its pane, driven with the same verbs as the real one.
 
 It was built on one rig: an Atari 1040ST (TOS 1.00 ROM, 1 MB, colour monitor, one double-density drive), a Roland
-D-20, a Roland Juno-60 behind a MIDI adapter, and a SidecarTridge Multi-device on the LAN. The Rig view and some
+D-20, a Roland Juno-60 behind a MIDI adapter, a Roland VS-1680 multitrack recorder, and a SidecarTridge Multi-device on the LAN. The Rig view and some
 help texts describe that rig.
 
 It adds three things:
@@ -48,7 +48,14 @@ with `marc-shade/atari-1040st-mod`, then Add plugin.
   because programs the DevOps runner starts under that ROM crashed here.
 - For `studio build`: STUDIO.PRG in `tools/` (`bash atari/build.sh ~/atari-st/tools studio`) and your own boot
   disk recipe at `build/mkstudio.sh` in the data folder. It is called with the image path to write.
-- For `lib`: your own software library folder. No software is shipped.
+- For `lib`: your own software library folder. No software is shipped. Its `titles.tsv` has the columns category, dir, title,
+  program, licence, rig, screen, note, vs, vs_basis. `vs` says whether a sequencer follows a Roland VS-1680's MIDI clock:
+  `spp` (clock and song position), `clock` (clock only; it starts from the top after a locate), `no`, or empty (not known).
+  `vs_basis` says how that is known: `hatari` or `docs`. A file with only the first eight columns still loads, with both empty.
+  `/atari lib titles vs` lists the titles that follow the VS-1680; `spp` and `clock` pick the kind.
+- The Rig view shows a Roland VS-1680 card (wiring, the settings to make on the VS, the library titles that follow it) and the
+  Studio view has one line naming the STUDIO menu entries that follow it. Both say what they rest on; neither claims the real
+  VS-1680 was tested.
 
 ## Settings
 
@@ -406,6 +413,10 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - Factory reset and firmware upgrade of the cartridge are not offered; Booster's own page has them.
 - The cartridge's pages have no login. Keep it on a trusted LAN.
 - The Juno-60's MIDI adapter is not identified, so the Rig view says only what is known about it.
+- The VS-1680 card rests on Roland's Owner's Manual and Appendices (pages cited on the card); nothing was tried on the real
+  VS-1680. How the D-20 and Juno-60 reach the ST's single MIDI IN now that the VS's OUT is wired to it is not recorded.
+- Which titles follow the VS-1680 is only as good as the `vs` column. Until a title has a value, the pane says "not known", not
+  "does not follow". Cubase Lite is outside titles.tsv; its value is one constant in the mod (`CUBASE_LITE_VS`), empty so far.
 - STPROBE on the real 1040ST (TOS 1.00, DevOps v1.1.0, 2026-11-23): three runs under ROM TOS, started by hand
   with the EmuTOS step switched off, each delivered an intact report over the debug stream (the ROM checksum
   equals the ROM dump, the card read rate was measured). None of them returned to DevOps. With a report file, the

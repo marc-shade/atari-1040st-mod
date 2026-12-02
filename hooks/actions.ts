@@ -85,6 +85,13 @@ export const RIG: { key: string; title: string; lines: string[] }[] = [
     'answers to (which channel, notes only or more) is not known. Until the adapter is identified, treat the Juno as a note receiver:',
     'sequencers, arpeggiators and trackers with MIDI out can play it.',
   ] },
+  { key: 'vs1680', title: 'Roland VS-1680', lines: [
+    'MIDI both ways (Marc, 2026-12-01): VS OUT to ST IN, ST OUT to VS IN. How the D-20 and Juno-60 reach the ST\'s one MIDI IN now is not recorded.',
+    'The VS is the master: it cannot follow MIDI Clock, only MTC. The ST sequencer follows the VS\'s clock and song position.',
+    'On the VS: SHIFT+F5 SYSTEM, F4 MIDI, MIDI Thru = Out. SHIFT+EXT SYNC: Sync Source INT, Sync Gen MIDIclk (tempo map) or SyncTr (sync track).',
+    'It then sends Clock, Start, Continue, Stop and Song Position Pointer, the pointer before it runs and after a locate (Owner\'s Manual p.128-131, Appendices p.35).',
+    'On the ST: set the sequencer to external MIDI clock. Nothing here was tried on the real VS-1680.',
+  ] },
   { key: 'cart', title: 'SidecarTridge Multi-device', lines: [
     'One app runs at a time. Booster (the app manager) launches them: DevOps (the card folder and the runner: the only app that runs',
     'programs on the ST), File Manager (the whole card, image tools, downloads), Drives Emulator (studio mode: no network), and the rest.',
@@ -100,6 +107,9 @@ export const RIG: { key: string; title: string; lines: string[] }[] = [
     'Image files on this host: floppies/ under the data folder, which `/atari status` names (`img` verbs make, fill, list, convert and compare them).',
   ] },
 ]
+
+/** Cubase Lite sits outside titles.tsv (CUBLITE), so what is known of it against the VS-1680 is kept here. vs is spp | clock | no, or '' until a Hatari check says. */
+export const CUBASE_LITE_VS: { program: 'D:\\CUBLITE\\CB_LITE.PRG'; vs: string; basis: string } = { program: 'D:\\CUBLITE\\CB_LITE.PRG', vs: '', basis: '' }
 
 export function rigText(): string {
   return RIG.map(c => [c.title, ...c.lines.map(l => `  ${l}`)].join('\n')).join('\n\n')
@@ -220,7 +230,7 @@ export const SPECS: Spec[] = [
   { group: 'top', verb: 'status', usage: '', help: 'summary: cartridge mode, menu, library, drives, the running job, the last disk job' },
   { group: 'top', verb: 'stop', usage: '', help: 'stop the running job (a program already started on the ST runs to its end) and the emulator' },
   { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig|emulator', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
-  { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, the cartridge, the floppy paths' },
+  { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, VS-1680, the cartridge, the floppy paths' },
   { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
   { group: 'top', verb: 'target', usage: 'emu|st', pos: ['to'], need: ['to'],
     help: 'which cartridge cart, card, st and rc reach: emu, the emulated cartridge of an emulator started with --cart devops, or st, the real one (the default; ' +
@@ -502,7 +512,7 @@ export const SPECS: Spec[] = [
 
   // ---- the library
   { group: 'lib', verb: 'status', usage: '', help: 'the library on this host by category: titles, how many suit the rig, how many need mono' },
-  { group: 'lib', verb: 'titles', usage: '[FILTER]', help: 'titles with licence, rig fit, screen and program: a category (SEQ, TRACKER, CHIP, ...), any | d20 | juno | other, mono, shareware, part of a title, or all', pos: ['filter'] },
+  { group: 'lib', verb: 'titles', usage: '[FILTER]', help: 'titles with licence, rig fit, screen and program: a category (SEQ, TRACKER, CHIP, ...), any | d20 | juno | other, mono, shareware, part of a title, vs (follows a VS-1680) | spp (clock and song position) | clock (clock only), or all', pos: ['filter'] },
   { group: 'lib', verb: 'programs', usage: '[CAT/]DIR', help: 'the programs of one title as D: paths, ready for a menu entry', pos: ['title'], need: ['title'],
     plan: (i => ({ script: 'library.py', args: ['programs', v(i.title)], local: true })) },
   { group: 'lib', verb: 'verify', usage: '[--fix] [--cat C] [--title DIR]', help: 'compare the library with the card; --fix uploads what is missing or differs',

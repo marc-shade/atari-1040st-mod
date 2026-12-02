@@ -5,6 +5,8 @@
 import type { On } from 'claude-code'
 import { expect, test } from 'claude-code/testing'
 
+import { vsStudioLine } from './describe'
+
 const PANE = {
   plugin: 'atari-1040st',
   component: 'Pane',
@@ -162,7 +164,7 @@ type Seen = { ran: string[]; spawned: string[] }
 // Nothing sits beneath the plugin in a test: these hooks stand for the engine, and answer by the worker in the argv.
 const SETTINGS_PATH = '/home/user/.config/atari-1040st/settings.env'
 
-function engine(on: On, mode: Mode = 'devops', settings?: string, clickTimeout = false): Seen {
+function engine(on: On, mode: Mode = 'devops', settings?: string, clickTimeout = false, lines?: { menu?: string; library?: string }): Seen {
   const seen: Seen = { ran: [], spawned: [] }
   // The home folder, and the per-machine settings file: missing unless a test hands one in.
   on('env.get', (_, e) => ({ value: e.name === 'HOME' ? '/home/user' : undefined }))
@@ -184,9 +186,9 @@ function engine(on: On, mode: Mode = 'devops', settings?: string, clickTimeout =
     if (argv.includes('floppylab.py')) out = PROBE_LINE
     else if (argv.includes('card.py')) out = argv.includes('"detect"') ? cartridgeLine(mode) : LISTING_LINE
     else if (argv.includes('booster.py')) out = APPS_LINES
-    else if (argv.includes('studio.py')) out = MENU_LINE
+    else if (argv.includes('studio.py')) out = lines?.menu ?? MENU_LINE
     else if (argv.includes('sidecart.py')) out = SIDECART_LINE
-    else if (argv.includes('library.py')) out = LIBRARY_LINES
+    else if (argv.includes('library.py')) out = lines?.library ?? LIBRARY_LINES
     else if (argv.includes('stdisk.py')) out = SHELF_LINE
     else if (argv.includes('stprobe.py')) out = argv.includes('"list"') ? PROBE_LIST_LINES : argv.includes('"show"') ? PROBE_SHOW_LINE : PROBE_DIFF_LINE
     else if (argv.includes('remote.py')) out = argv.includes('"shot"') ? REMOTE_SHOT_LINE : argv.includes('"status"') ? REMOTE_STATUS_LINE
@@ -648,4 +650,137 @@ test('on target st, the default, the first line names no target and the cartridg
     expect(a).toContain('"--host","192.0.2.77"')
     expect(a).toContain('"SIDECART_HOST":"192.0.2.77"')
   }
+})
+
+// Roland VS-1680: a library whose titles say whether they follow its clock (library.py status title events: vs, vs_basis),
+// and a STUDIO menu over them: one that follows with song position, one clock only, one that does not, one not in the library
+// (Cubase Lite, whose result is a constant), and one on A:.
+const vsTitle = (dir: string, name: string, program: string, vs: string, basis: string) =>
+  JSON.stringify({ ev: 'title', category: 'SEQ', dir, title: name, licence: 'free', rig: 'any', screen: '', program, vs, vs_basis: basis })
+const VS_LIBRARY = [
+  JSON.stringify({ ev: 'shelf', root: '/home/user/atari-st/software', titles: 4, files: 40, bytes: 4000, categories: [], held: [] }),
+  vsTitle('MTPRO', 'Master Tracks Pro 3.6', 'D:\\SOFTWARE\\SEQ\\MTPRO\\MTPRO.PRG', 'spp', 'hatari'),
+  vsTitle('SWEET16', 'Sweet Sixteen', 'D:\\SOFTWARE\\SEQ\\SWEET16\\SWEET16.PRG', 'clock', 'docs'),
+  vsTitle('CHAOS', 'Chaos Seq', 'D:\\SOFTWARE\\SEQ\\CHAOS\\CHAOS.PRG', 'no', 'docs'),
+  vsTitle('UNSURE', 'Unsure Seq', 'D:\\SOFTWARE\\SEQ\\UNSURE\\UNSURE.PRG', '', ''),
+].join('\n')
+const VS_MENU = JSON.stringify({
+  ev: 'menu', file: '/x/STUDIO.INF', remote: '/STUDIO.INF', wait: 10, source: 'local',
+  entries: [
+    { n: 1, label: 'Cubase Lite', path: 'D:\\CUBLITE\\CB_LITE.PRG' },
+    { n: 2, label: 'Master Tracks', path: 'D:\\SOFTWARE\\SEQ\\MTPRO\\mtpro.prg' },
+    { n: 3, label: 'Sweet 16', path: 'D:\\SOFTWARE\\SEQ\\SWEET16\\SWEET16.PRG' },
+    { n: 4, label: 'Chaos', path: 'D:\\SOFTWARE\\SEQ\\CHAOS\\CHAOS.PRG' },
+    { n: 5, label: 'MIDI Spy', path: 'A:\\SPY.PRG' },
+  ],
+  card_same: null, card_error: null,
+})
+const VS_LINES = { library: VS_LIBRARY, menu: VS_MENU }
+
+test('the VS-1680 is a rig card with its wiring, settings and what was not tried', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const rig = (await $.command.run({ command: 'atari', args: 'rig', ...TYPED })).text ?? ''
+  expect(rig).toContain('Roland VS-1680')
+  expect(rig).toContain('VS OUT to ST IN, ST OUT to VS IN')
+  expect(rig).toContain('MIDI Thru = Out')
+  expect(rig).toContain('Song Position Pointer')
+  expect(rig).toMatch(/Nothing here was tried on the real VS-1680/)
+  expect(rig).not.toContain('\u2014')
+  expect(rig.indexOf('Roland VS-1680')).toBeGreaterThan(rig.indexOf('Juno-60'))
+})
+
+test('the Rig view lists the titles that follow the VS-1680 with their basis, and says what Cubase Lite is known to do', async ($, on) => {
+  engine(on, 'devops', undefined, false, VS_LINES)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  await $.command.run({ command: 'atari', args: 'view rig', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const card = (await ui.find({ type: 'Text', text: /follow it in the library/ }))?.text ?? ''
+  expect(card).toContain('Master Tracks Pro 3.6: follows clock and song position (Hatari)')
+  expect(card).toContain('Sweet Sixteen: follows clock (starts from the top after a locate) (docs)')
+  expect(card).not.toContain('Chaos Seq')
+  expect(card).not.toContain('Unsure Seq')
+  expect((await ui.find({ type: 'Text', text: /Cubase Lite: not known/ }))?.text).toMatch(/not known \(no check has been made\)/)
+  await ui.unmount()
+})
+
+test('the Rig view says nothing is marked when no title follows the VS-1680', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  await $.command.run({ command: 'atari', args: 'view rig', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /follow it in the library/ }))?.text).toMatch(/follow it in the library: nothing marked yet/)
+  await ui.unmount()
+})
+
+test('the Studio line names the menu entries that follow the VS-1680 and ignores entries outside the library (Cubase Lite, A:)', async ($, on) => {
+  engine(on, 'devops', undefined, false, VS_LINES)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'menu show', ...TYPED })
+  await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = (await ui.find({ type: 'Text', text: /VS-1680/ }))?.text ?? ''
+  expect(line).toContain('2 Master Tracks (song position)')
+  expect(line).toContain('3 Sweet 16 (clock only)')
+  for (const not of ['Cubase Lite', 'Chaos', 'MIDI Spy']) expect(line).not.toContain(not)
+  await ui.unmount()
+})
+
+test('while the shelf is unread the Studio line says how to read it and never that none follow', async ($, on) => {
+  // a library worker that answers nothing leaves the shelf unread
+  engine(on, 'devops', undefined, false, { menu: VS_MENU, library: '' })
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'menu show', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = (await ui.find({ type: 'Text', text: /VS-1680/ }))?.text ?? ''
+  expect(line).toMatch(/read the library \(h in Library\) to see which entries follow the VS-1680/)
+  expect(line).not.toMatch(/no menu entry/)
+  await ui.unmount()
+})
+
+test('the Studio line says no entry follows the VS-1680 when the shelf is read and none matches', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'menu show', ...TYPED })
+  await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /VS-1680/ }))?.text).toMatch(/no menu entry is marked to follow the VS-1680/)
+  await ui.unmount()
+})
+
+test('lib titles vs lists the titles that follow the VS-1680; spp and clock pick the kind; no and empty never match', async ($, on) => {
+  engine(on, 'devops', undefined, false, VS_LINES)
+  await $.session.start(START)
+  const vs = (await $.command.run({ command: 'atari', args: 'lib titles vs', ...TYPED })).text ?? ''
+  expect(vs).toMatch(/2 titles for "vs"/)
+  expect(vs).toContain('Master Tracks Pro 3.6')
+  expect(vs).toContain('Sweet Sixteen')
+  expect(vs).not.toContain('Chaos Seq')
+  expect(vs).not.toContain('Unsure Seq')
+  const spp = (await $.command.run({ command: 'atari', args: 'lib titles spp', ...TYPED })).text ?? ''
+  expect(spp).toMatch(/1 titles for "spp"/)
+  expect(spp).toContain('Master Tracks Pro 3.6')
+  expect(spp).not.toContain('Sweet Sixteen')
+  const clock = (await $.command.run({ command: 'atari', args: 'lib titles clock', ...TYPED })).text ?? ''
+  expect(clock).toContain('Sweet Sixteen')
+  expect(clock).not.toContain('Master Tracks')
+  expect(vs).toMatch(/Master Tracks Pro 3\.6.*song position \(Hatari\)/)
+})
+
+test('a library with no vs column at all reads as not known: no follower, no crash', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  expect((await $.command.run({ command: 'atari', args: 'lib titles vs', ...TYPED })).text).toMatch(/no title matches "vs"/)
+})
+
+test('Cubase Lite is named on the Studio line once its constant says it follows, and only then', () => {
+  const sh = { root: '/r', titles: 0, files: 0, bytes: 0, held: 0, categories: [], d20: [], juno: [], vs: [], vsPrograms: [], at: 0 }
+  const menu = { entries: [{ n: 1, label: 'Cubase Lite', path: 'D:\\CUBLITE\\CB_LITE.PRG' }] } as never
+  const cub = { program: 'D:\\CUBLITE\\CB_LITE.PRG' as const, vs: '', basis: '' }
+  expect(vsStudioLine(sh, menu, cub)).toBe('no menu entry is marked to follow the VS-1680')
+  expect(vsStudioLine(sh, menu, { ...cub, vs: 'clock', basis: 'hatari' })).toBe('follow the VS-1680: 1 Cubase Lite (clock only)')
+  expect(vsStudioLine(sh, menu, { ...cub, vs: 'no', basis: 'hatari' })).toBe('no menu entry is marked to follow the VS-1680')
+  expect(vsStudioLine(null, menu, cub)).toMatch(/^read the library/)
 })

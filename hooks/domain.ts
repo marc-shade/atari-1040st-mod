@@ -5,7 +5,7 @@ import type {
   AtariJob, AtariView, CartridgeApp, CartridgeState, DevopsState, DiskMap, DiskMedia, DiskOp, DiskResult, DiskRunner, DiskSource,
   DiskTrack, ImageShelf, LibraryCheck, LibraryShelf, MidiPorts, StudioMenu, TrackState, UsbDrive,
 } from '../types'
-import { describe, render } from './describe'
+import { describe, render, vsPhrase } from './describe'
 import type { Ran } from './describe'
 import { emuHeld, emuStop, targetLine } from './emu'
 import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, realRoute, release, s, size, slot, stamp } from './state'
@@ -17,7 +17,7 @@ const cartridge = atom({ plugin: 'atari-1040st', key: 'cartridge' } as const, nu
 const devops = atom({ plugin: 'atari-1040st', key: 'devops' } as const, null as DevopsState, { shape: 'devops-1' })
 const menu = atom({ plugin: 'atari-1040st', key: 'menu' } as const, null as StudioMenu, { shape: 'menu-1' })
 const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null as LibraryCheck, { shape: 'library-1' })
-const shelf = atom({ plugin: 'atari-1040st', key: 'shelf' } as const, null as LibraryShelf, { shape: 'shelf-1' })
+const shelf = atom({ plugin: 'atari-1040st', key: 'shelf' } as const, null as LibraryShelf, { shape: 'shelf-2' })
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
 const midi = atom({ plugin: 'atari-1040st', key: 'midi' } as const, null as MidiPorts, { shape: 'midi-1' })
 const drive = atom({ plugin: 'atari-1040st', key: 'drive' } as const, null as UsbDrive, { shape: 'drive-1' })
@@ -493,6 +493,7 @@ function asShelf(ran: Ran): LibraryShelf {
   const ev = ran.events.find(e => e.ev === 'shelf')
   if (!ev) return null
   const titles = ran.events.filter(e => e.ev === 'title')
+  const followers = titles.filter(t => t.vs === 'spp' || t.vs === 'clock')
   const named = (rig: string) => titles.filter(t => t.rig === rig).map(t => `${s(t.title)}${t.licence && t.licence !== 'free' ? ` (${s(t.licence)})` : ''}`)
   return {
     root: s(ev.root), titles: n(ev.titles), files: n(ev.files), bytes: n(ev.bytes), held: arr(ev.held).length, at: now(),
@@ -500,6 +501,8 @@ function asShelf(ran: Ran): LibraryShelf {
       category: s(c.category), name: s(c.name), titles: n(c.titles), files: n(c.files), bytes: n(c.bytes), rig: n(c.rig), other: n(c.other), mono: n(c.mono),
     })),
     d20: named('d20'), juno: named('juno'),
+    vs: followers.map(t => `${s(t.title)}: ${vsPhrase(s(t.vs), s(t.vs_basis))}`),
+    vsPrograms: followers.filter(t => s(t.program)).map(t => ({ program: s(t.program), title: s(t.title), vs: s(t.vs), basis: s(t.vs_basis) })),
   }
 }
 
@@ -512,9 +515,11 @@ export async function libStatus($: Dollar, filter?: string): Promise<string> {
   // a worker that failed is not an empty search: show what it said
   if (!sh || ran.code !== 0) return `the library could not be read: ${render(ran)}`
   const f = filter.toLowerCase()
-  const hit = ran.events.filter(e => e.ev === 'title' && (f === 'all' ||
+  // vs, spp and clock ask about the VS-1680 column only: a title that merely has "clock" in its name is not a follower
+  const vsAsk = f === 'vs' || f === 'spp' || f === 'clock'
+  const hit = ran.events.filter(e => e.ev === 'title' && (vsAsk ? (f === 'vs' ? e.vs === 'spp' || e.vs === 'clock' : e.vs === f) : f === 'all' ||
     [e.category, e.rig, e.licence, e.screen, e.dir].some(x => s(x).toLowerCase() === f) || s(e.title).toLowerCase().includes(f)))
-  if (hit.length === 0) return `no title matches "${filter}" (a category such as SEQ, a rig fit any | d20 | juno | other, a licence, a screen such as mono, part of a title, or all)`
+  if (hit.length === 0) return `no title matches "${filter}" (a category such as SEQ, a rig fit any | d20 | juno | other, a licence, a screen such as mono, part of a title, vs | spp | clock for the titles that follow a VS-1680, or all)`
   return [`${hit.length} titles for "${filter}":   CATEGORY/DIR, title, licence, rig, screen, program on D:`, ...hit.flatMap(describe)].join('\n')
 }
 

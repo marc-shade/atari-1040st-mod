@@ -6,13 +6,13 @@ import type {
   AtariTarget, AtariView, CardListing, TargetFallback, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
   EmulatorState, ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
 } from '../types'
-import { RIG } from './actions'
+import { CUBASE_LITE_VS, RIG } from './actions'
 import {
   atariImage, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts, stopRunning, usbImage,
   usbProbe, usbWatch,
 } from './domain'
 import { emuInsertUsb } from './emuusb'
-import { cartLine, notEmulatedLine } from './describe'
+import { cartLine, notEmulatedLine, vsPhrase, vsStudioLine } from './describe'
 import {
   cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, fallbackLine, gridFor, liveCart, pictureMode, readCells, routeFor, syncView, terminalPictures,
 } from './emu'
@@ -27,7 +27,7 @@ const devops = atom({ plugin: 'atari-1040st', key: 'devops' } as const, null as 
 const listing = atom({ plugin: 'atari-1040st', key: 'listing' } as const, null as CardListing, { shape: 'listing-1' })
 const menu = atom({ plugin: 'atari-1040st', key: 'menu' } as const, null as StudioMenu, { shape: 'menu-1' })
 const library = atom({ plugin: 'atari-1040st', key: 'library' } as const, null as LibraryCheck, { shape: 'library-1' })
-const shelf = atom({ plugin: 'atari-1040st', key: 'shelf' } as const, null as LibraryShelf, { shape: 'shelf-1' })
+const shelf = atom({ plugin: 'atari-1040st', key: 'shelf' } as const, null as LibraryShelf, { shape: 'shelf-2' })
 const images = atom({ plugin: 'atari-1040st', key: 'images' } as const, null as ImageShelf, { shape: 'images-1' })
 const midi = atom({ plugin: 'atari-1040st', key: 'midi' } as const, null as MidiPorts, { shape: 'midi-1' })
 const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as RemoteState, { shape: 'remote-1' })
@@ -235,6 +235,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
 
     const studioPage = async () => {
       const mn = await read($, menu)
+      const sh = await read($, shelf)
       return (
         <Box flexDirection="column" marginTop={1}>
           <Box flexDirection="column" borderStyle="round" borderColor={mn?.cardSame === false ? 'warning' : 'subtle'} paddingX={1}>
@@ -255,6 +256,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             ))}
             {mn && <Text dimColor>  S  SidecarTridge setup (X there: Booster)   Q  desktop</Text>}
           </Box>
+          <Text dimColor wrap="wrap">{vsStudioLine(sh, mn ?? null, CUBASE_LITE_VS)}</Text>
           <Text dimColor wrap="wrap">Studio mode: the Drives Emulator boots /FLOPPIES/STUDIO.ST (TOS 1.04 into RAM, then this menu). Edit with /atari menu add | set | rm | wait, then push; the ST reads the list at its next boot or menu return.</Text>
           <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
             <Button key="menu" hotkey="l" onPress={press('menu', () => menuRun($, realManage ? ['show', '--card'] : ['show']))}>Menu</Button>
@@ -428,7 +430,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
     const rigPage = async () => {
       const sh = await read($, shelf)
       const mp = await read($, midi)
-      const cards = RIG.filter(x => x.key === 'st' || x.key === 'd20' || x.key === 'juno')
+      const cards = RIG.filter(x => x.key === 'st' || x.key === 'd20' || x.key === 'juno' || x.key === 'vs1680')
       return (
         <Box flexDirection="column" marginTop={1}>
           {cards.map(card => (
@@ -436,6 +438,8 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
               <Text weight="bold">{card.title}</Text>
               {card.lines.map(line => <Text dimColor wrap="wrap">{line}</Text>)}
               {card.key === 'd20' && sh && <Text wrap="wrap"><Text dimColor>in the library for it: </Text>{sh.d20.length ? sh.d20.join(', ') : 'nothing marked'}</Text>}
+              {card.key === 'vs1680' && sh && <Text wrap="wrap"><Text dimColor>follow it in the library: </Text>{sh.vs.length ? sh.vs.join('; ') : 'nothing marked yet'}</Text>}
+              {card.key === 'vs1680' && <Text wrap="wrap"><Text dimColor>Cubase Lite: </Text>{vsPhrase(CUBASE_LITE_VS.vs, CUBASE_LITE_VS.basis)}{CUBASE_LITE_VS.vs ? '' : ' (no check has been made)'}</Text>}
               {card.key === 'juno' && sh && <Text wrap="wrap"><Text dimColor>in the library for it: </Text>{sh.juno.length ? sh.juno.join(', ') : 'nothing marked'}</Text>}
             </Box>
           ))}

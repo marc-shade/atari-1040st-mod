@@ -5,8 +5,10 @@ The library lives in $ATARI_LIBRARY/<CATEGORY>/<DIR8>/ (the original archives, S
 with the licence wording, and files/ = what goes to the card). On the card a title is
 /SOFTWARE/<CATEGORY>/<DIR8>/** (D:\\SOFTWARE\\... on the ST), every name mapped to upper-case 8.3.
 Cubase Lite keeps its older place: sequencers/cubase-lite/CUBLITE -> /CUBLITE.
-titles.tsv (category, dir, title, program, licence, rig, screen, note) says what each title is,
+titles.tsv (category, dir, title, program, licence, rig, screen, note, vs, vs_basis) says what each title is,
 whether it suits the rig (Roland D-20, Juno-60 through a MIDI adapter) and which monitor it needs;
+vs says whether a sequencer follows a Roland VS-1680's MIDI clock (spp = clock and song position, clock = clock only, no, empty = not known)
+and vs_basis how that is known (hatari, docs); older rows with 8 columns read both as empty.
 manifest.tsv keeps the download URL and the page the licence wording was read on.
 
 Verbs (JSON Lines out, one {"ev": ...} per line):
@@ -72,8 +74,13 @@ def categories():
     return sorted(found, key=lambda c: (ORDER.index(c) if c in ORDER else len(ORDER), c))
 
 
+VS_VALUES = ("spp", "clock", "no")
+VS_BASES = ("hatari", "docs")
+
+
 def read_titles():
-    """{(category, dir): {title, program, licence, rig, screen, note}} from titles.tsv."""
+    """{(category, dir): {title, program, licence, rig, screen, note, vs, vs_basis}} from titles.tsv.
+    vs is spp|clock|no and vs_basis hatari|docs, lower case; anything else (or a missing column) reads as ""."""
     out = {}
     if not os.path.exists(TITLES):
         return out
@@ -81,8 +88,10 @@ def read_titles():
         for line in f:
             if not line.strip() or line.startswith("#"):
                 continue
-            p = (line.rstrip("\n").split("\t") + [""] * 8)[:8]
-            out[(p[0], p[1])] = {"title": p[2], "program": p[3], "licence": p[4], "rig": p[5], "screen": p[6], "note": p[7]}
+            p = (line.rstrip("\n").split("\t") + [""] * 10)[:10]
+            vs, basis = p[8].strip().lower(), p[9].strip().lower()
+            out[(p[0], p[1])] = {"title": p[2], "program": p[3], "licence": p[4], "rig": p[5], "screen": p[6], "note": p[7],
+                                 "vs": vs if vs in VS_VALUES else "", "vs_basis": basis if basis in VS_BASES else ""}
     return out
 
 
@@ -148,6 +157,7 @@ def cmd_status():
             progs = title_programs(cat, app)
             emit("title", category=cat, dir=app, title=m.get("title") or app, licence=m.get("licence") or "",
                  rig=m.get("rig") or "", screen=m.get("screen") or "", note=m.get("note") or "",
+                 vs=m.get("vs") or "", vs_basis=m.get("vs_basis") or "",
                  program=(f"D:\\SOFTWARE\\{cat}\\{app}\\{m['program']}" if m.get("program") else (progs[0] if len(progs) == 1 else "")),
                  programs=len(progs), files=len(paths), bytes=size)
             s = shelf.setdefault(cat, {"category": cat, "name": CATEGORY_NAMES.get(cat, cat.lower()), "titles": 0, "files": 0,
