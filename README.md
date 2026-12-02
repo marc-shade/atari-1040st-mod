@@ -52,7 +52,9 @@ with `marc-shade/atari-1040st-mod`, then Add plugin.
   program, licence, rig, screen, note, vs, vs_basis. `vs` says whether a sequencer follows a Roland VS-1680's MIDI clock:
   `spp` (clock and song position), `clock` (clock only; it starts from the top after a locate), `no`, or empty (not known).
   `vs_basis` says how that is known: `hatari` or `docs`. A file with only the first eight columns still loads, with both empty.
-  `/atari lib titles vs` lists the titles that follow the VS-1680; `spp` and `clock` pick the kind.
+  `/atari lib titles vs` lists the titles that follow the VS-1680; `spp` and `clock` pick the kind. These three words match the
+  `vs` column only, never title names. A follower needs a `program` value in titles.tsv to appear on the Studio line, which
+  matches menu entries by that program's D: path.
 - The Rig view shows a Roland VS-1680 card (wiring, the settings to make on the VS, the library titles that follow it) and the
   Studio view has one line naming the STUDIO menu entries that follow it. Both say what they rest on; neither claims the real
   VS-1680 was tested.

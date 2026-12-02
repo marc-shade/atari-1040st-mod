@@ -784,3 +784,16 @@ test('Cubase Lite is named on the Studio line once its constant says it follows,
   expect(vsStudioLine(sh, menu, { ...cub, vs: 'no', basis: 'hatari' })).toBe('no menu entry is marked to follow the VS-1680')
   expect(vsStudioLine(null, menu, cub)).toMatch(/^read the library/)
 })
+
+test('with the shelf read but the STUDIO menu not, the Studio line says the menu is unread, never that no entry follows', async ($, on) => {
+  engine(on, 'devops', undefined, false, { menu: '', library: VS_LIBRARY })
+  await $.session.start(START)
+  await $.command.run({ command: 'atari', args: 'lib status', ...TYPED })
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const line = (await ui.find({ type: 'Text', text: /VS-1680/ }))?.text ?? ''
+  expect(line).toMatch(/STUDIO menu not read yet \(l in Studio\)/)
+  expect(line).not.toMatch(/no menu entry/)
+  await ui.unmount()
+  const sh = { root: '/r', titles: 0, files: 0, bytes: 0, held: 0, categories: [], d20: [], juno: [], vs: [], vsPrograms: [], at: 0 }
+  expect(vsStudioLine(sh, null, { program: 'D:\\CUBLITE\\CB_LITE.PRG', vs: '', basis: '' })).toMatch(/not read yet/)
+})

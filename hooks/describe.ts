@@ -358,6 +358,7 @@ export function vsPhrase(vs: string, basis: string): string {
 /** The Studio view's one line: which STUDIO menu entries follow the VS-1680. A program the library does not hold simply never matches. */
 export function vsStudioLine(sh: LibraryShelf, menu: StudioMenu | null, cubase: { program: string; vs: string; basis: string }): string {
   if (!sh) return 'read the library (h in Library) to see which entries follow the VS-1680'
+  if (!menu) return 'STUDIO menu not read yet (l in Studio): it says which entries follow the VS-1680'
   const known = [...sh.vsPrograms, ...(cubase.vs === 'spp' || cubase.vs === 'clock' ? [{ program: cubase.program, title: 'Cubase Lite', vs: cubase.vs, basis: cubase.basis }] : [])]
   const hits = (menu?.entries ?? []).flatMap(en => {
     const f = known.find(k => k.program.toLowerCase() === en.path.toLowerCase())
