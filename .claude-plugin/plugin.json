@@ -1,7 +1,7 @@
 {
   "name": "atari-1040st",
-  "version": "1.1.0",
-  "description": "Atari 1040ST: a live pane, the /atari command and the atari tool for a 1040ST music workstation (Roland D-20 and Juno-60 on MIDI). Runs every control a Linux host has over the ST and its SidecarTridge Multi-device: Booster and its apps, the card through DevOps or the File Manager, the DevOps runner, reading and writing floppies (the ST's drive A:, a USB drive, image files), the STUDIO boot menu and boot disk, and a music software library; also an emulated ST (Hatari on the host) shown live in the pane and driven like the real one",
+  "version": "1.2.0",
+  "description": "Atari 1040ST: a live pane, the /atari command and the atari tool for a 1040ST music workstation (Roland D-20 and Juno-60 on MIDI). Runs every control a Linux host has over the ST and its SidecarTridge Multi-device: Booster and its apps, the card through DevOps or the File Manager, the DevOps runner, reading and writing floppies (the ST's drive A:, a USB drive, image files), the STUDIO boot menu and boot disk, and a music software library; also an emulated ST (Hatari on the host) shown live in the pane and driven like the real one, two bench cameras shown live, and VS Studio (a Roland VS-1680 controller for the ST) with its VS-1680 emulator",
   "author": { "name": "Marc Shade" },
   "license": "MIT",
   "repository": "https://github.com/marc-shade/atari-1040st-mod",

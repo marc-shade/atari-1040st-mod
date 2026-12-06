@@ -2,7 +2,7 @@
 import { atom, update } from 'claude-code'
 import type { EngineInterface } from 'claude-code'
 
-import type { AtariJob, EmulatorState, LogLine } from '../types'
+import type { AtariJob, CamerasState, EmulatorState, LogLine } from '../types'
 
 export type Dollar = EngineInterface
 /** One JSON line of a worker. */
@@ -75,6 +75,9 @@ export const IDLE: AtariJob = {
 
 /** The emulator atom's initial value: nothing started, pictures chosen by the terminal, quad cells. */
 export const EMU_IDLE: EmulatorState = { state: 'off', display: 'auto', style: 'quad', at: 0 }
+
+/** The cameras atom's initial value: no feed, both cameras, the whole frame. */
+export const CAMS_IDLE: CamerasState = { state: 'off', show: 'both', zoom: false, feeds: {}, at: 0 }
 
 // The engine's scan reads a state value only where its atom is named in the same file, so every module that reads
 // or writes one declares it again with the same key, initial value and shape. These two are the ones used here.

@@ -1,22 +1,24 @@
-// The Atari 1040ST pane: the cartridge and the running job on top, six pages under them.
+// The Atari 1040ST pane: the cartridge and the running job on top, eight pages under them.
 import { atom, read, update } from 'claude-code'
 import type { RenderInput } from 'claude-code'
 
 import type {
-  AtariTarget, AtariView, CardListing, TargetFallback, CartridgeState, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
+  AtariTarget, AtariView, CardListing, TargetFallback, CartridgeState, VsRecorder, VsStudio, DevopsState, DeviceInfo, DiskMap, DiskMedia, DiskResult, DiskRunner, DiskTrack,
   EmulatorState, ImageShelf, LibraryCheck, LibraryShelf, LogLine, MidiPorts, RemoteState, StudioMenu, TrackState, UsbDrive,
 } from '../types'
 import { CUBASE_LITE_VS, RIG } from './actions'
+import { CAM_KEYS, CAM_NAMES, camBox, camHeld, camRows, camSet, camShot, camStart, camStatus, camStop, cams, readCamCells, syncCamView } from './cams'
+import type { CamDrawn, CamKey } from './cams'
 import {
   atariImage, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts, stopRunning, usbImage,
   usbProbe, usbWatch,
 } from './domain'
 import { emuInsertUsb } from './emuusb'
-import { cartLine, notEmulatedLine, vsPhrase, vsStudioLine } from './describe'
+import { cartLine, feedPhrase, notEmulatedLine, vsPhrase, vsStudioLine } from './describe'
 import {
   cellStyle, emu, emuButton, emuHeld, emuStart, emuStop, emuType, fallbackLine, gridFor, liveCart, pictureMode, readCells, routeFor, syncView, terminalPictures,
 } from './emu'
-import { EMU_IDLE, IDLE, cfg, clock, failed, note, now, size, slot } from './state'
+import { CAMS_IDLE, EMU_IDLE, IDLE, cfg, clock, failed, note, now, size, slot } from './state'
 import type { Dollar, Route } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
@@ -42,10 +44,22 @@ const log = atom({ plugin: 'atari-1040st', key: 'log' } as const, [] as LogLine[
 const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 const target = atom({ plugin: 'atari-1040st', key: 'target' } as const, 'st' as AtariTarget, { shape: 'target-1' })
 const fallback = atom({ plugin: 'atari-1040st', key: 'fallback' } as const, null as TargetFallback, { shape: 'fallback-1' })
+const cameras = atom({ plugin: 'atari-1040st', key: 'cameras' } as const, CAMS_IDLE, { shape: 'cameras-1' })
+const vstudio = atom({ plugin: 'atari-1040st', key: 'vstudio' } as const, null as VsStudio, { shape: 'vstudio-1' })
+const vsrecorder = atom({ plugin: 'atari-1040st', key: 'vsrecorder' } as const, null as VsRecorder, { shape: 'vsrecorder-1' })
+import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsStage, vsStatus, vsWatch } from './vs'
 import { long, run } from './work'
 
-const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator']
-const VIEW_TITLES: Record<AtariView, string> = { studio: 'Studio', floppies: 'Floppies', card: 'Card', library: 'Library', rig: 'Rig', emulator: 'Emulator' }
+const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator', 'cameras', 'vs']
+const VIEW_TITLES: Record<AtariView, string> = { studio: 'Studio', floppies: 'Floppies', card: 'Card', library: 'Library', rig: 'Rig', emulator: 'Emulator', cameras: 'Cameras', vs: 'VS-1680' }
+
+const LEVELS = '▁▂▃▄▅▆▇█'
+/** A 0..127 MIDI value as one bar glyph. */
+const levelBar = (v: number): string => LEVELS.charAt(Math.max(0, Math.min(7, Math.floor((Math.max(0, Math.min(127, v)) * 8) / 128))))
+const counter = (seconds: number): string => {
+  const t = Math.max(0, seconds)
+  return `${String(Math.floor(t / 3600)).padStart(2, '0')}:${String(Math.floor(t / 60) % 60).padStart(2, '0')}:${(t % 60).toFixed(1).padStart(4, '0')}`
+}
 
 const COLORS = { ok: 0x3fb950, partial: 0xd29922, fail: 0xf85149, pending: 0x3a3f4b, active: 0x58a6ff, bgFail: 0x2a0f0f, none: 0x01000000 } as const
 const GLYPH: Record<TrackState, number> = { ok: 0x2588, partial: 0x2593, fail: 0x00d7, pending: 0x00b7, active: 0x2588 }
@@ -228,6 +242,152 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
               const reply = await emuInsertUsb($, ['--drive', 'a'])
               await note($, `emu insert usb: ${reply}`, /^usb image started/.test(reply) ? 'info' : 'warn')
             })}>Disk from USB</Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    const camerasPage = async () => {
+      const cs = await read($, cameras)
+      const live = camHeld()
+      const running = live && cs.state === 'running'
+      const why = cs.state === 'off' ? undefined : !live && (cs.state === 'running' || cs.state === 'starting') ? 'the mod reloaded' : cs.reason ?? cs.error
+      const head = running ? `Camera feed running (pid ${cs.pid ?? '?'})` : live ? 'Camera feed starting' : `No camera feed${why ? `: ${why}` : ''}`
+      const pick = pictureMode(await read($, emulator), await terminalPictures($))
+      const shown: CamKey[] = cs.show === 'both' ? [...CAM_KEYS] : [cs.show]
+      const rowsEach = camRows(e.props.scroll.bodyRows, shown.length)
+      const cols = Math.min(255, width)
+      const pictures: unknown[] = []
+      if (terminal) {
+        cams.paneWidth = width
+        cams.paneRows = e.props.scroll.bodyRows
+        const { Image, Raster } = $.ui.resolve({ ...e, surface: 'terminal' as const })
+        cams.want = running ? { cols, rows: rowsEach, mode: pick.mode, show: cs.show, zoom: cs.zoom } : null
+        const drawn: Partial<Record<CamKey, CamDrawn>> = {}
+        for (const key of shown) {
+          const f = running ? cams.frames[key] : undefined
+          let picture: unknown = null
+          if (f && pick.mode === 'pixels' && f.rgb) {
+            const box = camBox(f.w, f.h, cols, rowsEach)
+            drawn[key] = { kind: 'pixels', w: f.w, h: f.h }
+            picture = <Image key={`cam-${key}`} source={{ file: f.rgb, format: 'rgb', width: f.w, height: f.h, generation: f.n }}
+              columns={box.cols} rows={box.rows}
+              alt={`the ${CAM_NAMES[key]} camera: this terminal draws no pictures here (/atari emu display cells)`} />
+          } else if (f && pick.mode === 'cells' && f.cells) {
+            const cells = await readCamCells($, f)
+            drawn[key] = cells ? { kind: 'cells', cols: f.cols, rows: f.rows } : { kind: 'waiting' }
+            if (cells) picture = <Raster key={`camc-${key}`} columns={f.cols} rows={f.rows} cells={cells} />
+          } else if (running) {
+            drawn[key] = { kind: 'waiting' }
+          }
+          if (running) pictures.push(
+            <Box flexDirection="column" marginTop={1}>
+              <Text wrap="truncate-end"><Text weight="bold">{CAM_NAMES[key]} </Text><Text dimColor>{feedPhrase(cs.feeds[key])}{cs.zoom ? ', zoomed' : ''}</Text></Text>
+              {(picture ?? <Text color="inactive">  {cs.feeds[key]?.state === 'busy' || cs.feeds[key]?.state === 'absent' ? 'no picture: trying again every 3 s' : 'waiting for the first picture'}</Text>) as never}
+            </Box>,
+          )
+        }
+        cams.drawn = running ? drawn : null
+        // what this pane wants goes to serve once per change, never per draw
+        if (cams.want) void syncCamView($).catch(err => failed($, 'camera view', err))
+      }
+      const next = cs.show === 'both' ? 'atari' : cs.show === 'atari' ? 'roland' : 'both'
+      return (
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="column" borderStyle="round" borderColor={running ? 'success' : live ? 'suggestion' : 'subtle'} paddingX={1}>
+            <Text wrap="wrap" color={running ? 'success' : live ? 'suggestion' : cs.error ? 'error' : 'inactive'}>{head}</Text>
+            {!running && CAM_KEYS.map(key => (
+              <Text wrap="wrap"><Text weight="bold">{CAM_NAMES[key]} </Text><Text dimColor>{feedPhrase(cs.feeds[key])}{cs.feeds[key]?.state === 'live' && cs.feeds[key]?.holder ? `; device held by ${cs.feeds[key]?.holder}` : ''}</Text></Text>
+            ))}
+            <Text wrap="truncate-end" dimColor>showing {cs.show === 'both' ? 'both cameras' : `the ${CAM_NAMES[cs.show]} camera`}, {cs.zoom ? 'zoomed to the subject' : 'the whole frame'}{terminal ? `; display: ${pick.mode} (${pick.why})` : ''}</Text>
+            {live && cs.error && <Text wrap="wrap" color="error">last error: {cs.error}</Text>}
+            {live && cams.viewError && <Text wrap="wrap" color="warning">view not changed: {cams.viewError}</Text>}
+            {live && cams.lastDeny && <Text wrap="wrap" color="warning">picture not updated: {cams.lastDeny}</Text>}
+            {cs.shots?.map(shot => <Text wrap="wrap" dimColor>shot {shot}</Text>)}
+            {!live && <Text wrap="wrap" color="inactive">A camera streams to one program at a time: a feed here reads the frames of the terminal viewer (atari-cams) or the screen watcher while they hold a camera, and holds the camera itself otherwise. /atari cam shot gives Claude a JPEG to look at, feed or no feed.</Text>}
+          </Box>
+          {running && terminal && (pictures as never)}
+          {running && !terminal && <Text color="inactive" wrap="wrap">the live pictures need the terminal: this surface draws no Raster or Image. /atari cam shot saves JPEGs.</Text>}
+          <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+            <Button key="cam-start" hotkey="u" dimColor={live} onPress={press('camera feed', () => camStart($))}>Start</Button>
+            <Button key="cam-stop" hotkey="x" dimColor={!live} onPress={press('camera stop', () => camStop($))}>Stop</Button>
+            <Button key="cam-shot" hotkey="o" onPress={press('camera shot', () => camShot($, { show: cs.show, zoom: cs.zoom }))}>Shot</Button>
+            <Button key="cam-zoom" hotkey="z" onPress={press('camera zoom', () => camSet($, { zoom: !cs.zoom }))}>{cs.zoom ? 'Whole frame' : 'Zoom'}</Button>
+            <Button key="cam-which" hotkey="w" onPress={press('camera choice', () => camSet($, { show: next }))}>Show {next === 'both' ? 'both' : CAM_NAMES[next]}</Button>
+            <Button key="cam-status" hotkey="i" onPress={press('camera status', () => camStatus($))}>Who holds them</Button>
+          </Box>
+        </Box>
+      )
+    }
+
+    const vsPage = async () => {
+      const vs = await read($, vstudio)
+      const rec = await read($, vsrecorder)
+      const emuOn = vs?.emulator === 'active' || vs?.emulator === 'activating'
+      // the recorder's state file is re-read once a second while this page is the one shown
+      if (rec && emuOn) vsWatch($)
+      const built = (at: number) => new Date(at * 1000).toISOString().slice(0, 16).replace('T', ' ')
+      const bank = (from: number) => {
+        const row = rec?.tracks.slice(from, from + 8) ?? []
+        if (!row.length) return null
+        return (
+          <Box flexDirection="column">
+            <Text wrap="truncate-end"><Text dimColor>track  </Text>{row.map((_t, i) => String(from + i + 1).padStart(4)).join(' ')}</Text>
+            <Text wrap="truncate-end"><Text dimColor>level  </Text>{row.map(t => `${levelBar(t.level)}${String(t.level).padStart(3)}`).join(' ')}</Text>
+            <Text wrap="truncate-end"><Text dimColor>pan    </Text>{row.map(t => String(t.pan).padStart(4)).join(' ')}</Text>
+            <Text wrap="truncate-end"><Text dimColor>status </Text>{row.map(t => t.status.slice(0, 4).padStart(4)).join(' ')}</Text>
+          </Box>
+        )
+      }
+      return (
+        <Box flexDirection="column" marginTop={1}>
+          <Box flexDirection="column" borderStyle="round" borderColor={vs?.prg ? (vs.stale.length ? 'warning' : 'success') : 'subtle'} paddingX={1}>
+            <Text wrap="truncate-end">
+              <Text weight="bold">VS Studio </Text>
+              {!vs && <Text color="inactive">not asked yet (i)</Text>}
+              {vs && !vs.found && <Text color="warning">no source folder at {vs.dir} (ATARI_VSTUDIO)</Text>}
+              {vs?.found && !vs.prg && <Text color="warning">no build in {vs.dir} (b builds)</Text>}
+              {vs?.prg && <Text dimColor>the VS-1680 controller for the ST, in {vs.dir}</Text>}
+            </Text>
+            {vs?.prg && <Text wrap="truncate-end">  VSTUDIO.PRG {vs.prg.bytes} bytes, built {built(vs.prg.mtime)} UTC, sha256 {vs.prg.sha256.slice(0, 16)}</Text>}
+            {vs?.image && <Text wrap="truncate-end">  VSTUDIO.ST  {vs.image.bytes} bytes, built {built(vs.image.mtime)} UTC, sha256 {vs.image.sha256.slice(0, 16)}</Text>}
+            {vs?.prg && <Text wrap="wrap" color={vs.stale.length ? 'warning' : undefined} dimColor={!vs.stale.length}>  sources: {vs.stale.length ? `${vs.stale.length} changed since that build (${vs.stale.slice(0, 5).join(', ')}${vs.stale.length > 5 ? ', ...' : ''}): b builds` : 'none changed since that build'}</Text>}
+            {vs?.found && <Text wrap="wrap" color={vs.stagedSame ? undefined : 'warning'} dimColor={vs.stagedSame}>  staged: {vs.stagedSame ? `${vs.staged?.path ?? ''} is this build${vs.releaseFiles ? `, ${vs.releaseFiles} files unpacked` : ''}` : vs.staged ? 'floppies/VSTUDIO.ST is an older build (g stages)' : 'not staged (g stages)'}</Text>}
+            {vs?.found && <Text wrap="wrap" dimColor>  card: {vs.card ?? 'nothing uploaded in this session (n installs: /FLOPPIES/VSTUDIO.ST and /VSTUDIO, read back)'}</Text>}
+            {vs && vs.missingTools.length > 0 && <Text wrap="wrap" color="warning">  the builder misses: {vs.missingTools.join(', ')}</Text>}
+          </Box>
+          <Box flexDirection="column" borderStyle="round" borderColor={emuOn ? 'success' : 'subtle'} paddingX={1}>
+            <Text wrap="truncate-end">
+              <Text weight="bold">VS-1680 emulator </Text>
+              <Text color={emuOn ? 'success' : 'inactive'}>{vs ? vs.emulator : 'not asked yet'}</Text>
+              <Text dimColor>  Hatari with VS Studio wired by MIDI to a virtual VS-1680, on this host's desktop</Text>
+            </Text>
+            {emuOn && rec && (
+              <Text wrap="truncate-end">
+                <Text color={rec.mode === 'Stopped' ? 'text' : 'success'} weight="bold">{rec.mode}</Text>
+                <Text>  {counter(rec.seconds)}</Text>
+                <Text dimColor>  device ID {rec.device}, {rec.sync} sync, {rec.rx} bytes from the Atari, {rec.tx} to it</Text>
+              </Text>
+            )}
+            {emuOn && rec && bank(0)}
+            {emuOn && rec && bank(8)}
+            {emuOn && rec && rec.traffic.length > 0 && <Text dimColor>last MIDI (RX from the Atari, TX to it; r refreshes)</Text>}
+            {emuOn && rec && rec.traffic.slice(-5).map(p => <Text wrap="truncate-end">  {p.direction.padEnd(2)} {p.message}  <Text dimColor>{p.hex}</Text></Text>)}
+            {emuOn && !rec && <Text wrap="wrap" color="inactive">running; the virtual recorder's state has not been read yet (r)</Text>}
+            {!emuOn && <Text wrap="wrap" color="inactive">v starts it (Clock sync; /atari vs emulator start --sync MTC for timecode): two windows open on the desktop, and this box follows the virtual recorder's transport, tracks and MIDI.</Text>}
+            {emuOn && rec && <Text wrap="truncate-end" dimColor>run folder {rec.runDir}</Text>}
+          </Box>
+          <Text dimColor wrap="wrap">{VS_SETTINGS}</Text>
+          <Text dimColor wrap="wrap">{VS_START}</Text>
+          <Box flexDirection="row" flexWrap="wrap" gap={1} marginTop={1}>
+            <Button key="vs-status" hotkey="i" onPress={press('vs status', () => vsStatus($))}>Status</Button>
+            <Button key="vs-build" hotkey="b" dimColor={!vs?.found || busy} onPress={press('vs build', () => vsBuild($))}>Build</Button>
+            <Button key="vs-stage" hotkey="g" dimColor={!vs?.image} onPress={press('vs stage', () => vsStage($))}>Stage</Button>
+            <Button key="vs-install" hotkey="n" dimColor={!vs?.image || !realManage} onPress={press('vs install', async () => { await note($, (await vsInstall($, false)).split('\n').slice(-3)[0] ?? '', 'info') })}>Install on card</Button>
+            <Button key="vs-emulator" hotkey="v" dimColor={emuOn || !vs?.image} onPress={press('VS-1680 emulator', () => vsEmulator($, 'start'))}>VS-1680 emulator</Button>
+            <Button key="vs-emulator-stop" hotkey="x" dimColor={!emuOn} onPress={press('VS-1680 emulator stop', () => vsEmulator($, 'stop'))}>Stop it</Button>
+            <Button key="vs-recorder" hotkey="r" dimColor={!emuOn} onPress={press('VS-1680 emulator status', () => vsEmulator($, 'status'))}>Recorder</Button>
+            <Button key="vs-boot" hotkey="u" dimColor={!vs?.image || emuHeld()} onPress={press('vs boot', () => vsBoot($))}>Boot in Emulator view</Button>
           </Box>
         </Box>
       )
@@ -462,8 +622,13 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       emu.drawn = null
       emu.want = null
     }
+    if (terminal && v !== 'cameras') {
+      cams.drawn = null
+      cams.want = null
+    }
     const page = v === 'studio' ? await studioPage() : v === 'floppies' ? await floppiesPage() : v === 'card' ? await cardPage()
-      : v === 'library' ? await libraryPage() : v === 'emulator' ? await emulatorPage() : await rigPage()
+      : v === 'library' ? await libraryPage() : v === 'emulator' ? await emulatorPage() : v === 'cameras' ? await camerasPage()
+      : v === 'vs' ? await vsPage() : await rigPage()
     const rc = await read($, remote)
 
     return (

@@ -8,13 +8,15 @@ import type { Register } from 'claude-code'
 
 import { ACTIONS, GROUPS, act, command, findSpec, helpText } from './actions'
 import type { Input } from './actions'
+import { camReconcile, camSessionEnd, camStatus } from './cams'
 import { cartStatus, imageShelf, libStatus, menuRun, summary, usbProbe } from './domain'
 import { emuSessionEnd, reconcile, targetAtStart, terminalPictures } from './emu'
 import { drawPane } from './pane'
 import { COMMAND, PANE, TITLE, TOOL, openPane, quietLog, settle } from './state'
+import { vsStatus, vsUnwatch } from './vs'
 
 const TOOL_DESCRIPTION =
-  'Atari 1040ST: the controls this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI) and its ' +
+  'Atari 1040ST: the controls this Linux host has over an Atari 1040ST music workstation (Roland D-20 and Juno-60 on MIDI, a Roland VS-1680 recorder) and its ' +
   'SidecarTridge Multi-device cartridge. The cartridge runs one app at a time: Booster (app manager; launches the others), DevOps ' +
   '(the card folder that is D: on the ST, plus the runner: programs on the ST, drive A:), the File Manager (the whole microSD card, ' +
   'floppy images on it, downloads; it can return to Booster by itself), the Drives Emulator (studio mode: boots STUDIO.ST into the STUDIO ' +
@@ -28,7 +30,14 @@ const TOOL_DESCRIPTION =
   'rc_* (status, shot, key, tap, type, move, click, dclick, drag, batch: ST computer use through REMOTE.ACC; shot returns a PNG path for Read), ' +
   'emu_* (status, start, stop, shot, key, tap, type, move, click, dclick, drag, insert, eject, reset, display, cells: Hatari on this host, ' +
   'an emulated ST shown live in the pane\'s Emulator view and driven like rc_*; one at a time; emu_shot returns a PNG path for Read whose pixels are click coordinates; ' +
-  'stop ends it too; emu_start with cart: devops gives it an emulated SidecarTridge running DevOps), midi_ports, and status, stop, view, rig, help, target. ' +
+  'stop ends it too; emu_start with cart: devops gives it an emulated SidecarTridge running DevOps), ' +
+  'cam_* (status, start, stop, show, zoom, shot, events: the two bench cameras on this host, one pointed at the real Atari\'s monitor and one at the VS-1680; ' +
+  'cam_shot returns JPEG paths for Read, the way to see what the real ST\'s screen and the recorder\'s display show now; cam_start shows both live in the pane\'s Cameras view; ' +
+  'a camera streams to one program at a time, so a busy one is read from the frame file of the program holding it, or reported busy), ' +
+  'vs_* (status, build, stage, install, emulator, boot, guide: VS Studio, the program that controls the VS-1680 from the ST (VSTUDIO.PRG), built in its own source folder; ' +
+  'vs_emulator (value: start, stop or status) is the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop, its transport, ' +
+  '16 tracks and last MIDI packets reported by status and followed live in the pane\'s VS view; vs_install uploads the release to the card and reads it back; ' +
+  'vs_boot boots the Emulator view\'s ST from the VS Studio disk), midi_ports, and status, stop, view, rig, help, target. ' +
   'target (to: emu or st) picks the machine cart_*, card_*, st_* and rc_* reach: emu, the emulated cartridge (refused unless an emulator started with cart: devops runs), ' +
   'or st, the real cartridge (the default; set again when the emulator ends, for any reason, and at each session start; after an end nobody asked for, a crash or a reload, ' +
   'the first cart_*, card_*, st_* or rc_* call is refused once and sends nothing, and the call after it reaches the real cartridge); every other group reaches the real devices whatever the target. ' +
@@ -42,7 +51,7 @@ const TOOL_DESCRIPTION =
 const FIELD_DOCS: Record<string, { type: string; description: string; items?: { type: string } }> = {
   app: { type: 'string', description: 'cart_launch / install / update / delete: devops, files, studio, dongle, rom, debug, mdnet, or a uuid' },
   key: { type: 'string', description: 'cart_set: HOSTNAME, SD_BAUD_RATE_KB, WIFI_COUNTRY, WIFI_POWER or WIFI_RSSI' },
-  value: { type: 'string', description: 'cart_set: the new value' },
+  value: { type: 'string', description: 'cart_set: the new value; cam_zoom: on or off (nothing switches it); vs_emulator: start, stop or status' },
   confirm: { type: 'boolean', description: 'true to go ahead with an action that deletes, overwrites, replaces an app, changes a cartridge setting or resets a device' },
   remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST); probe_pull: the report (default /STPROBE.TXT)' },
   to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image; target: emu or st' },
@@ -54,7 +63,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   dry: { type: 'boolean', description: 'card_sync: only say what would be uploaded' },
   image: { type: 'string', description: 'a floppy image: on this host for usb_* / st_write / img_* (st_write also takes a raw .ST on the card; an .MSA only from this host), on the card for fm_img*; emu_start / emu_insert: an .st or .msa on this host (a bare name is looked for in floppies/ under the data folder), or usb (any letter case) to read the disk in the USB drive first (emu_insert inserts it as a working copy once every sector is read; emu_start starts with it in A: as a working copy); a file named usb is ./usb' },
   imageb: { type: 'string', description: 'emu_start: the image for drive B:' },
-  tos: { type: 'string', description: 'emu_start: 1.00 (the default), 1.04, or the path of a TOS ROM image on this host' },
+  tos: { type: 'string', description: 'emu_start / vs_boot: 1.00 (the default), 1.04, or the path of a TOS ROM image on this host' },
   mono: { type: 'boolean', description: 'emu_start: the mono monitor (640 x 400) instead of colour' },
   mem: { type: 'number', description: 'emu_start: MB of RAM, 1 (the default), 2 or 4' },
   floppy: { type: 'boolean', description: 'emu_start: boot from A: like a real ST (A:\\AUTO runs; no REMOTE.ACC, so no mouse verbs) instead of from C: with REMOTE.ACC' },
@@ -83,7 +92,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   rez: { type: 'string', description: 'st_res: low or med' },
   address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
   size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
-  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot / emu_shot: optional host PNG path' },
+  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot / emu_shot: optional host PNG path; cam_shot: optional host JPEG path (one camera)' },
   format: { type: 'boolean', description: 'st_write: format each track before writing it (9 or 10 sectors per track)' },
   noverify: { type: 'boolean', description: 'st_write / usb_write: skip the read-back of each track' },
   files: { type: 'array', items: { type: 'string' }, description: 'img_add: host files to copy onto the image' },
@@ -94,7 +103,12 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   category: { type: 'string', description: 'lib_verify: one category, such as SEQ' },
   title: { type: 'string', description: 'lib_programs / lib_verify: one title, as DIR or CAT/DIR' },
   filter: { type: 'string', description: 'lib_titles: a category, any | d20 | juno | other, mono, shareware, part of a title, or all' },
-  view: { type: 'string', description: 'view: studio, floppies, card, library, rig or emulator' },
+  view: { type: 'string', description: 'view: studio, floppies, card, library, rig, emulator, cameras or vs' },
+  cam: { type: 'string', description: 'cam_start / cam_show / cam_shot: both (the default), atari (the camera on the Atari\'s monitor) or roland (the one on the VS-1680)' },
+  zoom: { type: 'boolean', description: 'cam_start / cam_shot: cut the picture to the camera\'s subject (the monitor\'s screen, the recorder\'s display)' },
+  limit: { type: 'number', description: 'cam_events: how many of the screen watcher\'s last events, 1 to 200 (default 12)' },
+  menu: { type: 'boolean', description: 'vs_install: also add "VS Studio" to the STUDIO menu when it has no such entry, and push the list to the card' },
+  sync: { type: 'string', description: 'vs_emulator start: Clock (the default) or MTC, what the virtual VS-1680 sends' },
   level: { type: 'number', description: 'probe_run: 1 (ROM, OS, memory, vectors, speed, video, ports, drives, MIDI) or 2 (the default: also guarded hardware reads, the CPU type, drive A:\'s boot sector)' },
   screenshot: { type: 'boolean', description: 'probe_run: also keep the ST\'s screen as a PNG beside the report' },
   rom: { type: 'boolean', description: 'probe_run: probe the ROM TOS that is running instead of starting EmuTOS: no file on the card, no screenshot, and STPROBE restarts the ST when it is done' },
@@ -121,8 +135,8 @@ export const register: Register = (on, options) => {
     await settle($, options)
     await $.command.register({
       name: COMMAND,
-      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, an emulated ST (Hatari), floppies (drive A:, USB, images), the STUDIO menu and the music library',
-      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | usb | img | menu | studio | lib | midi | rig | view | target emu|st | stop | help [group]',
+      description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, an emulated ST (Hatari), floppies (drive A:, USB, images), the STUDIO menu, the music library, the bench cameras, VS Studio and the VS-1680 emulator',
+      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | cam | vs | usb | img | menu | studio | lib | midi | rig | view | target emu|st | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,
@@ -134,6 +148,7 @@ export const register: Register = (on, options) => {
     // which picture this terminal takes, read once; an atom an earlier copy of the mod left running is stopped
     void terminalPictures($).catch(err => quietLog($, `emulator terminal: ${String(err)}`))
     await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
+    await camReconcile($).catch(err => quietLog($, `cameras reconcile: ${String(err)}`))
     // every session begins on the real cartridge (a target left on emu would otherwise only be refused)
     await targetAtStart($).catch(err => quietLog($, `target at session start: ${String(err)}`))
     // Fire and forget: the pane waits undrawn on a narrow terminal; these fill it. Each can outlive the session
@@ -144,6 +159,8 @@ export const register: Register = (on, options) => {
     void libStatus($).catch(err => quietLog($, `startup library: ${String(err)}`))
     void imageShelf($).catch(err => quietLog($, `startup image shelf: ${String(err)}`))
     void usbProbe($).catch(err => quietLog($, `startup usb probe: ${String(err)}`))
+    void camStatus($).catch(err => quietLog($, `startup cameras: ${String(err)}`))
+    void vsStatus($).catch(err => quietLog($, `startup vs studio: ${String(err)}`))
     return started
   })
 
@@ -151,6 +168,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'atari' }, async ($, e) => {
     await settle($, options)
     await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
+    await camReconcile($).catch(err => quietLog($, `cameras reconcile: ${String(err)}`))
     const text = await command($, e.args).catch(err => `/atari failed: ${String(err)}`)
     if (text !== undefined) return { text }
     // the person's own command is behind this open, so the engine seats the pane at any width; where it still
@@ -163,6 +181,7 @@ export const register: Register = (on, options) => {
   on('tool.call', { tool: 'mcp__atari-1040st__atari' }, async ($, e) => {
     await settle($, options)
     await reconcile($).catch(err => quietLog($, `emulator reconcile: ${String(err)}`))
+    await camReconcile($).catch(err => quietLog($, `cameras reconcile: ${String(err)}`))
     const input = e as unknown as Input
     const sp = findSpec(String(input.action ?? ''))
     // The engine wants text (or content blocks) back from a plugin tool, not an object.
@@ -171,8 +190,11 @@ export const register: Register = (on, options) => {
   })
 
   // The emulator child outlives turns, not the session: ask serve to end (it takes Hatari with it), then end the child.
+  // The camera feed likewise, which frees the cameras. The VS-1680 emulator is a desktop unit of the user's: it stays.
   on('session.end', async ($, e, next) => {
     await emuSessionEnd($).catch(err => quietLog($, `emulator at session end: ${String(err)}`))
+    await camSessionEnd($).catch(err => quietLog($, `cameras at session end: ${String(err)}`))
+    vsUnwatch()
     return next(e)
   })
 

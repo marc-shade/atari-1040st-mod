@@ -3,7 +3,9 @@
 A Claude Code mod that puts the controls a Linux host has over an Atari 1040ST music workstation in one place:
 the SidecarTridge Multi-device cartridge and its apps, the microSD card, the DevOps runner (programs on the ST and
 its drive A:), a USB floppy drive on the host, floppy image files, a STUDIO boot menu and a music software library.
-It also runs an emulated ST (Hatari on the host) live in its pane, driven with the same verbs as the real one.
+It also runs an emulated ST (Hatari on the host) live in its pane, driven with the same verbs as the real one,
+shows two bench cameras live, and builds, installs and runs VS Studio, a controller for the Roland VS-1680, with a
+VS-1680 emulator beside it.
 
 It was built on one rig: an Atari 1040ST (TOS 1.00 ROM, 1 MB, colour monitor, one double-density drive), a Roland
 D-20, a Roland Juno-60 behind a MIDI adapter, a Roland VS-1680 multitrack recorder, and a SidecarTridge Multi-device on the LAN. The Rig view and some
@@ -11,7 +13,7 @@ help texts describe that rig.
 
 It adds three things:
 
-- a pane, **Atari 1040ST**, with six views: Studio, Floppies, Card, Library, Rig, Emulator
+- a pane, **Atari 1040ST**, with eight views: Studio, Floppies, Card, Library, Rig, Emulator, Cameras, VS-1680
 - a slash command, `/atari`
 - a tool for the model, `atari` (`mcp__atari-1040st__atari`), with the same verbs as actions
 
@@ -34,7 +36,8 @@ with `marc-shade/atari-1040st-mod`, then Add plugin.
 
 ## What it needs
 
-- Linux with `/usr/bin/python3`. The workers use the standard library only (run here on Python 3.15).
+- Linux with `/usr/bin/python3`. The workers use the standard library only (run here on Python 3.15), except
+  `cams.py`, which needs Pillow.
 - `mtools` for the `img` verbs, `lsblk` for the USB drive, `7z` for library intake.
 - A SidecarTridge Multi-device on the LAN. Run against Booster v2.4.2, the DevOps toolkit v1.1.0 and the File and
   Download manager v2.1.1.
@@ -46,6 +49,10 @@ with `marc-shade/atari-1040st-mod`, then Add plugin.
 - For `st image` and `st write` on an ST still running a ROM TOS such as 1.00: the RAM build of EmuTOS on the card
   as `/TOOLS/EMUTOS.PRG` (used here: `emu256us.prg` from EmuTOS 1.4, not shipped). Both verbs start it first,
   because programs the DevOps runner starts under that ROM crashed here.
+- For `cam`: V4L2 cameras, `ffmpeg`, and Pillow for `/usr/bin/python3`.
+- For `vs`: the VS Studio source folder (not shipped). `vs build` needs what its builder needs (here the m68k cross
+  toolchain and `mtools`); `vs stage` needs `mcopy`; `vs emulator` needs Hatari, a desktop session and the user's
+  systemd.
 - For `studio build`: STUDIO.PRG in `tools/` (`bash atari/build.sh ~/atari-st/tools studio`) and your own boot
   disk recipe at `build/mkstudio.sh` in the data folder. It is called with the image path to write.
 - For `lib`: your own software library folder. No software is shipped. Its `titles.tsv` has the columns category, dir, title,
@@ -338,12 +345,82 @@ Not emulated:
   stop the same way before they start the ST program, and `st run` goes on without the ST's debug lines (both read
   from sidecart.py, not run). sidecart.py is not changed for the emulator.
 
+## Cameras
+
+`/atari cam start` shows two bench cameras live in the pane's **Cameras** view (hotkey 7): one pointed at the
+Atari's monitor, one at the Roland VS-1680. They are V4L2 cameras on this host (here two RealSense cameras, picked by
+USB port). The feed lives until `/atari cam stop` or the end of the session; `/atari stop` leaves it alone. The
+`atari` tool has the same verbs as `cam_*` actions.
+
+| `/atari cam` verb | What it does |
+| --- | --- |
+| `status` | Each camera: there or not, live from which program, held by which. |
+| `start [both\|atari\|roland] [--zoom]` | Start the live feed and switch the pane to the Cameras view. |
+| `stop` | End the feed. The cameras are then free for other programs. |
+| `show both\|atari\|roland` | Which camera the view shows. One camera gets the pane's whole height. |
+| `zoom [on\|off]` | Cut each picture to its camera's subject (the monitor's screen, the recorder's display). |
+| `shot [both\|atari\|roland] [--zoom] [--out FILE.jpg]` | A JPEG of what a camera sees now, for Read. It is the frame a running feed has, else one capture of about five seconds (the camera's exposure needs that long). Shots go to `cams/shots/` in the data folder; the newest 60 are kept. |
+| `events [N]` | The screen watcher's last N kept events with their before and after JPEGs. |
+
+Pictures are drawn like the Emulator view's: pixels in kitty and Ghostty, cells elsewhere (`/atari emu display`
+sets it for both views). The desktop app, VS Code and the mobile app show the status lines and the buttons, not the
+live pictures.
+
+A V4L2 camera streams to one program at a time. For each camera the worker reads the first live frame it finds: its
+own capture, the frame file a screen watcher keeps (`full.jpg` beside the folder its `snapshots` link names), the
+frame file a terminal viewer keeps (`atari-cams-*/<USB port>.jpg` in the temp folder), and only then opens the
+device with ffmpeg. A camera another program holds without sharing a frame is shown as busy with that program's
+name and pid, and tried again every 3 seconds; the other camera stays live. While the mod's feed holds a camera,
+no other program can open it: stop the feed first.
+
+Settings, in the settings file or the environment:
+
+| Line | Default | What it is |
+| --- | --- | --- |
+| `ATARI_CAMERA_DEVICE` | `/dev/v4l/by-path/pci-0000:00:14.0-usb-0:1.1:1.0-video-index0` | the camera on the Atari's monitor |
+| `ROLAND_CAMERA_DEVICE` | the same with port `5.1` | the camera on the VS-1680 |
+| `ATARI_CAMERA_ZOOM`, `ROLAND_CAMERA_ZOOM` | `0.236,0.31,0.792,0.995` and `0.47,0.22,0.735,0.665` | the zoom box as fractions of the frame: `x0,y0,x1,y1` |
+| `ATARI_CAMERA_WATCHER` | `~/atari-st/camera` | the screen watcher's folder (its `snapshots` link) |
+| `ATARI_CAMERA_STATE` | `~/.local/state/atari-camera` | where the watcher keeps its events |
+
+The defaults are this rig's USB ports and camera positions. The watcher and the terminal viewer are separate
+programs that are not part of this repository; the mod only reads the files they write.
+
+## VS Studio and the VS-1680 emulator
+
+VS Studio (`VSTUDIO.PRG`) is a program for the ST that controls a Roland VS-1680 over MIDI: transport by MMC, the
+mixer by control changes and SysEx. Its sources, its builder and its virtual VS-1680 live in their own folder
+(`ATARI_VSTUDIO`, default `~/atari-st/vs1680`), not in this repository. The mod reports the build, stages it,
+puts it on the card and runs it; it changes nothing in that folder except by running the folder's own builder.
+The pane's **VS-1680** view (hotkey 8) shows the build and, while the VS-1680 emulator runs, its recorder live.
+The `atari` tool has the same verbs as `vs_*` actions.
+
+| `/atari vs` verb | What it does |
+| --- | --- |
+| `status` | The build: program and disk image with size, time and sha256, sources changed since, the staged copy, the builder's tools, whether the VS-1680 emulator runs. |
+| `build` | Run the folder's `build_studio.py` as a job and report the new build. It runs none of the folder's Hatari suites. |
+| `stage` | Copy `VSTUDIO.ST` to `floppies/` in the data folder and unpack its files to `vstudio/release/` there, so `emu start VSTUDIO.ST`, `usb write` and the card verbs find this build. Refused when the program on the image is not the program beside it. |
+| `install [--menu]` | Stage, then upload with every file read back: `/FLOPPIES/VSTUDIO.ST` for the Drives Emulator and the loose files to `/VSTUDIO` (D:\VSTUDIO on the ST). Needs a manage app on the cartridge. `--menu` also adds a "VS Studio" entry to the STUDIO menu when the list has none, and pushes the list. |
+| `emulator start [--sync Clock\|MTC]`, `emulator stop`, `emulator status` | The VS-1680 emulator: Hatari running VS Studio, wired by MIDI to a virtual VS-1680, as two windows on this host's desktop (the folder's `virtual_vs.py`, started as the user unit `atari-vs-virtual-bench`). `status` gives the virtual recorder's transport, its 16 tracks and its last MIDI packets. |
+| `boot [--tos 1.00\|1.04\|ROM]` | Stage, then boot the mod's own emulated ST (the Emulator view) from `VSTUDIO.ST`. It has no MIDI peer; the VS-1680 emulator has one. |
+| `guide` | What the VS-1680 must be set to, how the program was started on the real ST, where its manual is. |
+
+While the VS-1680 view is on screen and the emulator runs, the mod reads the virtual recorder's `state.json` from
+its run folder (`~/.local/state/atari-vs1680/session.*`) once a second and redraws when it changed: transport and
+time, level, pan and status of the 16 tracks, and the last five MIDI packets as the recorder logged them.
+
+On the VS-1680: MMC Slave, Device ID 17, MIDI Thru = Out, SysEx Rx and Tx on, Mixer Control Type = C.C. Atari MIDI
+OUT to VS IN, VS OUT to Atari IN. On the ST: medium resolution; in the Drives Emulator put `/FLOPPIES/VSTUDIO.ST`
+in drive A: and open `A:\VSTUDIO.PRG`. That is how it was run on the real rig on 2026-12-06, where an Atari fader
+moved the VS's channel 1 level. Opened from the card folder through DevOps GEMDRIVE on TOS 1.00 it returned to the
+desktop.
+
 ## What is in this repository
 
 - `hooks/`, `types/`: the mod. It is a front end; it runs the workers and draws what they report.
 - `scripts/`: the workers, one JSON line per event, each usable by hand (`/usr/bin/python3 -I scripts/NAME.py`
   prints its usage): `card.py`, `booster.py`, `files.py`, `sidecart.py`, `studio.py`, `library.py`, `stdisk.py`,
-  `floppylab.py`, `stprobe.py`, `remote.py`, `emu.py`.
+  `floppylab.py`, `stprobe.py`, `remote.py`, `emu.py`, `cams.py`, `vstudio.py`.
 - `atari/`: sources of the programs that run on the ST, `build.sh` (targets `stimage`, `stwrite`, `runargs`,
   `studio`, `postmort`, `boardprb`, `reserve`, `top4mb`, `stprobe`, `rccheck`, `remote`, `gdshim`, `keytest`) and the
   Hatari tests of STIMAGE, STWRITE and STPROBE. `probe.S` has no build target.
@@ -366,11 +443,25 @@ need, none of it shipped: Hatari, the m68k cross toolchain `atari/build.sh` uses
 `build.sh` into the folder the STIMAGE, STWRITE and STUDIO tests are given (those run on Hatari's own EmuTOS); the
 STPROBE and stack tests build their own tools and also need ROM images of TOS 1.00 and TOS 1.04 in
 `$ATARI_HOME/roms`. `cd scripts && python3
--m unittest discover -p 'test_*.py'` runs 54 tests: report parsing, loss check, diff rules, screenshots, the store, the crash record, run
+-m unittest discover -p 'test_*.py'` runs 603 tests, among them: the camera worker with no camera (frame sharing, shots, a whole
+`serve` over a stand-in frame writer), the VS Studio worker with a made-up source folder and a stand-in systemd, report parsing, loss check, diff rules, screenshots, the store, the crash record, run
 logs, and a whole probe run in both modes against a scripted cartridge.
 
 ## Gaps / not covered
 
+- The Cameras and VS-1680 views have not been looked at in a real terminal: their drawing is covered by the mod
+  tests only (which replay what the workers printed on the bench, 2026-12-06). The workers themselves were run by
+  hand against the two cameras and the running VS-1680 emulator that day.
+- `vs install` has uploaded nothing to a real card, and the STUDIO menu entry it can add has not started VS
+  Studio on the ST. `vs emulator start` and `stop` have not been run for real from the mod (an emulator was already
+  running; `start` reported that, `stop` was not sent). `vs build` ran on a copy of the source folder. `vs boot`
+  has not been run.
+- Reading a camera through the screen watcher's or the terminal viewer's frame file was seen in `cam status` and
+  `cam shot`; in the live feed it is covered by `scripts/test_cams.py` with a stand-in writer, not by those
+  programs. The camera defaults (USB ports, zoom boxes) are one bench's.
+- VS Studio on the real VS-1680: one fader move in each direction on 2026-12-06. Recording a take, tracks 9-16,
+  inputs and a long session were not tried. The VS-1680 emulator is a model written from the manuals, not the
+  recorder.
 - Run on one machine against one cartridge. No other Linux host, cartridge firmware or app version has been tried.
 - The default address `sidecart.local` was never used on the machine this was built on (it has no mDNS); every
   run there used an IP address.

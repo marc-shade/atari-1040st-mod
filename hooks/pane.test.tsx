@@ -685,7 +685,10 @@ test('the VS-1680 is a rig card with its wiring, settings and what was not tried
   expect(rig).toContain('VS OUT to ST IN, ST OUT to VS IN')
   expect(rig).toContain('MIDI Thru = Out')
   expect(rig).toContain('Song Position Pointer')
-  expect(rig).toMatch(/Nothing here was tried on the real VS-1680/)
+  expect(rig).toMatch(/No sequencer of the library was tried against the real VS-1680/)
+  // what VS Studio did on the real rig, and what was not tried there
+  expect(rig).toMatch(/VS Studio \(VSTUDIO\.PRG, the VS view\) controls it from the ST over MMC, CCs and SysEx/)
+  expect(rig).toMatch(/Not tried there yet: recording a take, tracks 9-16 and inputs, a long session/)
   expect(rig).not.toContain('\u2014')
   expect(rig.indexOf('Roland VS-1680')).toBeGreaterThan(rig.indexOf('Juno-60'))
 })

@@ -7,10 +7,12 @@ import {
   APP_LABELS, atariImage, atariWrite, boosterApps, cartBack, cartLaunch, cartStatus, imageShelf, libStatus, menuRun, midiPorts,
   stopRunning, summary, usbImage, usbProbe, usbVerify, usbWatch, usbWrite,
 } from './domain'
+import { camEvents, camSet, camShot, camStart, camStatus, camStop, camZoom, asShow } from './cams'
 import { emuCells, emuDisplay, emuStart, emuStop, imagePath, routeFor, setTarget } from './emu'
 import { emuEjectToUsb, emuInsertUsb, emuStartUsb, isUsb } from './emuusb'
 import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, realRoute, slot, stamp } from './state'
 import type { Dollar, Route } from './state'
+import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsStage, vsStatus } from './vs'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -33,6 +35,7 @@ export type Input = {
   imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
   cart?: string; latency?: number; mute?: number
   drive?: string; cold?: boolean; display?: string; style?: string; tousb?: boolean
+  cam?: string; zoom?: boolean; limit?: number; menu?: boolean; sync?: string
 }
 type Field = Exclude<keyof Input, 'action'>
 
@@ -90,7 +93,9 @@ export const RIG: { key: string; title: string; lines: string[] }[] = [
     'The VS is the master: it cannot follow MIDI Clock, only MTC. The ST sequencer follows the VS\'s clock and song position.',
     'On the VS: SHIFT+F5 SYSTEM, F4 MIDI, MIDI Thru = Out. SHIFT+EXT SYNC: Sync Source INT, Sync Gen MIDIclk (tempo map) or SyncTr (sync track).',
     'It then sends Clock, Start, Continue, Stop and Song Position Pointer, the pointer before it runs and after a locate (Owner\'s Manual p.128-131, Appendices p.35).',
-    'On the ST: set the sequencer to external MIDI clock. Nothing here was tried on the real VS-1680.',
+    'On the ST: set the sequencer to external MIDI clock. No sequencer of the library was tried against the real VS-1680.',
+    'VS Studio (VSTUDIO.PRG, the VS view) controls it from the ST over MMC, CCs and SysEx. On the real rig (2026-12-06): an Atari fader moved the VS\'s channel 1 level,',
+    'and keyboard, mouse and joystick still answered after a physical fader move. Not tried there yet: recording a take, tracks 9-16 and inputs, a long session.',
   ] },
   { key: 'cart', title: 'SidecarTridge Multi-device', lines: [
     'One app runs at a time. Booster (the app manager) launches them: DevOps (the card folder and the runner: the only app that runs',
@@ -199,7 +204,7 @@ async function emuEject($: Dollar, i: Input): Promise<string> {
 }
 
 async function setView($: Dollar, i: Input): Promise<string> {
-  const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator']
+  const names: AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator', 'cameras', 'vs']
   const want = names.find(x => x === v(i.view).toLowerCase())
   if (!want) return `view is one of ${names.join(', ')}`
   await update($, view, () => want)
@@ -223,13 +228,15 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'studio', title: 'Studio mode', first: '' },
   { key: 'lib', title: 'Music software library', first: 'status' },
   { key: 'midi', title: 'MIDI on this host', first: 'ports' },
+  { key: 'cam', title: 'Bench cameras on this host: one on the Atari\'s monitor, one on the Roland VS-1680 (live in the Cameras view; a camera streams to one program at a time)', first: 'status' },
+  { key: 'vs', title: 'VS Studio: the VS-1680 controller for the ST (VSTUDIO.PRG), built in its own source folder', first: 'status' },
 ]
 
 export const SPECS: Spec[] = [
   // ---- top level
   { group: 'top', verb: 'status', usage: '', help: 'summary: cartridge mode, menu, library, drives, the running job, the last disk job' },
   { group: 'top', verb: 'stop', usage: '', help: 'stop the running job (a program already started on the ST runs to its end) and the emulator' },
-  { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig|emulator', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
+  { group: 'top', verb: 'view', usage: 'studio|floppies|card|library|rig|emulator|cameras|vs', help: 'switch the pane\'s page', pos: ['view'], need: ['view'] },
   { group: 'top', verb: 'rig', usage: '', help: 'the rig cards: 1040ST, D-20, Juno-60, VS-1680, the cartridge, the floppy paths' },
   { group: 'top', verb: 'help', usage: '[GROUP]', help: 'this list, or one group of it', pos: ['group'] },
   { group: 'top', verb: 'target', usage: 'emu|st', pos: ['to'], need: ['to'],
@@ -519,6 +526,24 @@ export const SPECS: Spec[] = [
     plan: (i => ({ script: 'library.py', args: ['verify', ...flag(i.fix, '--fix'), ...(i.category ? ['--cat', i.category] : []), ...(i.title ? ['--title', i.title] : [])], slow: i.fix ? 'library verify + fix' : 'library verify', listings: false })) },
 ]
 
+// ---- the bench cameras and VS Studio (kept apart from the table above so each reads in one piece)
+SPECS.push(
+  { group: 'cam', verb: 'status', usage: '', help: 'each camera: there or not, live from which program (the mod\'s own capture, the screen watcher, the terminal viewer), held by which' },
+  { group: 'cam', verb: 'start', usage: '[both|atari|roland] [--zoom]', help: 'show the cameras live in the Cameras view (pixels in kitty and Ghostty, cells elsewhere: /atari emu display sets it); a camera another program holds is read from that program\'s frame file when it writes one, else reported busy and tried again', pos: ['cam'] },
+  { group: 'cam', verb: 'stop', usage: '', help: 'end the live feed and free the cameras for the watcher and the viewer' },
+  { group: 'cam', verb: 'show', usage: 'both|atari|roland', help: 'which camera the Cameras view shows', pos: ['cam'], need: ['cam'] },
+  { group: 'cam', verb: 'zoom', usage: '[on|off]', help: 'cut each picture to its camera\'s subject (the monitor\'s screen, the recorder\'s display: ATARI_CAMERA_ZOOM, ROLAND_CAMERA_ZOOM); nothing switches it', pos: ['value'] },
+  { group: 'cam', verb: 'shot', usage: '[both|atari|roland] [--zoom] [--out FILE.jpg]', help: 'a JPEG of what a camera sees now, for Read: the frame a running feed has, else one capture (cams/shots under the data folder, the newest 60 kept)', pos: ['cam'] },
+  { group: 'cam', verb: 'events', usage: '[N]', help: 'the screen watcher\'s last N kept events (default 12) with their before and after JPEGs; the watcher itself is started per session by its own camera.sh', pos: ['limit'] },
+  { group: 'vs', verb: 'status', usage: '', help: 'the build in the source folder (ATARI_VSTUDIO, default ~/atari-st/vs1680): program and disk image with sha256, sources changed since, the staged copy, the builder\'s tools, whether the VS-1680 emulator runs' },
+  { group: 'vs', verb: 'build', usage: '', help: 'run the folder\'s own build_studio.py and report the new build (it runs none of the folder\'s Hatari suites)' },
+  { group: 'vs', verb: 'stage', usage: '', help: 'copy VSTUDIO.ST to floppies/ under the data folder and unpack its files to vstudio/release/ there, so emu start VSTUDIO.ST, usb write and card verbs find this build' },
+  { group: 'vs', verb: 'install', usage: '[--menu]', help: 'stage, then upload to the card with every file read back: /FLOPPIES/VSTUDIO.ST (for the Drives Emulator) and the loose files in /VSTUDIO (a manage app running); --menu also adds "VS Studio" to the STUDIO menu when it has no such entry, and pushes the list' },
+  { group: 'vs', verb: 'emulator', usage: 'start|stop|status [--sync Clock|MTC]', help: 'the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop (a user unit; Clock sync unless told); status gives the virtual recorder\'s transport, its 16 tracks and its last MIDI packets, and the VS view follows them live', pos: ['value'] },
+  { group: 'vs', verb: 'boot', usage: '[--tos 1.00|1.04|ROM]', help: 'stage, then boot the mod\'s emulated ST (the Emulator view) from VSTUDIO.ST like a real ST; no MIDI peer there, the VS-1680 emulator has one' },
+  { group: 'vs', verb: 'guide', usage: '', help: 'what the VS-1680 must be set to, how VS Studio was started on the real ST, and where its manual is' },
+)
+
 export const actionName = (sp: Spec): string => (sp.group === 'top' ? sp.verb : `${sp.group}_${sp.verb}`).replace(/-/g, '_')
 export const ACTIONS: string[] = SPECS.map(actionName)
 
@@ -540,6 +565,7 @@ const GROUP_ALIASES: Record<string, string> = {
   cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
   runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
   probe: 'probe', stprobe: 'probe', rc: 'rc', emu: 'emu', emulator: 'emu', hatari: 'emu',
+  cam: 'cam', cams: 'cam', camera: 'cam', cameras: 'cam', vs: 'vs', vstudio: 'vs', vs1680: 'vs',
 }
 function aliasOf(word: string): string {
   return GROUP_ALIASES[word] ?? ''
@@ -547,14 +573,14 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb',
+  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb', zoom: 'zoom', menu: 'menu',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
   level: 'level', midi: 'seconds', source: 'source', button: 'button', b: 'imageb', tos: 'tos', mem: 'mem', fps: 'fps', drive: 'drive',
-  cart: 'cart', 'cart-latency': 'latency', 'cart-mute': 'mute',
+  cart: 'cart', 'cart-latency': 'latency', 'cart-mute': 'mute', cam: 'cam', limit: 'limit', sync: 'sync',
 }
-const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps', 'latency', 'mute'])
+const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps', 'latency', 'mute', 'limit'])
 const COORDINATES: ReadonlySet<Field> = new Set<Field>(['x', 'y', 'x2', 'y2'])
 const BOOLEANS: ReadonlySet<Field> = new Set<Field>(['hidden', 'readonly'])
 
@@ -665,6 +691,20 @@ async function perform($: Dollar, action: string, i: Input, route: Route): Promi
     case 'studio_start': return cartLaunch($, 'studio')
     case 'lib_status': return libStatus($)
     case 'lib_titles': return libStatus($, v(i.filter, 'all'))
+    case 'cam_status': return camStatus($)
+    case 'cam_start': return camStart($, { show: i.cam, zoom: i.zoom })
+    case 'cam_stop': return camStop($)
+    case 'cam_show': { const show = asShow(i.cam); return show ? camSet($, { show }) : '/atari cam show: both, atari or roland' }
+    case 'cam_zoom': return camZoom($, v(i.value))
+    case 'cam_shot': return camShot($, { show: i.cam, zoom: i.zoom, out: i.out })
+    case 'cam_events': return camEvents($, i.limit)
+    case 'vs_status': return vsStatus($)
+    case 'vs_build': return vsBuild($)
+    case 'vs_stage': return (await vsStage($)).text
+    case 'vs_install': return vsInstall($, i.menu === true)
+    case 'vs_boot': return vsBoot($, i.tos)
+    case 'vs_emulator': return vsEmulator($, v(i.value, 'status'), i.sync)
+    case 'vs_guide': return `${VS_SETTINGS}\n${VS_START}\nThe manual is STUDIO.TXT on the disk and in the source folder (/atari vs status names it).`
     default: return `the action ${action} has no handler (a fault in the mod's table)`
   }
 }

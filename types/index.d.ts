@@ -9,7 +9,7 @@
 export type CartridgeMode = 'devops' | 'files' | 'booster' | 'offline' | 'unknown'
 
 /** The page of the pane. */
-export type AtariView = 'studio' | 'floppies' | 'card' | 'library' | 'rig' | 'emulator'
+export type AtariView = 'studio' | 'floppies' | 'card' | 'library' | 'rig' | 'emulator' | 'cameras' | 'vs'
 
 /** How the host-side worker reaches the USB floppy's block device. */
 export type DiskRunner = 'direct' | 'sudo' | 'ssh-loopback' | 'none' | 'unknown'
@@ -250,6 +250,84 @@ export type EmuStyle = 'quad' | 'braille' | 'half'
  * the pane is repainted by $.ui.blit from the files serve writes. `state` is `running` only while the mod holds a
  * live serve child; the pane checks that too, so a reload never shows a dead emulator as running.
  */
+/** Which bench camera the Cameras view shows. */
+export type CamShow = 'both' | 'atari' | 'roland'
+
+/** One bench camera as the camera worker last reported it. */
+export type CameraFeed = {
+  name: string
+  /** live: frames arrive; waiting: opening; busy: another program holds the device; absent: no device; free: nothing reads it */
+  state: 'live' | 'waiting' | 'busy' | 'absent' | 'error' | 'free'
+  /** who the frames come from: 'own' (the worker's capture), 'watcher' (camera.sh) or 'viewer' (atari-cams) */
+  source?: string
+  /** why there is no picture, in the worker's words */
+  detail?: string
+  /** the program holding the device, when one was seen */
+  holder?: string
+  at: number
+}
+
+/** The bench cameras: the feed the mod holds, what it shows, and each camera's last reported state. */
+export type CamerasState = {
+  state: 'off' | 'starting' | 'running' | 'stopped'
+  show: CamShow
+  /** each picture cut to its camera's subject (the monitor's screen, the recorder's display) */
+  zoom: boolean
+  pid?: number
+  reason?: string
+  error?: string
+  feeds: Record<string, CameraFeed>
+  /** the JPEGs of the last `cam shot` */
+  shots?: string[]
+  at: number
+}
+
+/** A file of the VS Studio build. */
+export type VsFile = { path: string; bytes: number; sha256: string; mtime: number }
+
+/** VS Studio (the VS-1680 controller for the ST) as its source folder holds it; null until asked. */
+export type VsStudio = {
+  dir: string
+  found: boolean
+  prg?: VsFile
+  image?: VsFile
+  /** source files changed after the program was built */
+  stale: string[]
+  missingTools: string[]
+  /** the copy in floppies/ under the data folder, and whether it is this build */
+  staged?: VsFile
+  stagedSame: boolean
+  release?: string
+  releaseFiles: number
+  /** the VS-1680 emulator (Hatari with VS Studio beside the virtual recorder): systemd's word for its unit */
+  emulator: string
+  manual?: string
+  results?: string
+  /** what the last install to the card did, in words */
+  card?: string
+  at: number
+} | null
+
+/** One track of the virtual VS-1680. */
+export type VsTrack = { level: number; pan: number; status: string; take: number; meter?: number }
+
+/** One MIDI packet the virtual VS-1680 logged; RX is from the Atari, TX to it. */
+export type VsPacket = { seq: number; direction: string; message: string; hex: string }
+
+/** The virtual VS-1680 of the running emulator, as it last wrote itself to its run folder; null with none running. */
+export type VsRecorder = {
+  runDir: string
+  mode: string
+  seconds: number
+  device: number
+  sync: string
+  rx: number
+  tx: number
+  tracks: VsTrack[]
+  traffic: VsPacket[]
+  at: number
+} | null
+
 export type EmulatorState = {
   state: 'off' | 'starting' | 'running' | 'stopped'
   /** why it stopped, or why it did not start, in words */
@@ -357,6 +435,9 @@ declare module 'claude-code' {
       log: Shaped<LogLine[]>
       emulator: Shaped<EmulatorState>
       target: Shaped<AtariTarget>
+      cameras: Shaped<CamerasState>
+      vstudio: Shaped<VsStudio>
+      vsrecorder: Shaped<VsRecorder>
       fallback: Shaped<TargetFallback>
     }
   }

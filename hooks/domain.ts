@@ -3,12 +3,12 @@ import { atom, read, update } from 'claude-code'
 
 import type {
   AtariJob, AtariView, CartridgeApp, CartridgeState, DevopsState, DiskMap, DiskMedia, DiskOp, DiskResult, DiskRunner, DiskSource,
-  DiskTrack, ImageShelf, LibraryCheck, LibraryShelf, MidiPorts, StudioMenu, TrackState, UsbDrive,
+  DiskTrack, ImageShelf, LibraryCheck, LibraryShelf, MidiPorts, StudioMenu, TrackState, UsbDrive, VsStudio,
 } from '../types'
-import { describe, render, vsPhrase } from './describe'
+import { camerasLine, describe, render, vsLine, vsPhrase } from './describe'
 import type { Ran } from './describe'
 import { emuHeld, emuStop, targetLine } from './emu'
-import { IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, realRoute, release, s, size, slot, stamp } from './state'
+import { CAMS_IDLE, IDLE, arr, cfg, claim, clock, failed, imagesDir, n, name83, note, now, o, optStr, realRoute, release, s, size, slot, stamp } from './state'
 import type { Device, Dollar, Ev, Route, Running } from './state'
 
 // The engine's scan wants each state value named in the file that reads or writes it: the same atoms as state.ts.
@@ -27,6 +27,8 @@ const map = atom({ plugin: 'atari-1040st', key: 'map' } as const, null as DiskMa
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 const result = atom({ plugin: 'atari-1040st', key: 'result' } as const, null as DiskResult, { shape: 'result-1' })
 const runner = atom({ plugin: 'atari-1040st', key: 'runner' } as const, 'unknown' as DiskRunner, { shape: 'runner-1' })
+const vstudio = atom({ plugin: 'atari-1040st', key: 'vstudio' } as const, null as VsStudio, { shape: 'vstudio-1' })
+const cameras = atom({ plugin: 'atari-1040st', key: 'cameras' } as const, CAMS_IDLE, { shape: 'cameras-1' })
 import { asDrive, asMedia, busyText, floppyArgv, holdUntilRunnerIdle, long, parseLines, run, sameMachine, stream, workerArgv, wrongAppHint } from './work'
 
 // ---------------------------------------------------------------- the cartridge: which app, Booster
@@ -566,6 +568,8 @@ export async function summary($: Dollar): Promise<string> {
       : 'library on the card: not checked in this session',
     d ? `USB drive: ${d.model} on ${d.dev}; media ${m ? `${m.label} (${m.media}${m.writeProtect ? ', write protected' : ''})` : 'unknown'}` : 'USB drive: not probed',
     im ? `images on this host: ${im.count} in ${im.folder}` : 'images on this host: not listed yet',
+    vsLine(await read($, vstudio)),
+    camerasLine(await read($, cameras)),
     `settings (${cfg.from}): cartridge ${cfg.host}, data folder ${cfg.home}, library ${cfg.library}, workers ${cfg.workers}`,
     await targetLine($),
     `job: ${j.kind === 'idle' ? j.message : `${j.kind}: ${j.message}`}${j.disk && j.totalTracks ? ` (${j.doneTracks}/${j.totalTracks} tracks, ${clock(j.elapsed)})` : ''}${j.error ? `; error: ${j.error}` : ''}`,

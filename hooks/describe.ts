@@ -1,5 +1,5 @@
 // What a worker's JSON lines say, as text for the command's reply and the tool's result.
-import type { EmulatedCart, LibraryShelf, StudioMenu } from '../types'
+import type { CameraFeed, CamerasState, EmulatedCart, LibraryShelf, StudioMenu, VsStudio } from '../types'
 import { arr, cfg, clock, n, o, optNum, optStr, s, size } from './state'
 import type { Ev } from './state'
 
@@ -365,4 +365,32 @@ export function vsStudioLine(sh: LibraryShelf, menu: StudioMenu | null, cubase: 
     return f ? [`${en.n} ${en.label} (${f.vs === 'spp' ? 'song position' : 'clock only'})`] : []
   })
   return hits.length ? `follow the VS-1680: ${hits.join(', ')}` : 'no menu entry is marked to follow the VS-1680'
+}
+
+const CAM_SOURCES: Record<string, string> = { own: 'the mod\'s own capture', watcher: 'the screen watcher\'s frame', viewer: 'the terminal viewer\'s frame' }
+
+/** One bench camera in words, for the Cameras view and /atari status. */
+export function feedPhrase(feed: CameraFeed | undefined): string {
+  if (!feed) return 'not asked yet'
+  const from = feed.source ? ` from ${CAM_SOURCES[feed.source] ?? feed.source}` : ''
+  if (feed.state === 'live') return `live${from}`
+  if (feed.state === 'free') return 'free: nothing reads it'
+  if (feed.state === 'busy') return `busy: ${feed.detail || (feed.holder ? `held by ${feed.holder}` : 'another program holds it')}`
+  if (feed.state === 'absent') return `absent: ${feed.detail || 'no device'}`
+  return `${feed.state}${feed.detail ? `: ${feed.detail}` : ''}`
+}
+
+/** The bench cameras in one line, for /atari status. */
+export function camerasLine(c: CamerasState): string {
+  const feed = c.state === 'running' ? 'feed running' : c.state === 'starting' ? 'feed starting' : 'no feed (/atari cam start)'
+  const each = (['atari', 'roland'] as const).map(k => `${k === 'atari' ? 'Atari' : 'VS-1680'} ${feedPhrase(c.feeds[k])}`)
+  return `bench cameras: ${feed}; ${each.join('; ')}`
+}
+
+/** VS Studio and the VS-1680 emulator in one line, for /atari status. */
+export function vsLine(v: VsStudio): string {
+  if (!v) return 'VS Studio: not asked yet (/atari vs status)'
+  if (!v.found || !v.prg) return `VS Studio: no build in ${v.dir}`
+  return `VS Studio: build ${v.prg.sha256.slice(0, 12)} of ${new Date(v.prg.mtime * 1000).toISOString().slice(0, 16).replace('T', ' ')} UTC` +
+    `${v.stale.length ? `, ${v.stale.length} sources changed since` : ''}, ${v.stagedSame ? 'staged' : 'not staged'}; VS-1680 emulator ${v.emulator}${v.card ? `; ${v.card}` : ''}`
 }
