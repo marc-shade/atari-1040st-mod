@@ -456,8 +456,8 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   Studio on the ST. `vs emulator start` and `stop` have not been run for real from the mod (an emulator was already
   running; `start` reported that, `stop` was not sent). `vs build` ran on a copy of the source folder. `vs boot`'s
   pieces (serve with `--midi vs1680`, `vstudio.py open`) were run against Hatari on 2026-12-06: VS Studio read the
-  model's levels and Play reached it. The double-click is placed for TOS 1.00 in medium resolution only (TOS 1.04 not
-  measured), and the VS view's 30-second full read of the embedded model is covered by no test.
+  model's levels and Play reached it. The double-click works on TOS 1.00 only: with `--tos 1.04` the desktop comes
+  from C: in low resolution (seen 2026-12-06), so `vs boot` says how to open VS Studio by hand instead, and the VS view's 30-second full read of the embedded model is covered by no test.
 - Reading a camera through the screen watcher's or the terminal viewer's frame file was seen in `cam status` and
   `cam shot`; in the live feed it is covered by `scripts/test_cams.py` with a stand-in writer, not by those
   programs. The camera defaults (USB ports, zoom boxes) are one bench's.

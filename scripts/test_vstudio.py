@@ -592,7 +592,10 @@ class Open(Folder):
         disk = self.disk()
         for status, words in (({"running": False}, "no emulated ST is running"),
                               ({"running": True, "boot": "floppy"}, "booted from its floppy"),
-                              ({"running": True, "boot": "hd", "accessory": "answering", "rez": 0, "a_mounted": disk}, "low resolution"),
+                              ({"running": True, "boot": "hd", "accessory": "answering", "rez": 0, "tos": "1.04", "a_mounted": disk},
+                               "with TOS 1.04 the desktop comes from C:\\DESKTOP.INF"),
+                              ({"running": True, "boot": "hd", "accessory": "answering", "rez": 0, "tos": "1.00", "a_mounted": disk},
+                               "with TOS 1.00 the desktop takes VSTUDIO.ST's DESKTOP.INF from A:"),
                               ({"running": True, "boot": "hd", "accessory": "answering", "rez": 1}, "drive A: of the emulated ST is empty")):
             calls = self.emu(status)
             code, events = run_main("open")

@@ -44,9 +44,10 @@ it is asked of the user's systemd (directly, else over an ssh loopback), its win
 and its state is what the virtual recorder writes to its run folder, not what the real VS-1680 would do.
 `peer` imports that model from the source folder as it is and runs it with no meter WAV. `open` finds VSTUDIO.PRG's
 icon from the disk's DESKTOP.INF window and its root listing, with GEM's medium-resolution icon spacing measured on
-TOS 1.00 under Hatari (72 pixels a slot). That the desktop takes A:'s DESKTOP.INF (window and medium resolution)
-with serve's hd boot, whose C: holds its own DESKTOP.INF with no window, was seen on 2026-12-06, not explained; only
-the window's first row is placed, TOS 1.04 was not measured, and a missed click shows only as no MIDI after it.
+TOS 1.00 under Hatari (72 pixels a slot). With serve's hd boot TOS 1.00 takes A:'s DESKTOP.INF (window and medium
+resolution), not C:'s, seen on 2026-12-06 next to Hatari's log line "Please use at least TOS v1.04 for the HD directory
+emulation"; TOS 1.04 takes C:'s (low resolution, no A: window), so `open` refuses there before any click. Only the
+window's first row is placed, and a missed click shows only as no MIDI after it.
 """
 import contextlib
 import hashlib
@@ -482,8 +483,13 @@ def verb_open(rest):
         embedded_report(folder)
         return OK
     if st.get("rez") != 1:
-        emit("error", error=f"the ST is in {'low' if st.get('rez') == 0 else 'high' if st.get('rez') == 2 else 'an unknown'} resolution; "
-                            "VS Studio needs medium (the disk's DESKTOP.INF sets it when the ST boots with it in A:)")
+        tos = st.get("tos")
+        emit("error", error=f"the ST is in {'low' if st.get('rez') == 0 else 'high' if st.get('rez') == 2 else 'an unknown'} resolution and "
+                            "VS Studio needs medium: " + (
+                                "with TOS 1.04 the desktop comes from C:\\DESKTOP.INF, so VSTUDIO.ST's medium resolution and A: window are not "
+                                "used; in the Emulator view pick Options > Set Preferences > Medium, open drive A and double-click VSTUDIO.PRG, "
+                                "or start with TOS 1.00 (the default), whose desktop takes them from A:" if tos != "1.00" else
+                                "with TOS 1.00 the desktop takes VSTUDIO.ST's DESKTOP.INF from A:, which sets it; is VSTUDIO.ST in A:?"))
         return NOTHING
     image = st.get("a_mounted") or st.get("a")
     if not image:

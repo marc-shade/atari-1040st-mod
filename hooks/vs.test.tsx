@@ -13,6 +13,8 @@ import type { On } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
+import { fullReadArgs } from './vs'
+
 const TYPED = { origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 170 } } as const
 const TOOL = 'mcp__atari-1040st__atari'
 const START = { cwd: '/', surface: 'terminal', isInteractive: true } as const
@@ -406,8 +408,16 @@ test('vs boot wires the emulated ST to the VS-1680 model, opens VS Studio, and t
   expect(all.find(t => /^Stopped/.test(t))).toMatch(/^Stopped {2}00:00:00\.0 {2}device ID 17, MTC sync, 14 bytes from the Atari, 12 to it$/)
   expect(all.some(t => /^run folder \/home\/user\/atari-st\/emu\/run\/vs1680$/.test(t))).toBe(true)
   await ui.unmount()
-  // the desktop unit was never asked (the kit ends serve's stream after 10 s, too soon for the 30 s full read)
   expect(vsCalls(seen).filter(c => c[0] === 'emulator')).toEqual([])
+})
+
+test('the full read every 30 s asks for the embedded model by its folder and for the desktop bench through its unit', () => {
+  // the tick loop itself is driven in the recorder test below; 30 settles do not fit the kit's 10 s with serve's stream open
+  const base = { runDir: '/home/user/atari-st/emu/run/vs1680', mode: 'Stopped', seconds: 0, device: 17, sync: 'Clock', rx: 0, tx: 0, tracks: [], traffic: [], at: 0 }
+  expect(fullReadArgs({ ...base, source: 'embedded' })).toEqual(['emulator', 'status', '--dir', '/home/user/atari-st/emu/run/vs1680'])
+  expect(fullReadArgs({ ...base, source: 'bench' })).toEqual(['emulator', 'status'])
+  // a recorder kept by an earlier version has no source: it was the bench's
+  expect(fullReadArgs(base)).toEqual(['emulator', 'status'])
 })
 
 test('vs boot: a refused start opens nothing and adds no advice; a wrong sync runs nothing', async ($, on) => {

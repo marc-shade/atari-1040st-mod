@@ -8,7 +8,7 @@
 // Drives Emulator with VSTUDIO.ST in A: (the real rig, 2026-12-06), and opening it from the card folder through DevOps
 // returned to the desktop. `vs boot` wires the mod's emulated ST to the same model with no window (serve --midi vs1680)
 // and opens VSTUDIO.PRG by a double-click placed from the disk's DESKTOP.INF (TOS 1.00, medium resolution, measured
-// under Hatari; TOS 1.04 not measured). What the VS view shows of either is what the virtual recorder writes to its
+// under Hatari; with TOS 1.04 the desktop comes from C: in low resolution and the program is not opened for you). What the VS view shows of either is what the virtual recorder writes to its
 // folder (state.json, read once a second while the VS view is the page): a model of the VS-1680, not the real one.
 import { atom, read, update } from 'claude-code'
 
@@ -110,6 +110,11 @@ export function vsUnwatch(): void {
   vsLive.reading = false
 }
 
+/** The worker's full read of a recorder: the embedded model by its folder, the desktop bench through its unit. */
+export function fullReadArgs(rec: NonNullable<VsRecorder>): string[] {
+  return rec.source === 'embedded' ? ['emulator', 'status', '--dir', rec.runDir] : ['emulator', 'status']
+}
+
 async function vsTick($: Dollar): Promise<void> {
   if (vsLive.reading) return
   vsLive.reading = true
@@ -120,7 +125,7 @@ async function vsTick($: Dollar): Promise<void> {
     if (rec.source === 'embedded' && !emuHeld()) return vsUnwatch()
     if (++vsLive.ticks % FULL_EVERY === 0) {
       // the unit's own word (a stopped emulator ends the watch) or the embedded model's folder, and the last packets
-      await absorbVs($, await run($, 'vstudio.py', rec.source === 'embedded' ? ['emulator', 'status', '--dir', rec.runDir] : ['emulator', 'status'], 60000, false))
+      await absorbVs($, await run($, 'vstudio.py', fullReadArgs(rec), 60000, false))
       return
     }
     const text = await $.fs.read(`${rec.runDir}/state.json`).catch(() => undefined)
