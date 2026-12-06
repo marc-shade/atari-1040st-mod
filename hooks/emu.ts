@@ -381,6 +381,8 @@ export type StartInput = {
   cart?: string; latency?: number; mute?: number
   /** the VS-1680 model on the ST's MIDI ports (serve --midi vs1680) and what it sends while its transport runs */
   vs1680?: boolean; sync?: string
+  /** a DESKTOP.INF for C: in place of the mod's (serve --desk; TOS 1.04 reads C:'s, 1.00 under Hatari A:'s) */
+  desk?: string
 }
 
 /** serve's own bounds for --cart-latency (CART_LATENCY_MAX_MS in scripts/emu.py) */
@@ -422,6 +424,7 @@ export function startArgs(i: StartInput, grid: Grid): string[] | string {
     ...(cart ? ['--cart', cart] : []), ...(i.latency !== undefined ? ['--cart-latency', String(i.latency)] : []),
     ...(i.mute !== undefined ? ['--cart-mute', String(i.mute)] : []),
     ...(i.vs1680 ? ['--midi', 'vs1680', ...(sync ? ['--midi-sync', sync] : [])] : []),
+    ...(i.desk && !i.floppy && !cart ? ['--desk', i.desk] : []),
     '--cols', String(grid.cols), '--rows', String(grid.rows), '--style', grid.style,
   ]
 }

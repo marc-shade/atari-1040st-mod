@@ -8,7 +8,8 @@
 // Drives Emulator with VSTUDIO.ST in A: (the real rig, 2026-12-06), and opening it from the card folder through DevOps
 // returned to the desktop. `vs boot` wires the mod's emulated ST to the same model with no window (serve --midi vs1680)
 // and opens VSTUDIO.PRG by a double-click placed from the disk's DESKTOP.INF (TOS 1.00, medium resolution, measured
-// under Hatari; with TOS 1.04 the desktop comes from C: in low resolution and the program is not opened for you). What the VS view shows of either is what the virtual recorder writes to its
+// under Hatari; TOS 1.04 reads C:'s DESKTOP.INF, so vs boot gives serve the disk's own with --desk). `vs transport`
+// presses VS Studio's own transport buttons and waits until the model is in the mode that button sets. What the VS view shows of either is what the virtual recorder writes to its
 // folder (state.json, read once a second while the VS view is the page): a model of the VS-1680, not the real one.
 import { atom, read, update } from 'claude-code'
 
@@ -17,7 +18,7 @@ import { said } from './cams'
 import { render } from './describe'
 import type { Ran } from './describe'
 import { menuRun } from './domain'
-import { emuHeld, emuStart } from './emu'
+import { emuHeld, emuStart, emuStop } from './emu'
 import { arr, n, note, now, o, optStr, quietLog, realRoute, s, slot } from './state'
 import type { Dollar, Ev } from './state'
 import { busyText, long, run } from './work'
@@ -238,22 +239,63 @@ export async function vsBoot($: Dollar, tos?: string, sync?: string): Promise<st
   if (sync && !want) return '/atari vs boot: --sync is Clock or MTC'
   const staged = await vsStage($)
   if (staged.ran.code !== 0) return staged.text
-  const image = optStr(staged.ran.events.find(e => e.ev === 'vs_staged')?.image)
+  const ev = staged.ran.events.find(e => e.ev === 'vs_staged')
+  const image = optStr(ev?.image), release = optStr(ev?.release)
   if (!image) return `${staged.text}\nthe staging step named no image`
-  const started = await emuStart($, { image, vs1680: true, ...(want ? { sync: want } : {}), ...(tos ? { tos } : {}) })
+  // the disk's own desktop on C: as well: TOS 1.04 reads C:'s (medium resolution and the A: window come from it)
+  const desk = release && arr(ev?.files).some(f => s(f).toUpperCase() === 'DESKTOP.INF') ? `${release}/DESKTOP.INF` : undefined
+  const started = await emuStart($, { image, vs1680: true, ...(want ? { sync: want } : {}), ...(tos ? { tos } : {}), ...(desk ? { desk } : {}) })
   if (!/^emulator running/.test(started)) return started
+  return `${started}\n${await vsOpen($)}`
+}
+
+/** Open VSTUDIO.PRG in the running emulated ST and wait for its first MIDI at the model; then the VS view follows it. */
+export async function vsOpen($: Dollar): Promise<string> {
   const opened = await run($, 'vstudio.py', ['open', '--timeout', String(OPEN_WAIT_S)], (OPEN_WAIT_S + 30) * 1000, false)
   await absorbVs($, opened)
-  const ok = opened.events.some(e => e.ev === 'vs_open' && e.ok === true)
+  const ev = opened.events.find(e => e.ev === 'vs_open')
+  const ok = ev?.ok === true
   if (ok) {
-    await note($, 'vs boot: VS Studio open in the Emulator view, talking to the VS-1680 model', 'ok')
+    if (ev?.already !== true) await note($, 'VS Studio open in the Emulator view, talking to the VS-1680 model', 'ok')
     vsWatch($)
   }
   const tail = ok
     ? 'VS Studio is open in the Emulator view (6) and wired to the VS-1680 model; the VS view (8) follows the model live. ' +
-      'Its disk is write-protected, so VS Studio keeps no settings. /atari emu click and dclick drive it.'
-    : 'VS Studio did not answer: the Emulator view (6) shows where the ST is; a double-click on VSTUDIO.PRG there opens it, and the VS view still follows the model.'
-  return `${started}\n${said(opened)}\n${tail}`
+      'Its disk is write-protected, so VS Studio keeps no settings. /atari vs transport play|stop|zero|rew|fwd|record|out presses its buttons; /atari emu click and dclick drive the rest.'
+    : ev
+      ? 'VS Studio did not answer: the Emulator view (6) shows where the ST is; a double-click on VSTUDIO.PRG there opens it, and the VS view still follows the model.'
+      : ''
+  return [said(opened), tail].filter(Boolean).join('\n')
+}
+
+export const VS_TRANSPORT = ['zero', 'rew', 'fwd', 'play', 'stop', 'record', 'out'] as const
+
+/** Press one of VS Studio's transport buttons in the emulated ST and wait until the model is in that button's mode. */
+export async function vsTransport($: Dollar, what: string): Promise<string> {
+  const w = what.trim().toLowerCase()
+  if (!(VS_TRANSPORT as readonly string[]).includes(w)) return `/atari vs transport: ${VS_TRANSPORT.join(', ')}`
+  if (!emuHeld()) return 'no emulated ST is running: /atari vs boot starts one with VS Studio open and wired to the VS-1680 model'
+  const ran = await run($, 'vstudio.py', ['transport', w], 30000, false)
+  // the model's new word now, not at the next tick
+  await vsModelRead($)
+  const text = said(ran)
+  await note($, `vs ${w}: ${text.split('\n').pop() ?? ''}`, ran.code === 0 ? 'ok' : 'error')
+  return text
+}
+
+/** The worker's full read of the recorder the VS view shows (the embedded model by its folder), folded into the view. */
+export async function vsModelRead($: Dollar): Promise<string> {
+  const rec = await read($, vsrecorder)
+  if (!rec) return 'no recorder has been read yet: /atari vs boot or /atari vs emulator start'
+  const ran = await run($, 'vstudio.py', fullReadArgs(rec), 60000, false)
+  await absorbVs($, ran)
+  return said(ran)
+}
+
+/** The embedded emulated ST's end, from the VS view: the model ends with it. */
+export async function vsEmbeddedStop($: Dollar): Promise<string> {
+  vsUnwatch()
+  return emuStop($)
 }
 
 /** The VS-1680 emulator: Hatari with VS Studio wired by MIDI to the virtual recorder, two windows on the desktop. */

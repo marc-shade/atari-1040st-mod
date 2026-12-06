@@ -402,7 +402,9 @@ The `atari` tool has the same verbs as `vs_*` actions.
 | `stage` | Copy `VSTUDIO.ST` to `floppies/` in the data folder and unpack its files to `vstudio/release/` there, so `emu start VSTUDIO.ST`, `usb write` and the card verbs find this build. Refused when the program on the image is not the program beside it. |
 | `install [--menu]` | Stage, then upload with every file read back: `/FLOPPIES/VSTUDIO.ST` for the Drives Emulator and the loose files to `/VSTUDIO` (D:\VSTUDIO on the ST). Needs a manage app on the cartridge. `--menu` also adds a "VS Studio" entry to the STUDIO menu when the list has none, and pushes the list. |
 | `emulator start [--sync Clock\|MTC]`, `emulator stop`, `emulator status` | The VS-1680 emulator: Hatari running VS Studio, wired by MIDI to a virtual VS-1680, as two windows on this host's desktop (the folder's `virtual_vs.py`, started as the user unit `atari-vs-virtual-bench`). `status` gives the virtual recorder's transport, its 16 tracks and its last MIDI packets. |
-| `boot [--tos 1.00\|1.04\|ROM] [--sync Clock\|MTC]` | Stage, boot the mod's own emulated ST (the Emulator view) with `VSTUDIO.ST` in A: and its MIDI wired to the VS-1680 model (no window), double-click `VSTUDIO.PRG`, and wait for VS Studio's first MIDI bytes. The VS view follows the model live. |
+| `boot [--tos 1.00\|1.04\|ROM] [--sync Clock\|MTC]` | Stage, boot the mod's own emulated ST (the Emulator view) with `VSTUDIO.ST` in A: and its MIDI wired to the VS-1680 model (no window), double-click `VSTUDIO.PRG`, and wait for VS Studio's first MIDI bytes. C: gets the disk's own DESKTOP.INF too, so TOS 1.04 opens it as 1.00 does. The VS view follows the model live, with Stop the emulated ST (x), Recorder (r), Open VS Studio again (u) and the transport row below. |
+| `open` | In the running emulated ST with the model: double-click `VSTUDIO.PRG` and wait for its MIDI; nothing is clicked when VS Studio already talks to the model. |
+| `transport zero\|rew\|fwd\|play\|stop\|record\|out` | Press that button of VS Studio's transport row (record also answers its question with Yes) and wait until the model is in that button's mode (zero: Stopped at 0 s). In the VS view: z Zero, w Rew, j Fwd, p Play, t Stop, l Record, o Out. |
 | `guide` | What the VS-1680 must be set to, how the program was started on the real ST, where its manual is. |
 
 While the VS-1680 view is on screen and the emulator runs, the mod reads the virtual recorder's `state.json` from
@@ -456,8 +458,9 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   Studio on the ST. `vs emulator start` and `stop` have not been run for real from the mod (an emulator was already
   running; `start` reported that, `stop` was not sent). `vs build` ran on a copy of the source folder. `vs boot`'s
   pieces (serve with `--midi vs1680`, `vstudio.py open`) were run against Hatari on 2026-12-06: VS Studio read the
-  model's levels and Play reached it. The double-click works on TOS 1.00 only: with `--tos 1.04` the desktop comes
-  from C: in low resolution (seen 2026-12-06), so `vs boot` says how to open VS Studio by hand instead, and the VS view's 30-second full read of the embedded model is covered by no test.
+  model's levels and Play reached it; `vs transport` moved the model through all seven buttons (TOS 1.00), and with
+  `--desk` TOS 1.04 opened VS Studio too (worker level, 2026-12-06). The transport reads the model, not a real
+  VS-1680, and the pane's transport buttons were tested in the kit, not pressed in a real terminal.
 - Reading a camera through the screen watcher's or the terminal viewer's frame file was seen in `cam status` and
   `cam shot`; in the live feed it is covered by `scripts/test_cams.py` with a stand-in writer, not by those
   programs. The camera defaults (USB ports, zoom boxes) are one bench's.

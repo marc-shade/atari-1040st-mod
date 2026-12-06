@@ -616,5 +616,95 @@ class Open(Folder):
             self.assertEqual(run_main("open", *args)[0], vstudio.BAD_ARGS, args)
 
 
+class Transport(Folder):
+    """vstudio.py transport with emu.py's short verbs stood in and the model's state file written by the test: which
+    button is clicked, and that the answer is the model's mode, not the click"""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = os.path.join(self.tmp, "run-vs1680")
+        os.makedirs(self.folder)
+        self.calls = []
+        self.after_click = {}
+
+        def verb(*args, timeout=30):
+            self.calls.append([str(a) for a in args])
+            if args[0] == "status":
+                return 0, dict(self.status)
+            if args[0] == "click":
+                hook = self.after_click.get((args[1], args[2]))
+                if hook:
+                    hook()
+                return 0, {"ok": True}
+            return 4, {}
+        real = vstudio.emu_verb
+        vstudio.emu_verb = verb
+        self.addCleanup(setattr, vstudio, "emu_verb", real)
+        self.status = {"running": True, "boot": "hd", "rez": 1, "midi": {"dir": self.folder}}
+        self.model("Stopped", 12.0, rx=500)
+
+    def model(self, mode, seconds, rx=500):
+        with open(os.path.join(self.folder, "state.json"), "w") as f:
+            json.dump({"mode": mode, "seconds": seconds, "device": 17, "rx_bytes": rx, "tx_bytes": 0, "sync": "Clock", "tracks": [{}] * 16}, f)
+
+    def clicks(self):
+        return [(int(c[1]), int(c[2])) for c in self.calls if c[0] == "click"]
+
+    def test_each_button_is_clicked_at_its_centre_on_vs_studio_s_row(self):
+        # studio_ui.c: box(1+56*i, 12, 54, 10), so the centre of button i is 28 + 56 i, 17
+        self.assertEqual([vstudio.transport_spot(w) for w in vstudio.TRANSPORT],
+                         [(28, 17), (84, 17), (140, 17), (196, 17), (252, 17), (308, 17), (364, 17)])
+
+    def test_play_clicks_play_and_answers_when_the_model_plays(self):
+        self.after_click[(196, 17)] = lambda: self.model("Playing", 12.1)
+        code, events = run_main("transport", "play")
+        self.assertEqual(code, vstudio.OK)
+        self.assertEqual(self.clicks(), [(196, 17)])
+        done = [e for e in events if e["ev"] == "vs_transport"][0]
+        self.assertEqual((done["ok"], done["what"], done["want"], done["mode"]), (True, "play", "Playing", "Playing"))
+        self.assertIn("play: the VS-1680 model is Playing at 12.1 s", texts(events))
+
+    def test_record_answers_vs_studio_s_question_with_yes(self):
+        self.after_click[vstudio.CONFIRM_YES] = lambda: self.model("Recording", 12.0)
+        code, events = run_main("transport", "record")
+        self.assertEqual(code, vstudio.OK)
+        self.assertEqual(self.clicks(), [(308, 17), vstudio.CONFIRM_YES])
+
+    def test_zero_waits_for_the_model_at_zero_not_only_stopped(self):
+        # stopped but still at 12 s: not done
+        code, events = run_main("transport", "zero", "--timeout", "1")
+        self.assertEqual(code, vstudio.FAILED)
+        self.assertIn("not Stopped at 0 s", events[-1]["error"])
+        self.calls.clear()
+        self.after_click[(28, 17)] = lambda: self.model("Stopped", 0.0)
+        self.assertEqual(run_main("transport", "zero")[0], vstudio.OK)
+
+    def test_a_model_that_does_not_follow_is_exit_3_with_its_mode(self):
+        code, events = run_main("transport", "fwd", "--timeout", "1")
+        self.assertEqual(code, vstudio.FAILED)
+        done = [e for e in events if e["ev"] == "vs_transport"][0]
+        self.assertEqual((done["ok"], done["want"], done["mode"]), (False, "Forward", "Stopped"))
+        self.assertIn("fwd: the VS-1680 model is Stopped at 12.0 s", events[-1]["error"])
+
+    def test_what_it_refuses_before_any_click(self):
+        cases = (({"running": False}, None, "no emulated ST is running"),
+                 ({"running": True, "boot": "hd", "rez": 1}, None, "no VS-1680 model on its MIDI ports"),
+                 ({"running": True, "boot": "floppy", "midi": {"dir": self.folder}}, None, "booted from its floppy"),
+                 (self.status, 0, "VS Studio has sent the VS-1680 model nothing yet"))
+        for status, rx, words in cases:
+            self.status, self.calls = status, []
+            if rx is not None:
+                self.model("Stopped", 0.0, rx=rx)
+            code, events = run_main("transport", "play")
+            self.assertEqual(code, vstudio.NOTHING, words)
+            self.assertIn(words, events[-1]["error"])
+            self.assertEqual(self.clicks(), [], words)
+
+    def test_wrong_words_are_exit_4(self):
+        for args in ([], ["pause"], ["play", "--timeout"], ["play", "--timeout", "0"], ["play", "--wait", "3"]):
+            self.assertEqual(run_main("transport", *args)[0], vstudio.BAD_ARGS, args)
+        self.assertEqual(self.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

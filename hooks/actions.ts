@@ -12,7 +12,7 @@ import { emuCells, emuDisplay, emuStart, emuStop, imagePath, routeFor, setTarget
 import { emuEjectToUsb, emuInsertUsb, emuStartUsb, isUsb } from './emuusb'
 import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, realRoute, slot, stamp } from './state'
 import type { Dollar, Route } from './state'
-import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsStage, vsStatus } from './vs'
+import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsOpen, vsStage, vsStatus, vsTransport } from './vs'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -542,6 +542,8 @@ SPECS.push(
   { group: 'vs', verb: 'install', usage: '[--menu]', help: 'stage, then upload to the card with every file read back: /FLOPPIES/VSTUDIO.ST (for the Drives Emulator) and the loose files in /VSTUDIO (a manage app running); --menu also adds "VS Studio" to the STUDIO menu when it has no such entry, and pushes the list' },
   { group: 'vs', verb: 'emulator', usage: 'start|stop|status [--sync Clock|MTC]', help: 'the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop (a user unit; Clock sync unless told); status gives the virtual recorder\'s transport, its 16 tracks and its last MIDI packets, and the VS view follows them live', pos: ['value'] },
   { group: 'vs', verb: 'boot', usage: '[--tos 1.00|1.04|ROM] [--sync Clock|MTC]', help: 'stage, boot the mod\'s emulated ST (the Emulator view) with VSTUDIO.ST in A: and its MIDI wired to a VS-1680 model with no window (Clock sync unless --sync MTC), then open VSTUDIO.PRG and wait for its first MIDI; the VS view follows the model live' },
+  { group: 'vs', verb: 'open', usage: '', help: 'in the running emulated ST (started by vs boot or emu start --vs1680): double-click VSTUDIO.PRG and wait for its first MIDI at the VS-1680 model; nothing is clicked when VS Studio already talks to it' },
+  { group: 'vs', verb: 'transport', usage: 'zero|rew|fwd|play|stop|record|out', help: 'press that button of VS Studio\'s transport row in the emulated ST (record also answers its question with Yes) and wait until the VS-1680 model is in the mode it sets: zero Stopped at 0 s, rew Rewind, fwd Forward, play Playing, stop Stopped, record Recording, out Playing', pos: ['value'] },
   { group: 'vs', verb: 'guide', usage: '', help: 'what the VS-1680 must be set to, how VS Studio was started on the real ST, and where its manual is' },
 )
 
@@ -705,6 +707,8 @@ async function perform($: Dollar, action: string, i: Input, route: Route): Promi
     case 'vs_install': return vsInstall($, i.menu === true)
     case 'vs_boot': return vsBoot($, i.tos, i.sync)
     case 'vs_emulator': return vsEmulator($, v(i.value, 'status'), i.sync)
+    case 'vs_open': return vsOpen($)
+    case 'vs_transport': return vsTransport($, v(i.value))
     case 'vs_guide': return `${VS_SETTINGS}\n${VS_START}\nThe manual is STUDIO.TXT on the disk and in the source folder (/atari vs status names it).`
     default: return `the action ${action} has no handler (a fault in the mod's table)`
   }

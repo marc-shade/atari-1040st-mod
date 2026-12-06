@@ -47,7 +47,7 @@ const fallback = atom({ plugin: 'atari-1040st', key: 'fallback' } as const, null
 const cameras = atom({ plugin: 'atari-1040st', key: 'cameras' } as const, CAMS_IDLE, { shape: 'cameras-1' })
 const vstudio = atom({ plugin: 'atari-1040st', key: 'vstudio' } as const, null as VsStudio, { shape: 'vstudio-1' })
 const vsrecorder = atom({ plugin: 'atari-1040st', key: 'vsrecorder' } as const, null as VsRecorder, { shape: 'vsrecorder-1' })
-import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsStage, vsStatus, vsWatch } from './vs'
+import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmbeddedStop, vsEmulator, vsInstall, vsModelRead, vsOpen, vsStage, vsStatus, vsTransport, vsWatch } from './vs'
 import { long, run } from './work'
 
 const VIEWS: readonly AtariView[] = ['studio', 'floppies', 'card', 'library', 'rig', 'emulator', 'cameras', 'vs']
@@ -398,10 +398,23 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Button key="vs-stage" hotkey="g" dimColor={!vs?.image} onPress={press('vs stage', () => vsStage($))}>Stage</Button>
             <Button key="vs-install" hotkey="n" dimColor={!vs?.image || !realManage} onPress={press('vs install', async () => { await note($, (await vsInstall($, false)).split('\n').slice(-3)[0] ?? '', 'info') })}>Install on card</Button>
             <Button key="vs-emulator" hotkey="v" dimColor={emuOn || !vs?.image} onPress={press('VS-1680 emulator', () => vsEmulator($, 'start'))}>VS-1680 emulator</Button>
-            <Button key="vs-emulator-stop" hotkey="x" dimColor={!emuOn} onPress={press('VS-1680 emulator stop', () => vsEmulator($, 'stop'))}>Stop it</Button>
-            <Button key="vs-recorder" hotkey="r" dimColor={!emuOn} onPress={press('VS-1680 emulator status', () => vsEmulator($, 'status'))}>Recorder</Button>
-            <Button key="vs-boot" hotkey="u" dimColor={!vs?.image || emuHeld()} onPress={press('vs boot', () => vsBoot($))}>Open in Emulator view</Button>
+            {/* x and r act on the model the page shows: the embedded one while the emulated ST runs, else the desktop bench */}
+            <Button key="vs-emulator-stop" hotkey="x" dimColor={!live} onPress={embedded ? press('emulated ST stop', () => vsEmbeddedStop($)) : press('VS-1680 emulator stop', () => vsEmulator($, 'stop'))}>{embedded ? 'Stop the emulated ST' : 'Stop it'}</Button>
+            <Button key="vs-recorder" hotkey="r" dimColor={!live} onPress={embedded && rec ? press('VS-1680 model status', () => vsModelRead($)) : press('VS-1680 emulator status', () => vsEmulator($, 'status'))}>Recorder</Button>
+            <Button key="vs-boot" hotkey="u" dimColor={!vs?.image || (emuHeld() && !embedded)} onPress={embedded ? press('vs open', () => vsOpen($)) : press('vs boot', () => vsBoot($))}>{embedded ? 'Open VS Studio again' : 'Open in Emulator view'}</Button>
           </Box>
+          {embedded && (
+            <Box flexDirection="row" flexWrap="wrap" gap={1}>
+              <Text dimColor>VS Studio transport:</Text>
+              <Button key="vs-zero" hotkey="z" onPress={press('vs zero', () => vsTransport($, 'zero'))}>Zero</Button>
+              <Button key="vs-rew" hotkey="w" onPress={press('vs rew', () => vsTransport($, 'rew'))}>Rew</Button>
+              <Button key="vs-fwd" hotkey="j" onPress={press('vs fwd', () => vsTransport($, 'fwd'))}>Fwd</Button>
+              <Button key="vs-play" hotkey="p" onPress={press('vs play', () => vsTransport($, 'play'))}>Play</Button>
+              <Button key="vs-stop" hotkey="t" onPress={press('vs stop', () => vsTransport($, 'stop'))}>Stop</Button>
+              <Button key="vs-record" hotkey="l" onPress={press('vs record', () => vsTransport($, 'record'))}>Record</Button>
+              <Button key="vs-out" hotkey="o" onPress={press('vs out', () => vsTransport($, 'out'))}>Out</Button>
+            </Box>
+          )}
         </Box>
       )
     }

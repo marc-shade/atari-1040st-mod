@@ -124,6 +124,11 @@ const CAP = {
     "{\"text\": \"  TX Parameter reply  [f0 41 10 00 0e 12 02 00 00 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 6e f7]\", \"ev\": \"log\", \"t\": 1796580349.103}",
     "{\"text\": \"  run folder /home/user/atari-st/emu/run/vs1680\", \"ev\": \"log\", \"t\": 1796580349.103}",
   ] },
+  // vstudio.py transport play in the run of 2026-12-06 (TOS 1.00, serve --midi vs1680 --desk)
+  vs_transport_play: { argv: ["vstudio.py", "transport", "play"], code: 0, lines: [
+    "{\"ok\": true, \"what\": \"play\", \"want\": \"Playing\", \"mode\": \"Playing\", \"seconds\": 0.33, \"waited_s\": 1.4, \"ev\": \"vs_transport\", \"t\": 1796586266.667}",
+    "{\"text\": \"play: the VS-1680 model is Playing at 0.3 s\", \"ev\": \"log\", \"t\": 1796586266.667}",
+  ] },
   emu_second: { argv: ["emu.py", "serve"], code: 2, lines: [
     "{\"error\": \"an emulator is already running (serve pid 10, run folder /home/user/atari-st/emu/run): stop it first (emu.py stop)\", \"ev\": \"error\", \"t\": 1795843189.641}",
   ] },
@@ -216,7 +221,7 @@ function engine(on: On, rig: Rig = {}): Seen {
     if (at >= 0) {
       const args = argv.slice(at + 1)
       const own = rig.vs?.(args)
-      const k = args[0] === 'status' ? 'vs_status' : args[0] === 'stage' ? 'vs_stage' : args[0] === 'open' ? 'vs_open'
+      const k = args[0] === 'status' ? 'vs_status' : args[0] === 'stage' ? 'vs_stage' : args[0] === 'open' ? 'vs_open' : args[0] === 'transport' ? 'vs_transport_play'
         : args[1] === 'start' ? 'vs_emulator_start_running' : args[2] === '--dir' ? 'vs_status_dir' : 'vs_emulator_status'
       out = own ? own.lines : args[1] === 'stop' ? EMULATOR_STOPPED : text(k)
       code = own ? own.code : args[1] === 'stop' ? 0 : CAP[k].code
@@ -388,8 +393,9 @@ test('vs boot wires the emulated ST to the VS-1680 model, opens VS Studio, and t
   expect(argv.slice(argv.indexOf('--image'), argv.indexOf('--image') + 2)).toEqual(['--image', STAGED.image])
   expect(argv.slice(argv.indexOf('--midi'), argv.indexOf('--midi') + 4)).toEqual(['--midi', 'vs1680', '--midi-sync', 'MTC'])
   expect(argv.slice(argv.indexOf('--tos'), argv.indexOf('--tos') + 2)).toEqual(['--tos', '1.04'])
-  // the hd boot: REMOTE.ACC gives the mouse that opens the program
+  // the hd boot: REMOTE.ACC gives the mouse that opens the program; C: gets the disk's own desktop (TOS 1.04 reads C:'s)
   expect(argv).not.toContain('--boot')
+  expect(argv.slice(argv.indexOf('--desk'), argv.indexOf('--desk') + 2)).toEqual(['--desk', `${STAGED.release}/DESKTOP.INF`])
   expect(vsCalls(seen)).toContainEqual(['open', '--timeout', '150'])
   expect(reply).toMatch(/^emulator running: /)
   expect(reply).toMatch(/\nMIDI: a VS-1680 model with no window \(MTC sync, device ID 17\) on the ST's MIDI ports; it writes \/home\/user\/atari-st\/emu\/run\/vs1680\/state\.json\n/)
@@ -461,6 +467,48 @@ test('emu start --vs1680 passes the model to serve; --sync needs it and is Clock
   await tool($, { action: 'emu_start', image: 'VSTUDIO.ST', vs1680: true, sync: 'clock' })
   const again = seen.spawned.filter(a => a.some(x => x.endsWith('/emu.py'))).pop() ?? []
   expect(again.slice(again.indexOf('--midi'), again.indexOf('--midi') + 4)).toEqual(['--midi', 'vs1680', '--midi-sync', 'Clock'])
+})
+
+test('vs transport presses VS Studio\'s button through the worker and the VS view has the model\'s new word; the VS view shows the transport row', LIVE, async ($, on) => {
+  const seen = engine(on, { serve: text('emu_running_vs') })
+  await $.session.start(START)
+  await cmd($, 'vs boot')
+  const reply = await cmd($, 'vs transport PLAY')
+  expect(vsCalls(seen)).toContainEqual(['transport', 'play'])
+  expect(reply).toBe('play: the VS-1680 model is Playing at 0.3 s')
+  // the model's folder is read again at once, never the desktop unit
+  const reads = vsCalls(seen).filter(c => c[0] === 'emulator')
+  expect(reads).toEqual([['emulator', 'status', '--dir', '/home/user/atari-st/emu/run/vs1680']])
+  expect(seen.log.some(l => l.text === 'vs play: play: the VS-1680 model is Playing at 0.3 s' && l.level === 'ok')).toBe(true)
+  await cmd($, 'view vs')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  expect(all).toContain('VS Studio transport:')
+  for (const label of ['Zero', 'Rew', 'Fwd', 'Play', 'Stop', 'Record', 'Out', 'Stop the emulated ST', 'Open VS Studio again']) {
+    expect(await ui.find({ type: 'Button', text: label })).toBeTruthy()
+  }
+  await ui.unmount()
+})
+
+test('vs transport: a wrong word or no emulated ST runs nothing', async ($, on) => {
+  const idle = engine(on)
+  await $.session.start(START)
+  expect(await cmd($, 'vs transport pause')).toBe('/atari vs transport: zero, rew, fwd, play, stop, record, out')
+  expect(await cmd($, 'vs transport play')).toMatch(/^no emulated ST is running: \/atari vs boot/)
+  expect(vsCalls(idle).filter(c => c[0] === 'transport')).toEqual([])
+})
+
+test('vs transport: a model that does not follow the button is the worker\'s error, logged as one', LIVE, async ($, on) => {
+  const stuck = [
+    JSON.stringify({ ok: false, what: 'fwd', want: 'Forward', mode: 'Stopped', seconds: 12.0, waited_s: 8.0, ev: 'vs_transport', t: 1796586300.0 }),
+    JSON.stringify({ error: 'fwd: the VS-1680 model is Stopped at 12.0 s after 8 s, not Forward: VS Studio may be asking a question or on a page that swallows the click (the Emulator view shows it)', ev: 'error', t: 1796586300.0 }),
+  ].join('\n')
+  const seen = engine(on, { serve: text('emu_running_vs'), vs: args => (args[0] === 'transport' ? { code: 3, lines: stuck } : undefined) })
+  await $.session.start(START)
+  await cmd($, 'vs boot')
+  const reply = await cmd($, 'vs transport fwd')
+  expect(reply).toMatch(/fwd: the VS-1680 model is Stopped at 12\.0 s after 8 s, not Forward/)
+  expect(seen.log.some(l => l.level === 'error' && /^vs fwd: /.test(l.text))).toBe(true)
 })
 
 // ---------------------------------------------------------------- the VS-1680 emulator

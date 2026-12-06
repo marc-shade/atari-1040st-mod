@@ -898,6 +898,39 @@ class LayoutTest(unittest.TestCase):
                 os.chmod(os.path.join(root, n), 0o600)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    def test_desk_puts_the_given_desktop_inf_on_c_and_the_next_start_without_it_gets_the_mod_s_again(self):
+        run = os.path.join(self.tmp, "run")
+        desk = os.path.join(self.tmp, "DESKTOP.INF")
+        with open(desk, "wb") as f:
+            f.write(b"#E 1B 02 \r\n#W 00 00 08 02 46 13 08 A:\\*.*@\r\n")
+        o = {"boot": "hd", "acc": os.path.join(self.tools, "REMOTE.ACC"), "monitor": "color", "mem": 1,
+             "rom": "/r.img", "a": self.img, "b": None, "copy": False, "desk": desk}
+        emu.prepare_run(run, o)
+        c_inf = os.path.join(run, "hd", "C", "DESKTOP.INF")
+        self.assertEqual(open(c_inf, "rb").read(), open(desk, "rb").read())
+        o["desk"] = None
+        emu.prepare_run(run, o)
+        self.assertEqual(open(c_inf, "rb").read(), open(os.path.join(HERE, "..", "atari", "emu_desk.inf"), "rb").read())
+
+    def test_desk_options(self):
+        self.assertIsNone(emu.parse_serve([])["desk"])
+        self.assertEqual(emu.parse_serve(["--desk", "x/DESKTOP.INF"])["desk"], os.path.abspath("x/DESKTOP.INF"))
+        for bad in (["--desk", "D.INF", "--boot", "floppy", "--image", self.img], ["--desk", "D.INF", "--cart", "devops"]):
+            with self.assertRaises(emu.EmuError) as cm:
+                emu.parse_serve(bad)
+            self.assertEqual(cm.exception.code, emu.BAD_ARGS, bad)
+
+    def test_a_desk_that_is_missing_or_no_desktop_inf_starts_nothing(self):
+        not_inf = os.path.join(self.tmp, "NOTES.TXT")
+        with open(not_inf, "wb") as f:
+            f.write(b"hello")
+        for path, words in ((os.path.join(self.tmp, "none.inf"), "No such file"), (not_inf, "not a DESKTOP.INF")):
+            r = emu.parse_serve(["--desk", path, "--tools", self.tools])
+            with self.assertRaises(emu.EmuError) as cm:
+                emu.resolve(r)
+            self.assertEqual(cm.exception.code, emu.NO_START)
+            self.assertIn(words, str(cm.exception))
+
     def test_hd(self):
         run = os.path.join(self.tmp, "run")
         o = {"boot": "hd", "acc": os.path.join(self.tools, "REMOTE.ACC"), "monitor": "color", "mem": 1,

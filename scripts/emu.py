@@ -16,6 +16,9 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
                           disk is a read-only copy in the run folder, so the image file is never written. Working
                           copies are kept: the working copy itself given as the image is used as it is, and one a
                           new --copy would replace is kept as <run>/a-copy-<UTC stamp>.<ext> (named in "kept")
+    --desk FILE           with the hd boot: this DESKTOP.INF goes on C: for this start in place of the mod's own
+                          (atari/emu_desk.inf). TOS 1.04 reads C:'s; TOS 1.00 under Hatari reads A:'s whatever C:
+                          holds (Hatari's hard-disk folder emulation is incomplete before TOS 1.04)
     --fps N               1..15 pictures a second at most, default 10
     --tools DIR           where REMOTE.ACC is (default $ATARI_HOME/tools, then $ATARI_HOME/build/remote/tools)
     --cols C --rows R --style quad|braille|half    the first cell grid (default 80 x 30 quad). quad: 2 x 2 solid
@@ -717,7 +720,7 @@ def prepare_run(run, o):
             if os.path.isfile(p) or os.path.islink(p):
                 os.unlink(p)
         shutil.copyfile(o["acc"], os.path.join(c, "REMOTE.ACC"))
-        shutil.copyfile(DESK_INF, os.path.join(c, "DESKTOP.INF"))
+        shutil.copyfile(o.get("desk") or DESK_INF, os.path.join(c, "DESKTOP.INF"))
     paths = {"a_blank": False}
     for d in ("a", "b"):
         paths[f"{d}_mounted"], paths[f"{d}_kept"] = mount_image(run, d, o[d], o["copy"]) if o.get(d) else (None, [])
@@ -806,7 +809,7 @@ def _style(o, default):
 SERVE_SPEC = {"--image": "str", "--image-b": "str", "--tos": "str", "--monitor": "str", "--mem": "int", "--boot": "str",
               "--copy": "flag", "--fps": "int", "--tools": "str", "--cols": "int", "--rows": "int", "--style": "str",
               "--cart": "str", "--cart-latency": "int", "--cart-mute": "int",
-              "--cart-mute-count": "int", "--midi": "str", "--midi-sync": "str"}
+              "--cart-mute-count": "int", "--midi": "str", "--midi-sync": "str", "--desk": "str"}
 
 
 def _parse_cart(o, r):
@@ -866,6 +869,11 @@ def parse_serve(args):
             raise EmuError(BAD_ARGS, f"--midi-sync takes Clock or MTC, not {r['midi_sync']!r}")
     if r["boot"] == "floppy" and not r["a"] and not r["cart"]:
         raise EmuError(BAD_ARGS, "--boot floppy boots from the disk in A:, so it needs --image")
+    r["desk"] = o.get("--desk")
+    if r["desk"] is not None:
+        if r["boot"] != "hd" or r["cart"]:
+            raise EmuError(BAD_ARGS, "--desk puts a DESKTOP.INF on C:, which only the hd boot has")
+        r["desk"] = os.path.abspath(r["desk"])
     for d in ("a", "b"):
         if r[d]:
             ext = os.path.splitext(r[d])[1].lower()
@@ -880,6 +888,14 @@ def resolve(r):
     for d in ("a", "b"):
         if r[d]:
             check_image(r[d], "--image" if d == "a" else "--image-b")
+    if r.get("desk"):
+        try:
+            with open(r["desk"], "rb") as f:
+                head = f.read(4096)
+        except OSError as e:
+            raise EmuError(NO_START, f"--desk {r['desk']}: {e.strerror}") from None
+        if b"#" not in head[:16]:
+            raise EmuError(NO_START, f"--desk {r['desk']}: not a DESKTOP.INF (it starts with no # line)")
     rom, version, crc = find_rom(r["tos"], atari_home())
     r.update(rom=os.path.abspath(rom), tos=version, rom_crc=crc)
     r["acc"] = find_acc(r["tools"]) if r["boot"] == "hd" else None
@@ -1113,7 +1129,8 @@ class Serve:
 
     def public_options(self):
         o = self.o
-        return {**({"midi": o["midi"], "midi_sync": o["midi_sync"]} if o.get("midi") else {}),"tos": o["tos"], "rom": o["rom"], "monitor": o["monitor"], "mem": o["mem"], "boot": o["boot"],
+        return {**({"midi": o["midi"], "midi_sync": o["midi_sync"]} if o.get("midi") else {}),
+                **({"desk": o["desk"]} if o.get("desk") else {}),"tos": o["tos"], "rom": o["rom"], "monitor": o["monitor"], "mem": o["mem"], "boot": o["boot"],
                 "a": o["a"], "b": o["b"], "copy": o["copy"], "fps": o["fps"], "cols": self.cols, "rows": self.rows,
                 "style": self.style, "run": self.run, "frames": self.frames, "tools": os.path.dirname(o["acc"]) if o["acc"] else None}
 

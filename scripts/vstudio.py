@@ -26,13 +26,18 @@ release where the mod's other verbs find it, and starts or stops the desktop ben
                                in the mod's emulated ST (hd boot, VSTUDIO.ST in A:, medium resolution): wait for the
                                desktop and REMOTE.ACC, double-click VSTUDIO.PRG in the disk's A: window, then wait
                                (default 120 s in all) for VS Studio's first MIDI bytes at the model
+  vstudio.py transport zero|rew|fwd|play|stop|record|out [--timeout S]
+                               in the same emulated ST with VS Studio running: click that button of VS Studio's
+                               transport row (record also answers its "Record on armed VS tracks?" with Yes), then
+                               wait (default 8 s) until the VS-1680 model is in the mode it should be: zero Stopped at
+                               0 s, rew Rewind, fwd Forward, play Playing, stop Stopped, record Recording, out Playing
 
 Settings (the environment, else ~/.config/atari-1040st/settings.env): ATARI_VSTUDIO (the source folder, default
 ~/atari-st/vs1680), ATARI_HOME (the mod's data folder, default ~/atari-st).
 
 JSON lines on stdout: {"ev":"vstudio", ...} the build as data, {"ev":"vs_staged", ...},
 {"ev":"vs_emulator","state","run_dir","recorder","traffic"} (state "embedded" for --dir),
-{"ev":"vs_open","ok","x","y","rx","waited_s"} ("already": true when VS Studio was talking to the model and nothing was
+{"ev":"vs_transport","ok","what","want","mode","seconds","waited_s"}, {"ev":"vs_open","ok","x","y","rx","waited_s"} ("already": true when VS Studio was talking to the model and nothing was
 clicked),
 {"ev":"log","text"} for a person, {"ev":"error","error"}.
 Exit codes: 0 done, 2 nothing to do it with (no folder, no build), 3 the step failed, 4 bad arguments.
@@ -46,8 +51,10 @@ and its state is what the virtual recorder writes to its run folder, not what th
 icon from the disk's DESKTOP.INF window and its root listing, with GEM's medium-resolution icon spacing measured on
 TOS 1.00 under Hatari (72 pixels a slot). With serve's hd boot TOS 1.00 takes A:'s DESKTOP.INF (window and medium
 resolution), not C:'s, seen on 2026-12-06 next to Hatari's log line "Please use at least TOS v1.04 for the HD directory
-emulation"; TOS 1.04 takes C:'s (low resolution, no A: window), so `open` refuses there before any click. Only the
-window's first row is placed, and a missed click shows only as no MIDI after it.
+emulation"; TOS 1.04 takes C:'s, so `vs boot` gives serve the disk's own with --desk (seen to open VS Studio on 1.04
+the same day); without it `open` refuses before any click. Only the window's first row is placed, and a missed click
+shows only as no MIDI after it. `transport` clicks the row VS Studio draws (studio_ui.c: button i at x 1+56i, 54 wide,
+y 12 to 22; Yes at x 525 to 578, y 187 and below); it reads the model, not the real VS-1680.
 """
 import contextlib
 import hashlib
@@ -523,6 +530,75 @@ def verb_open(rest):
     return FAILED
 
 
+# VS Studio's transport row (studio_ui.c, in the source folder): button i at x 1 + 56 i, 54 wide, y 12 to 22
+TRANSPORT = ("zero", "rew", "fwd", "play", "stop", "record", "out")
+TRANSPORT_WANT = {"zero": "Stopped", "rew": "Rewind", "fwd": "Forward", "play": "Playing", "stop": "Stopped",
+                  "record": "Recording", "out": "Playing"}
+TRANSPORT_Y = 17
+CONFIRM_YES = (551, 193)        # the notice line's Yes: x 525 to 578, y 187 and below
+ZERO_S = 0.5                    # how close to 0 s the model must be after zero
+
+
+def transport_spot(what):
+    return 28 + 56 * TRANSPORT.index(what), TRANSPORT_Y
+
+
+def verb_transport(rest):
+    usage = "vstudio.py transport zero|rew|fwd|play|stop|record|out [--timeout 1..60]"
+    if not rest or rest[0] not in TRANSPORT or len(rest) not in (1, 3):
+        emit("error", error=usage)
+        return BAD_ARGS
+    what, wait = rest[0], 8.0
+    if len(rest) == 3:
+        if rest[1] != "--timeout" or not rest[2].isdigit() or not 1 <= int(rest[2]) <= 60:
+            emit("error", error=usage)
+            return BAD_ARGS
+        wait = float(rest[2])
+    code, st = emu_verb("status")
+    if not st.get("running"):
+        emit("error", error="no emulated ST is running: /atari vs boot starts one with VS Studio open")
+        return NOTHING
+    folder = (st.get("midi") or {}).get("dir")
+    if not folder:
+        emit("error", error="this emulated ST has no VS-1680 model on its MIDI ports, so nothing would answer VS Studio: /atari vs boot")
+        return NOTHING
+    if st.get("boot") != "hd":
+        emit("error", error="this emulated ST booted from its floppy, so it has no mouse to press VS Studio's buttons with")
+        return NOTHING
+    before = recorder(folder)
+    if not before or int(before.get("rx_bytes") or 0) == 0:
+        emit("error", error="VS Studio has sent the VS-1680 model nothing yet, so it is not running: /atari vs open opens it")
+        return NOTHING
+    start = time.monotonic()
+    x, y = transport_spot(what)
+    clicks = [(x, y)] + ([CONFIRM_YES] if what == "record" else [])
+    for i, (cx, cy) in enumerate(clicks):
+        if i:
+            time.sleep(0.5)          # VS Studio draws its question before the Yes is there to press
+        code, ev = emu_verb("click", cx, cy)
+        if code != 0 or not ev.get("ok"):
+            emit("error", error=f"the click at ({cx}, {cy}) was refused: {ev.get('error') or f'exit {code}'}")
+            return FAILED
+    want = TRANSPORT_WANT[what]
+    until = time.monotonic() + wait
+    rec = before
+    while True:
+        rec = recorder(folder) or rec
+        mode, secs = rec.get("mode"), float(rec.get("seconds") or 0)
+        if mode == want and (what != "zero" or secs <= ZERO_S):
+            break
+        if time.monotonic() >= until:
+            emit("vs_transport", ok=False, what=what, want=want, mode=mode, seconds=round(secs, 2), waited_s=round(time.monotonic() - start, 1))
+            emit("error", error=f"{what}: the VS-1680 model is {mode} at {secs:.1f} s after {wait:.0f} s, not {want}"
+                                + (" at 0 s" if what == "zero" else "") + ": VS Studio may be asking a question or on a page that "
+                                "swallows the click (the Emulator view shows it)")
+            return FAILED
+        time.sleep(0.2)
+    emit("vs_transport", ok=True, what=what, want=want, mode=mode, seconds=round(secs, 2), waited_s=round(time.monotonic() - start, 1))
+    log(f"{what}: the VS-1680 model is {mode} at {secs:.1f} s")
+    return OK
+
+
 def verb_emulator(rest):
     what = rest[0] if rest else "status"
     folder = source_dir()
@@ -681,7 +757,9 @@ def main(argv):
         return verb_peer(rest)
     if verb == "open":
         return verb_open(rest)
-    emit("error", error="vstudio.py: status | build | stage | emulator start [--sync Clock|MTC] | emulator stop | emulator status [--dir DIR] | peer --dir DIR | open")
+    if verb == "transport":
+        return verb_transport(rest)
+    emit("error", error="vstudio.py: status | build | stage | emulator start [--sync Clock|MTC] | emulator stop | emulator status [--dir DIR] | peer --dir DIR | open | transport WHAT")
     return BAD_ARGS
 
 
