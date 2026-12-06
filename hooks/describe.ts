@@ -88,7 +88,11 @@ function emuLine(ev: Ev): string[] {
     case 'starting': return [`emulator starting: TOS ${s(ev.tos, '?')}, ${s(ev.monitor, 'color')} monitor, ${s(ev.mem, '?')} MB, ${s(ev.boot, 'hd')} boot`]
     case 'running': {
       const cart = asCart(ev.cart)
-      return [`emulator running: ${emuWhat(ev)}${ev.run ? `; run folder ${s(ev.run)}` : ''}${keptWords(ev)}`, ...(cart ? [cartLine(cart), notEmulatedLine(cart)] : [])]
+      const midi = o(ev.midi)
+      const peer = optStr(midi.dir)
+        ? [`MIDI: a VS-1680 model with no window (${s(midi.sync, 'Clock')} sync, device ID ${s(midi.device, '17')}) on the ST's MIDI ports; it writes ${s(midi.dir)}/state.json`]
+        : []
+      return [`emulator running: ${emuWhat(ev)}${ev.run ? `; run folder ${s(ev.run)}` : ''}${keptWords(ev)}`, ...(cart ? [cartLine(cart), notEmulatedLine(cart)] : []), ...peer]
     }
     case 'status': return [`emulator: ${typeof ev.fps === 'number' ? `${ev.fps} pictures a second` : 'status'}${typeof ev.speed === 'number' ? `, speed ${ev.speed}` : ''}${ev.accessory ? `, accessory ${s(ev.accessory)}` : ''}`]
     // code is Hatari's own exit status (negative: the signal that ended it), not serve's exit

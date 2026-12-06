@@ -379,6 +379,8 @@ export type StartInput = {
   image?: string; imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
   /** the emulated cartridge (devops, the one serve has), how late it answers, and the one command it never answers */
   cart?: string; latency?: number; mute?: number
+  /** the VS-1680 model on the ST's MIDI ports (serve --midi vs1680) and what it sends while its transport runs */
+  vs1680?: boolean; sync?: string
 }
 
 /** serve's own bounds for --cart-latency (CART_LATENCY_MAX_MS in scripts/emu.py) */
@@ -406,6 +408,10 @@ export function startArgs(i: StartInput, grid: Grid): string[] | string {
   }
   if (i.mute !== undefined && !(Number.isInteger(i.mute) && i.mute >= 1)) return '/atari emu start: --cart-mute counts commands from 1 (that command gets no answer)'
   if (cart && i.mem !== undefined && i.mem !== 1) return '/atari emu start: --cart runs with 1 MB only (the cartridge code\'s breakpoint sites are known for a 1 MB ST); leave --mem out'
+  const said = word(i.sync)
+  if (said !== undefined && !i.vs1680) return '/atari emu start: --sync sets what the VS-1680 model sends: give --vs1680 with it'
+  const sync = said === undefined ? undefined : ({ clock: 'Clock', mtc: 'MTC' } as Record<string, string>)[said.toLowerCase()]
+  if (said !== undefined && !sync) return '/atari emu start: --sync is Clock or MTC'
   const a = word(i.image), b = word(i.imageb), tos = word(i.tos)
   // with --cart serve boots from A: (a blank disk when none is given); --boot hd is never passed
   return [
@@ -415,6 +421,7 @@ export function startArgs(i: StartInput, grid: Grid): string[] | string {
     ...(i.copy ? ['--copy'] : []), ...(i.fps !== undefined ? ['--fps', String(i.fps)] : []),
     ...(cart ? ['--cart', cart] : []), ...(i.latency !== undefined ? ['--cart-latency', String(i.latency)] : []),
     ...(i.mute !== undefined ? ['--cart-mute', String(i.mute)] : []),
+    ...(i.vs1680 ? ['--midi', 'vs1680', ...(sync ? ['--midi-sync', sync] : [])] : []),
     '--cols', String(grid.cols), '--rows', String(grid.rows), '--style', grid.style,
   ]
 }

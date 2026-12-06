@@ -22,6 +22,40 @@ sys.path.insert(0, HERE)
 import vstudio  # noqa: E402
 
 HAVE_MTOOLS = bool(shutil.which("mformat") and shutil.which("mcopy") and shutil.which("mmd"))
+# the real VS-1680 model, read where it is (never written): the peer is also run against it when this host has it
+REAL_VS = os.environ.get("ATARI_VSTUDIO_REAL", os.path.expanduser("~/atari-st/vs1680"))
+HAVE_REAL_MODEL = os.path.isfile(os.path.join(REAL_VS, "virtual_vs_midi.py"))
+
+# a stand-in for virtual_vs_midi: the interface the peer uses, answering every chunk with its bytes reversed
+STAND_IN_MODEL = """
+LEVEL, PAN, STATUS, TAKE, METER_TX = 0, 16, 32, 48, 64
+STATUS_NAMES = ["Play", "Rec", "Mute"]
+
+
+class Recorder:
+    def __init__(self, send, device, sync, meter_wav=None):
+        self.send, self.device, self.sync = send, device - 1, sync
+        self.mode, self.clock_count, self.mtc_count = "Stopped", 0, 0
+        self.counts = {"RX": 0, "TX": 0}
+        self.params = [100] * 16 + [64] * 16 + [0] * 16 + [0] * 16 + [0]
+        self.locators = [None] * 8
+        self.track_meters = [0] * 16
+        self.log = []
+
+    def position(self):
+        return 1.5
+
+    def feed(self, chunk):
+        self.counts["RX"] += len(chunk)
+        self.log.append((len(self.log) + 1, "RX", "chunk", bytes(chunk)))
+        out = bytes(reversed(chunk))
+        self.counts["TX"] += len(out)
+        self.log.append((len(self.log) + 1, "TX", "echo", out))
+        self.send(out)
+
+    def tick(self):
+        pass
+"""
 
 
 def run_main(*args):
@@ -390,6 +424,193 @@ class Emulator(Folder):
     def test_an_answer_that_is_not_a_unit_state_is_unknown(self):
         self.systemd.states = ["Failed to connect to bus: No medium found"]
         self.assertEqual(vstudio.bench_state(), "unknown")
+
+
+class Peer(Folder):
+    """the windowless model emu.py serve runs on its MIDI fifos: started as serve starts it, fed through the fifo
+    the ST writes, read back from the one the ST reads"""
+
+    def start(self, folder, *extra):
+        self.run = os.path.join(self.tmp, "run")
+        os.makedirs(self.run, mode=0o700)
+        for name in ("from-st", "to-st"):
+            os.mkfifo(os.path.join(self.run, name), 0o600)
+        env = dict(os.environ, ATARI_VSTUDIO=folder)
+        p = subprocess.Popen([sys.executable, "-I", os.path.join(HERE, "vstudio.py"), "peer", "--dir", self.run, *extra],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+
+        def end():
+            if p.poll() is None:
+                p.terminate()
+            p.communicate(timeout=10)
+        self.addCleanup(end)
+        ready = json.loads(p.stdout.readline())
+        return p, ready
+
+    def exchange(self, data, want, wait=10.0):
+        """write DATA where the ST's MIDI out goes, then read the model's answer until WANT bytes came"""
+        w = os.open(os.path.join(self.run, "from-st"), os.O_WRONLY | os.O_NONBLOCK)
+        r = os.open(os.path.join(self.run, "to-st"), os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, r)
+        os.write(w, data)
+        os.close(w)
+        got, until = b"", time.monotonic() + wait
+        while len(got) < want and time.monotonic() < until:
+            with contextlib.suppress(BlockingIOError):
+                got += os.read(r, 4096)
+        return got
+
+    def state(self, until_rx, wait=10.0):
+        end = time.monotonic() + wait
+        while time.monotonic() < end:
+            rec = vstudio.recorder(self.run)
+            if rec and rec["rx_bytes"] >= until_rx:
+                return rec
+        return vstudio.recorder(self.run)
+
+    def test_the_model_answers_on_the_st_s_input_and_writes_its_state_and_traffic(self):
+        self.write("virtual_vs_midi.py", STAND_IN_MODEL.encode())
+        p, ready = self.start(self.src, "--sync", "MTC", "--device", "5")
+        self.assertEqual((ready["ev"], ready["state"], ready["sync"], ready["device"]), ("vs_peer", "ready", "MTC", 5))
+        self.assertEqual(ready["model"], os.path.join(self.src, "virtual_vs_midi.py"))
+        self.assertEqual(self.exchange(b"\xf0\x01\x02\xf7", 4), b"\xf7\x02\x01\xf0")
+        rec = self.state(4)
+        self.assertEqual((rec["mode"], rec["device"], rec["sync"], rec["rx_bytes"], rec["tx_bytes"], rec["peer"]), ("Stopped", 5, "MTC", 4, 4, "embedded"))
+        self.assertEqual(len(rec["tracks"]), 16)
+        self.assertEqual(rec["tracks"][0], {"level": 100, "pan": 64, "status": "Play", "take": 1, "meter": 0})
+        p.terminate()
+        _out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(b"VS-1680 model ended", err)
+        self.assertEqual([(x["direction"], x["hex"]) for x in vstudio.traffic(self.run)], [("RX", "f0 01 02 f7"), ("TX", "f7 02 01 f0")])
+        self.assertFalse(os.path.exists(os.path.join(self.src, "__pycache__")))      # nothing written in VS Studio's folder
+
+    @unittest.skipUnless(HAVE_REAL_MODEL, f"no VS-1680 model at {REAL_VS}")
+    def test_the_real_model_answers_vs_studio_s_parameter_read(self):
+        p, ready = self.start(REAL_VS)
+        self.assertEqual((ready["state"], ready["sync"], ready["device"]), ("ready", "Clock", 17))
+        # the read VS Studio sent on 2026-12-06 under Hatari (RQ1, device 17, 10 levels at 02 06 30) and the model's reply
+        read = bytes.fromhex("f0 41 10 00 0e 11 02 06 30 00 00 0a 3e f7")
+        got = self.exchange(read, 21)
+        self.assertEqual(got.hex(" "), "f0 41 10 00 0e 12 02 06 30 64 64 64 64 64 64 64 64 64 64 60 f7")
+        self.assertEqual(self.state(14)["rx_bytes"], 14)
+
+    def test_a_missing_fifo_or_model_starts_nothing(self):
+        run = os.path.join(self.tmp, "nofifo")
+        os.makedirs(run)
+        code, events = run_main("peer", "--dir", run)
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertIn("is not a fifo", events[-1]["error"])
+        for name in ("from-st", "to-st"):
+            os.mkfifo(os.path.join(run, name), 0o600)
+        code, events = run_main("peer", "--dir", run)
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertIn("no virtual_vs_midi.py in", events[-1]["error"])
+
+    def test_wrong_words_are_exit_4(self):
+        for args in ([], ["--dir"], ["--dir", "/x", "--sync", "SMPTE"], ["--dir", "/x", "--device", "33"], ["--dir", "/x", "--speed", "2"]):
+            code, events = run_main("peer", *args)
+            self.assertEqual(code, vstudio.BAD_ARGS, args)
+
+
+DESK_INF = (b"#a000000\r\n#E 1B 02 \r\n#W 00 00 08 02 46 13 08 A:\\*.*@\r\n#W 00 00 0D 08 2A 0B 00 @\r\n"
+            b"#M 00 00 00 FF A FLOPPY DISK@ @\r\n")
+
+
+@unittest.skipUnless(HAVE_MTOOLS, "mtools missing")
+class Open(Folder):
+    """vstudio.py open with emu.py's short verbs stood in: where it double-clicks, and when it does not"""
+
+    def disk(self, inf=DESK_INF):
+        """VSTUDIO.ST's root as built on 2026-12-06: one folder and six files"""
+        path = os.path.join(self.tmp, "VSTUDIO.ST")
+        subprocess.run(["mformat", "-C", "-f", "720", "-i", path, "::"], check=True, capture_output=True)
+        subprocess.run(["mmd", "-i", path, "::MT_PRO"], check=True, capture_output=True)
+        for name in ("VSREMOTE.TOS", "START.TXT", "DESKTOP.INF", "VSTUDIO.PRG", "VSTUDIO.RSC", "STUDIO.TXT"):
+            src = self.write(name, inf if name == "DESKTOP.INF" else b"x", folder=os.path.join(self.tmp, "files"))
+            subprocess.run(["mcopy", "-i", path, src, "::"], check=True, capture_output=True)
+        return path
+
+    def test_the_icon_is_placed_from_the_window_and_the_listing(self):
+        # folders first, then files by name: VSTUDIO.PRG is the sixth icon, 39 + 72 * 5 right of the window at x 64
+        self.assertEqual(vstudio.prg_icon(self.disk()), ((463, 58), None))
+
+    def test_an_icon_past_the_first_row_or_no_window_is_not_guessed(self):
+        narrow = DESK_INF.replace(b"08 02 46 13 08 A:", b"08 02 14 13 08 A:")
+        spot, why = vstudio.prg_icon(self.disk(narrow))
+        self.assertIsNone(spot)
+        self.assertIn("past its first row of 1", why)
+        spot, why = vstudio.prg_icon(self.disk(DESK_INF.replace(b"A:\\*.*@", b"@")))
+        self.assertIsNone(spot)
+        self.assertIn("opens no A: window", why)
+
+    def emu(self, status, on_dclick=None):
+        calls = []
+
+        def verb(*args, timeout=30):
+            calls.append([str(a) for a in args])
+            if args[0] == "status":
+                return 0, dict(status)
+            if args[0] == "dclick":
+                if on_dclick:
+                    on_dclick()
+                return 0, {"ok": True}
+            return 4, {}
+        real = vstudio.emu_verb
+        vstudio.emu_verb = verb
+        old = vstudio.OPEN_SETTLE_S
+        vstudio.OPEN_SETTLE_S = 0
+        self.addCleanup(lambda: (setattr(vstudio, "emu_verb", real), setattr(vstudio, "OPEN_SETTLE_S", old)))
+        return calls
+
+    def model(self, rx):
+        folder = os.path.join(self.tmp, "vs1680")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, "state.json"), "w") as f:
+            json.dump({"mode": "Stopped", "seconds": 0, "device": 17, "rx_bytes": rx, "tx_bytes": 0, "sync": "Clock", "tracks": [{}] * 16}, f)
+        return folder
+
+    def test_it_double_clicks_the_icon_and_waits_for_vs_studio_s_first_bytes(self):
+        folder = self.model(0)
+        calls = self.emu({"running": True, "boot": "hd", "accessory": "answering", "rez": 1, "a_mounted": self.disk(), "midi": {"dir": folder}},
+                         on_dclick=lambda: self.model(98))
+        code, events = run_main("open")
+        self.assertEqual(code, vstudio.OK)
+        self.assertIn(["dclick", "463", "58"], calls)
+        opened = [e for e in events if e["ev"] == "vs_open"][0]
+        self.assertEqual((opened["ok"], opened["x"], opened["y"], opened["rx"]), (True, 463, 58, 98))
+        self.assertEqual([e["state"] for e in events if e["ev"] == "vs_emulator"], ["embedded"])
+
+    def test_vs_studio_already_talking_is_not_clicked_again(self):
+        calls = self.emu({"running": True, "boot": "hd", "accessory": "answering", "rez": 1, "a_mounted": self.disk(), "midi": {"dir": self.model(500)}})
+        code, events = run_main("open")
+        self.assertEqual(code, vstudio.OK)
+        self.assertFalse([c for c in calls if c[0] == "dclick"])
+        self.assertTrue([e for e in events if e["ev"] == "vs_open"][0]["already"])
+
+    def test_what_it_refuses_before_any_click(self):
+        disk = self.disk()
+        for status, words in (({"running": False}, "no emulated ST is running"),
+                              ({"running": True, "boot": "floppy"}, "booted from its floppy"),
+                              ({"running": True, "boot": "hd", "accessory": "answering", "rez": 0, "a_mounted": disk}, "low resolution"),
+                              ({"running": True, "boot": "hd", "accessory": "answering", "rez": 1}, "drive A: of the emulated ST is empty")):
+            calls = self.emu(status)
+            code, events = run_main("open")
+            self.assertEqual(code, vstudio.NOTHING, words)
+            self.assertIn(words, events[-1]["error"])
+            self.assertFalse([c for c in calls if c[0] == "dclick"], words)
+
+    def test_no_answer_after_the_click_is_exit_3(self):
+        folder = self.model(0)
+        self.emu({"running": True, "boot": "hd", "accessory": "answering", "rez": 1, "a_mounted": self.disk(), "midi": {"dir": folder}})
+        code, events = run_main("open", "--timeout", "10")
+        self.assertEqual(code, vstudio.FAILED)
+        self.assertFalse([e for e in events if e["ev"] == "vs_open"][0]["ok"])
+        self.assertIn("sent the VS-1680 model nothing", events[-1]["error"])
+
+    def test_wrong_words_are_exit_4(self):
+        for args in (["--timeout"], ["--timeout", "5"], ["--timeout", "x"], ["--wait", "10"]):
+            self.assertEqual(run_main("open", *args)[0], vstudio.BAD_ARGS, args)
 
 
 if __name__ == "__main__":

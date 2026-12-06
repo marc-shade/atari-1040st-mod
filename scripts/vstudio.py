@@ -12,12 +12,28 @@ release where the mod's other verbs find it, and starts or stops the desktop ben
                                the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two
                                windows on this host's desktop (a user unit); status also gives what the virtual
                                recorder last wrote of itself (transport, 16 tracks) and its last MIDI packets
+  vstudio.py emulator status --dir DIR
+                               the same report of a VS-1680 model wired to the mod's emulated ST (emu.py serve
+                               --midi vs1680 runs it in DIR = <run>/vs1680), with no systemd unit asked
+  vstudio.py peer --dir DIR [--sync Clock|MTC] [--device 1..32]
+                               the VS-1680 model with no window, for emu.py serve --midi vs1680: the virtual recorder
+                               of the source folder (virtual_vs_midi.Recorder) reads the ST's MIDI out from the fifo
+                               DIR/from-st and answers on DIR/to-st, and writes DIR/state.json (like the desktop
+                               bench's) and DIR/traffic.jsonl. One line on stdout, {"ev":"vs_peer","state":"ready",...}
+                               once both fifos are open; then only its log (stderr). Ends on SIGTERM or when its
+                               parent ends.
+  vstudio.py open [--timeout S]
+                               in the mod's emulated ST (hd boot, VSTUDIO.ST in A:, medium resolution): wait for the
+                               desktop and REMOTE.ACC, double-click VSTUDIO.PRG in the disk's A: window, then wait
+                               (default 120 s in all) for VS Studio's first MIDI bytes at the model
 
 Settings (the environment, else ~/.config/atari-1040st/settings.env): ATARI_VSTUDIO (the source folder, default
 ~/atari-st/vs1680), ATARI_HOME (the mod's data folder, default ~/atari-st).
 
 JSON lines on stdout: {"ev":"vstudio", ...} the build as data, {"ev":"vs_staged", ...},
-{"ev":"vs_emulator","state","run_dir","recorder","traffic"},
+{"ev":"vs_emulator","state","run_dir","recorder","traffic"} (state "embedded" for --dir),
+{"ev":"vs_open","ok","x","y","rx","waited_s"} ("already": true when VS Studio was talking to the model and nothing was
+clicked),
 {"ev":"log","text"} for a person, {"ev":"error","error"}.
 Exit codes: 0 done, 2 nothing to do it with (no folder, no build), 3 the step failed, 4 bad arguments.
 
@@ -26,6 +42,11 @@ Hatari suites (test_studio_hatari.py, test_virtual_vs.py), so a build that links
 source newer than the program is found by file times only. The VS-1680 emulator needs a desktop session; starting
 it is asked of the user's systemd (directly, else over an ssh loopback), its windows are not looked at from here,
 and its state is what the virtual recorder writes to its run folder, not what the real VS-1680 would do.
+`peer` imports that model from the source folder as it is and runs it with no meter WAV. `open` finds VSTUDIO.PRG's
+icon from the disk's DESKTOP.INF window and its root listing, with GEM's medium-resolution icon spacing measured on
+TOS 1.00 under Hatari (72 pixels a slot). That the desktop takes A:'s DESKTOP.INF (window and medium resolution)
+with serve's hd boot, whose C: holds its own DESKTOP.INF with no window, was seen on 2026-12-06, not explained; only
+the window's first row is placed, TOS 1.04 was not measured, and a missed click shows only as no MIDI after it.
 """
 import contextlib
 import hashlib
@@ -33,6 +54,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -232,11 +254,277 @@ def emulator_report():
     return st
 
 
+def say_recorder(rec, packets, folder):
+    tracks = rec["tracks"]
+    log(f"  recorder: {rec.get('mode', '?')} at {float(rec.get('seconds') or 0):.1f} s, device ID {rec.get('device', '?')}, {rec.get('sync', '?')} sync, "
+        f"{rec.get('rx_bytes', 0)} bytes from the Atari, {rec.get('tx_bytes', 0)} to it")
+    for start in (0, 8):
+        row = tracks[start:start + 8]
+        if row:
+            log(f"  tracks {start + 1:>2}-{start + len(row):<2} level " + " ".join(f"{int(t.get('level', 0)):>3}" for t in row)
+                + "   " + " ".join(str(t.get("status", "?"))[:4].ljust(4) for t in row))
+    for row in packets[-5:]:
+        log(f"  {row['direction']:<2} {row['message']}  [{row['hex']}]")
+    log(f"  run folder {folder}")
+
+
+def embedded_report(folder):
+    """the model emu.py serve --midi vs1680 runs, read from its folder"""
+    rec = recorder(folder)
+    packets = traffic(folder) if rec else []
+    emit("vs_emulator", state="embedded", unit=None, run_dir=folder, recorder=rec, traffic=packets)
+    log("VS-1680 model wired to the mod's emulated ST" + ("" if rec else f": nothing written yet in {folder}"))
+    if rec:
+        say_recorder(rec, packets, folder)
+
+
+# ---------------------------------------------------------------- the model with no window, on the emulator's MIDI
+
+PEER_STATE_EVERY_S = 0.1
+
+
+def verb_peer(rest):
+    o, i = {"sync": "Clock", "device": 17}, 0
+    while i < len(rest):
+        k = rest[i]
+        v = rest[i + 1] if i + 1 < len(rest) else None
+        if k not in ("--dir", "--sync", "--device") or v is None:
+            emit("error", error="vstudio.py peer --dir DIR [--sync Clock|MTC] [--device 1..32]")
+            return BAD_ARGS
+        o[k[2:]] = v
+        i += 2
+    if "dir" not in o or o["sync"] not in ("Clock", "MTC") or not str(o["device"]).isdigit() or not 1 <= int(o["device"]) <= 32:
+        emit("error", error="vstudio.py peer --dir DIR [--sync Clock|MTC] [--device 1..32]")
+        return BAD_ARGS
+    folder, run = source_dir(), o["dir"]
+    from_st, to_st = os.path.join(run, "from-st"), os.path.join(run, "to-st")
+    for path in (from_st, to_st):
+        if not os.path.exists(path) or not stat_is_fifo(path):
+            emit("error", error=f"{path} is not a fifo (emu.py serve --midi vs1680 makes both)")
+            return NOTHING
+    if not os.path.isfile(os.path.join(folder, "virtual_vs_midi.py")):
+        emit("error", error=f"no virtual_vs_midi.py in {folder} (the VS-1680 model of VS Studio's folder, ATARI_VSTUDIO)")
+        return NOTHING
+    sys.path.insert(0, folder)
+    # the folder is VS Studio's own: nothing is written into it
+    sys.dont_write_bytecode = True
+    try:
+        from virtual_vs_midi import Recorder, STATUS, STATUS_NAMES, TAKE, LEVEL, PAN, METER_TX
+    except Exception as e:                      # its own code: whatever it raises is the reason it cannot run
+        emit("error", error=f"the model in {folder} did not load: {type(e).__name__}: {e}")
+        return FAILED
+    rx = os.open(from_st, os.O_RDONLY | os.O_NONBLOCK)
+    tx = os.open(to_st, os.O_RDWR | os.O_NONBLOCK)
+    pending = bytearray()
+    model = Recorder(pending.extend, int(o["device"]), o["sync"])
+    ending = []
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, lambda s_, _f: ending.append(s_))
+    parent = os.getppid()
+    emit("vs_peer", state="ready", dir=run, pid=os.getpid(), sync=o["sync"], device=int(o["device"]),
+         model=os.path.join(folder, "virtual_vs_midi.py"))
+    # the reader of stdout stops reading after that line: what follows is the log
+    sys.stdout.flush()
+    sys.stdout = sys.stderr
+    print(f"VS-1680 model up: device {o['device']}, {o['sync']} sync, fifos in {run}", file=sys.stderr, flush=True)
+    logged = 0
+    last_state = None
+    last_write = 0.0
+
+    def persist(f):
+        nonlocal logged
+        for index, direction, desc, payload in model.log:
+            if index > logged:
+                f.write(json.dumps({"seq": index, "direction": direction, "message": desc, "hex": payload.hex(" "),
+                                    "time": time.time()}) + "\n")
+                logged = index
+
+    def write_state():
+        nonlocal last_state
+        data = {"mode": model.mode, "seconds": model.position(), "device": model.device + 1, "rx_bytes": model.counts["RX"],
+                "tx_bytes": model.counts["TX"], "sync": model.sync, "clock_pulses": model.clock_count, "mtc_pieces": model.mtc_count,
+                "meters_enabled": bool(model.params[METER_TX]), "locators": list(model.locators), "peer": "embedded",
+                "tracks": [{"level": model.params[LEVEL + i], "pan": model.params[PAN + i], "status": STATUS_NAMES[model.params[STATUS + i]],
+                            "take": model.params[TAKE + i] + 1, "meter": model.track_meters[i]} for i in range(16)]}
+        if data == last_state:
+            return
+        last_state = data
+        tmp = os.path.join(run, "state.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(data) + "\n")
+        os.replace(tmp, os.path.join(run, "state.json"))
+
+    code = OK
+    with open(os.path.join(run, "traffic.jsonl"), "a", buffering=1, encoding="utf-8") as f:
+        try:
+            write_state()
+            while not ending and os.getppid() == parent:
+                try:
+                    data = os.read(rx, 8192)
+                except BlockingIOError:
+                    data = b""
+                # in pieces, as the desktop bench does, so no packet leaves the model's bounded log before it is kept
+                for i in range(0, len(data), 64):
+                    model.feed(data[i:i + 64])
+                    persist(f)
+                model.tick()
+                persist(f)
+                if pending:
+                    try:
+                        del pending[:os.write(tx, pending)]
+                    except BlockingIOError:
+                        if len(pending) > 65536:
+                            print("the ST stopped reading its MIDI input: 64 KB waiting", file=sys.stderr, flush=True)
+                            code = FAILED
+                            break
+                now = time.monotonic()
+                if now - last_write >= PEER_STATE_EVERY_S:
+                    write_state()
+                    last_write = now
+                time.sleep(0.005)
+        finally:
+            persist(f)
+            write_state()
+            os.close(rx)
+            os.close(tx)
+    print("VS-1680 model ended" + (" (its parent ended)" if os.getppid() != parent else ""), file=sys.stderr, flush=True)
+    return code
+
+
+def stat_is_fifo(path):
+    import stat as st_
+    return st_.S_ISFIFO(os.stat(path).st_mode)
+
+
+# ---------------------------------------------------------------- open VS Studio in the mod's emulated ST
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# GEM's desktop in medium resolution (640 x 200, 8 x 8 characters), measured on TOS 1.00 under Hatari 2026-12-06:
+# a window's first icon is centred 39 pixels right of its left edge and 42 below its top; icons sit 72 pixels apart
+ICON_DX, ICON_DY, ICON_SLOT, ICON_MARGIN = 39, 42, 72, 24
+OPEN_SETTLE_S = 4.0
+
+
+def prg_icon(image):
+    """-> ((x, y), None) where VSTUDIO.PRG's icon is in the A: window the disk's DESKTOP.INF opens, or (None, why)"""
+    try:
+        inf = subprocess.run(["mtype", "-i", image, "::DESKTOP.INF"], capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        listing = subprocess.run(["mdir", "-b", "-i", image, "::/"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f"mtools could not read {image}: {e}"
+    window = None
+    for line in inf.stdout.decode("latin-1").splitlines():
+        parts = line.split()
+        if parts[:1] == ["#W"] and len(parts) >= 9 and parts[8].upper().startswith("A:\\"):
+            window = [int(x, 16) for x in parts[3:7]]
+            break
+    if inf.returncode != 0 or window is None:
+        return None, f"the DESKTOP.INF on {image} opens no A: window"
+    names = [x[3:] for x in listing.stdout.splitlines() if x.startswith("::/")]
+    order = sorted(n_[:-1] for n_ in names if n_.endswith("/")) + sorted(n_ for n_ in names if not n_.endswith("/"))
+    if PRG not in order:
+        return None, f"no {PRG} in the root of {image}"
+    k = order.index(PRG)
+    col, row, width, _height = window
+    per_row = max(1, (width * 8 - ICON_MARGIN) // ICON_SLOT)
+    if k >= per_row:
+        return None, f"{PRG} is icon {k + 1} of the A: window, past its first row of {per_row}: double-click it in the Emulator view"
+    return (col * 8 + ICON_DX + ICON_SLOT * k, row * 8 + ICON_DY), None
+
+
+def emu_verb(*args, timeout=30):
+    """one emu.py short verb -> (exit code, its last event)"""
+    try:
+        r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "emu.py"), *map(str, args)], capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return FAILED, {"error": str(e)}
+    last = {}
+    for line in r.stdout.splitlines():
+        with contextlib.suppress(ValueError):
+            last = json.loads(line)
+    return r.returncode, last
+
+
+def verb_open(rest):
+    timeout = 120.0
+    if rest:
+        if len(rest) != 2 or rest[0] != "--timeout" or not rest[1].isdigit() or not 10 <= int(rest[1]) <= 600:
+            emit("error", error="vstudio.py open [--timeout 10..600]")
+            return BAD_ARGS
+        timeout = float(rest[1])
+    start = time.monotonic()
+    until = start + timeout
+    answered = None
+    while True:
+        code, st = emu_verb("status")
+        if not st.get("running"):
+            emit("error", error="no emulated ST is running: /atari vs boot starts one with VS Studio's disk")
+            return NOTHING
+        if st.get("boot") != "hd":
+            emit("error", error="this emulated ST booted from its floppy, so it has no mouse to open VS Studio with: "
+                                "double-click VSTUDIO.PRG in the Emulator view, or /atari vs boot")
+            return NOTHING
+        if st.get("accessory") == "answering" and answered is None:
+            answered = time.monotonic()
+        if answered is not None and time.monotonic() - answered >= OPEN_SETTLE_S:
+            break
+        if time.monotonic() > until:
+            emit("error", error=f"the emulated ST's desktop was not up in {timeout:.0f} s (REMOTE.ACC {st.get('accessory')})")
+            return FAILED
+        time.sleep(1.0)
+    folder = (st.get("midi") or {}).get("dir")
+    rec = recorder(folder) if folder else None
+    if rec and int(rec.get("rx_bytes") or 0) > 0:
+        # VS Studio already talks to the model: a double-click now would land in its own window
+        emit("vs_open", ok=True, x=None, y=None, rx=int(rec["rx_bytes"]), waited_s=round(time.monotonic() - start, 1), already=True)
+        log(f"VS Studio is already running: the VS-1680 model has had {rec['rx_bytes']} bytes from it; nothing was clicked")
+        embedded_report(folder)
+        return OK
+    if st.get("rez") != 1:
+        emit("error", error=f"the ST is in {'low' if st.get('rez') == 0 else 'high' if st.get('rez') == 2 else 'an unknown'} resolution; "
+                            "VS Studio needs medium (the disk's DESKTOP.INF sets it when the ST boots with it in A:)")
+        return NOTHING
+    image = st.get("a_mounted") or st.get("a")
+    if not image:
+        emit("error", error="drive A: of the emulated ST is empty: /atari vs boot puts VSTUDIO.ST there")
+        return NOTHING
+    spot, why = prg_icon(image)
+    if spot is None:
+        emit("error", error=why)
+        return NOTHING
+    x, y = spot
+    code, ev = emu_verb("dclick", x, y)
+    if code != 0 or not ev.get("ok"):
+        emit("error", error=f"the double-click on {PRG} at ({x}, {y}) was refused: {ev.get('error') or f'exit {code}'}")
+        return FAILED
+    log(f"double-clicked {PRG} at ({x}, {y}) in the A: window")
+    if not folder:
+        emit("vs_open", ok=True, x=x, y=y, rx=None, waited_s=round(time.monotonic() - start, 1))
+        log("this emulated ST has no MIDI peer, so nothing here can see VS Studio start: the Emulator view shows it")
+        return OK
+    while time.monotonic() < until:
+        rec = recorder(folder)
+        if rec and int(rec.get("rx_bytes") or 0) > 0:
+            emit("vs_open", ok=True, x=x, y=y, rx=int(rec["rx_bytes"]), waited_s=round(time.monotonic() - start, 1))
+            log(f"VS Studio is running: the VS-1680 model has had {rec['rx_bytes']} bytes from it")
+            embedded_report(folder)
+            return OK
+        time.sleep(1.0)
+    emit("vs_open", ok=False, x=x, y=y, rx=0, waited_s=round(time.monotonic() - start, 1))
+    emit("error", error=f"VS Studio sent the VS-1680 model nothing in {timeout:.0f} s after the double-click: the Emulator view "
+                        f"shows what the ST did (a second double-click there opens it if the first missed)")
+    return FAILED
+
+
 def verb_emulator(rest):
     what = rest[0] if rest else "status"
     folder = source_dir()
     if what == "status" and len(rest) <= 1:
         emulator_report()
+        return OK
+    if what == "status" and len(rest) == 3 and rest[1] == "--dir":
+        embedded_report(rest[2])
         return OK
     if what == "stop" and len(rest) == 1:
         code, text = user_systemd(["systemctl", "--user", "stop", UNIT + ".service"], timeout=40)
@@ -383,7 +671,11 @@ def main(argv):
         return verb_stage()
     if verb in ("emulator", "bench"):
         return verb_emulator(rest)
-    emit("error", error="vstudio.py: status | build | stage | emulator start [--sync Clock|MTC] | emulator stop | emulator status")
+    if verb == "peer":
+        return verb_peer(rest)
+    if verb == "open":
+        return verb_open(rest)
+    emit("error", error="vstudio.py: status | build | stage | emulator start [--sync Clock|MTC] | emulator stop | emulator status [--dir DIR] | peer --dir DIR | open")
     return BAD_ARGS
 
 

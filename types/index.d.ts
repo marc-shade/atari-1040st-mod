@@ -317,6 +317,8 @@ export type VsPacket = { seq: number; direction: string; message: string; hex: s
 /** The virtual VS-1680 of the running emulator, as it last wrote itself to its run folder; null with none running. */
 export type VsRecorder = {
   runDir: string
+  /** bench: the desktop VS-1680 emulator (a user unit); embedded: the model on the mod's emulated ST (emu start --vs1680) */
+  source?: 'bench' | 'embedded'
   mode: string
   seconds: number
   device: number

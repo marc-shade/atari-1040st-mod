@@ -226,7 +226,7 @@ its screen live. It needs no cartridge and runs beside any disk job; `--cart dev
 
 | `/atari emu` verb | What it does |
 | --- | --- |
-| `start [IMAGE\|usb] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. `start usb` reads the disk in the USB drive first (as `usb image`), then boots with that file in A: as a working copy; a read with unread sectors starts nothing. `--cart devops` adds the emulated cartridge (the tool: `cart: "devops"`, `latency`, `mute`). |
+| `start [IMAGE\|usb] [--b IMAGE] [--tos 1.00\|1.04\|ROM] [--mono] [--mem 1\|2\|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]] [--vs1680 [--sync Clock\|MTC]]` | Boot it. IMAGE goes in A: (a bare name is looked for in `floppies/` in the data folder). Defaults: TOS 1.00, colour, 1 MB, 10 pictures a second. `start usb` reads the disk in the USB drive first (as `usb image`), then boots with that file in A: as a working copy; a read with unread sectors starts nothing. `--cart devops` adds the emulated cartridge (the tool: `cart: "devops"`, `latency`, `mute`). `--vs1680` wires the ST's MIDI ports to the VS-1680 model of VS Studio's source folder, run with no window (`emu/run/vs1680/` in the data folder holds its state; the VS view follows it; the tool: `vs1680: true`, `sync`). |
 | `stop` | End Hatari and the worker holding it. |
 | `status` | What runs: TOS, monitor, memory, boot, disks, the accessory, pictures a second. |
 | `shot [--out PNG]` | A PNG of the screen at its own resolution; its pixels are click coordinates. |
@@ -402,7 +402,7 @@ The `atari` tool has the same verbs as `vs_*` actions.
 | `stage` | Copy `VSTUDIO.ST` to `floppies/` in the data folder and unpack its files to `vstudio/release/` there, so `emu start VSTUDIO.ST`, `usb write` and the card verbs find this build. Refused when the program on the image is not the program beside it. |
 | `install [--menu]` | Stage, then upload with every file read back: `/FLOPPIES/VSTUDIO.ST` for the Drives Emulator and the loose files to `/VSTUDIO` (D:\VSTUDIO on the ST). Needs a manage app on the cartridge. `--menu` also adds a "VS Studio" entry to the STUDIO menu when the list has none, and pushes the list. |
 | `emulator start [--sync Clock\|MTC]`, `emulator stop`, `emulator status` | The VS-1680 emulator: Hatari running VS Studio, wired by MIDI to a virtual VS-1680, as two windows on this host's desktop (the folder's `virtual_vs.py`, started as the user unit `atari-vs-virtual-bench`). `status` gives the virtual recorder's transport, its 16 tracks and its last MIDI packets. |
-| `boot [--tos 1.00\|1.04\|ROM]` | Stage, then boot the mod's own emulated ST (the Emulator view) from `VSTUDIO.ST`. It has no MIDI peer; the VS-1680 emulator has one. |
+| `boot [--tos 1.00\|1.04\|ROM] [--sync Clock\|MTC]` | Stage, boot the mod's own emulated ST (the Emulator view) with `VSTUDIO.ST` in A: and its MIDI wired to the VS-1680 model (no window), double-click `VSTUDIO.PRG`, and wait for VS Studio's first MIDI bytes. The VS view follows the model live. |
 | `guide` | What the VS-1680 must be set to, how the program was started on the real ST, where its manual is. |
 
 While the VS-1680 view is on screen and the emulator runs, the mod reads the virtual recorder's `state.json` from
@@ -454,8 +454,10 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   hand against the two cameras and the running VS-1680 emulator that day.
 - `vs install` has uploaded nothing to a real card, and the STUDIO menu entry it can add has not started VS
   Studio on the ST. `vs emulator start` and `stop` have not been run for real from the mod (an emulator was already
-  running; `start` reported that, `stop` was not sent). `vs build` ran on a copy of the source folder. `vs boot`
-  has not been run.
+  running; `start` reported that, `stop` was not sent). `vs build` ran on a copy of the source folder. `vs boot`'s
+  pieces (serve with `--midi vs1680`, `vstudio.py open`) were run against Hatari on 2026-12-06: VS Studio read the
+  model's levels and Play reached it. The double-click is placed for TOS 1.00 in medium resolution only (TOS 1.04 not
+  measured), and the VS view's 30-second full read of the embedded model is covered by no test.
 - Reading a camera through the screen watcher's or the terminal viewer's frame file was seen in `cam status` and
   `cam shot`; in the live feed it is covered by `scripts/test_cams.py` with a stand-in writer, not by those
   programs. The camera defaults (USB ports, zoom boxes) are one bench's.

@@ -92,6 +92,36 @@ const CAP = {
     "{\"dir\": \"/home/user/empty/vs1680\", \"found\": true, \"prg\": null, \"image\": null, \"stale\": [], \"missing_tools\": [], \"builder\": false, \"staged\": null, \"staged_same\": false, \"release\": null, \"release_files\": 0, \"emulator\": \"active\", \"manual\": null, \"results\": null, \"ev\": \"vstudio\", \"t\": 1796575109.687}",
     "{\"text\": \"VS Studio: /home/user/empty/vs1680 holds no build yet (VSTUDIO.PRG missing, VSTUDIO.ST missing): /atari vs build\", \"ev\": \"log\", \"t\": 1796575109.687}",
   ] },
+  // a real run on 2026-12-06: serve --midi vs1680 --midi-sync MTC with VSTUDIO.ST, then vstudio.py open and emulator status --dir
+  emu_running_vs: { argv: ["emu.py", "serve"], code: 0, lines: [
+    "{\"state\": \"starting\", \"midi\": \"vs1680\", \"midi_sync\": \"MTC\", \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/VSTUDIO.ST\", \"b\": null, \"copy\": false, \"fps\": 5, \"cols\": 80, \"rows\": 30, \"style\": \"quad\", \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"tools\": \"/home/user/atari-st/build/remote/tools\", \"ev\": \"emu\", \"t\": 1796580321.037}",
+    "{\"state\": \"running\", \"pid\": 10, \"tos\": \"1.00\", \"rom\": \"/home/user/atari-st/roms/tos100-own-1040st-20261025.img\", \"rom_crc\": \"d331af30\", \"monitor\": \"color\", \"mem\": 1, \"boot\": \"hd\", \"a\": \"/home/user/atari-st/floppies/VSTUDIO.ST\", \"b\": null, \"copy\": false, \"run\": \"/home/user/atari-st/emu/run\", \"frames\": \"/dev/shm/atari-emu-1000\", \"fps\": 5, \"a_mounted\": \"/home/user/atari-st/emu/run/a-ro.st\", \"b_mounted\": null, \"a_blank\": false, \"a_copy\": false, \"b_copy\": null, \"midi\": {\"peer\": \"vs1680\", \"dir\": \"/home/user/atari-st/emu/run/vs1680\", \"pid\": 9, \"sync\": \"MTC\", \"device\": 17, \"model\": \"/home/user/atari-st/vs1680/virtual_vs_midi.py\", \"alive\": true}, \"ev\": \"emu\", \"t\": 1796580321.258}",
+  ] },
+  vs_open: { argv: ["vstudio.py", "open"], code: 0, lines: [
+    "{\"text\": \"double-clicked VSTUDIO.PRG at (463, 58) in the A: window\", \"ev\": \"log\", \"t\": 1796580334.022}",
+    "{\"ok\": true, \"x\": 463, \"y\": 58, \"rx\": 14, \"waited_s\": 27.3, \"ev\": \"vs_open\", \"t\": 1796580349.026}",
+    "{\"text\": \"VS Studio is running: the VS-1680 model has had 14 bytes from it\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"state\": \"embedded\", \"unit\": null, \"run_dir\": \"/home/user/atari-st/emu/run/vs1680\", \"recorder\": {\"mode\": \"Stopped\", \"seconds\": 0, \"device\": 17, \"rx_bytes\": 14, \"tx_bytes\": 12, \"sync\": \"MTC\", \"clock_pulses\": 0, \"mtc_pieces\": 0, \"meters_enabled\": false, \"locators\": [null, null, null, null, null, null, null, null], \"peer\": \"embedded\", \"tracks\": [{\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}], \"written\": 1796580348.998}, \"traffic\": [{\"seq\": 1, \"direction\": \"RX\", \"message\": \"Read 1 at 00 06 55\", \"hex\": \"f0 41 10 00 0e 11 00 06 55 00 00 01 24 f7\", \"time\": 1796580348.9616525}, {\"seq\": 2, \"direction\": \"TX\", \"message\": \"Parameter reply\", \"hex\": \"f0 41 10 00 0e 12 00 06 55 00 25 f7\", \"time\": 1796580348.9617562}], \"ev\": \"vs_emulator\", \"t\": 1796580349.027}",
+    "{\"text\": \"VS-1680 model wired to the mod's emulated ST\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  recorder: Stopped at 0.0 s, device ID 17, MTC sync, 14 bytes from the Atari, 12 to it\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  tracks  1-8  level 100 100 100 100 100 100 100 100   Play Play Play Play Play Play Play Play\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  tracks  9-16 level 100 100 100 100 100 100 100 100   Play Play Play Play Play Play Play Play\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  RX Read 1 at 00 06 55  [f0 41 10 00 0e 11 00 06 55 00 00 01 24 f7]\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  TX Parameter reply  [f0 41 10 00 0e 12 00 06 55 00 25 f7]\", \"ev\": \"log\", \"t\": 1796580349.027}",
+    "{\"text\": \"  run folder /home/user/atari-st/emu/run/vs1680\", \"ev\": \"log\", \"t\": 1796580349.027}",
+  ] },
+  vs_status_dir: { argv: ["vstudio.py", "emulator", "status", "--dir", "/home/user/atari-st/emu/run/vs1680"], code: 0, lines: [
+    "{\"state\": \"embedded\", \"unit\": null, \"run_dir\": \"/home/user/atari-st/emu/run/vs1680\", \"recorder\": {\"mode\": \"Stopped\", \"seconds\": 0, \"device\": 17, \"rx_bytes\": 28, \"tx_bytes\": 39, \"sync\": \"MTC\", \"clock_pulses\": 0, \"mtc_pieces\": 0, \"meters_enabled\": false, \"locators\": [null, null, null, null, null, null, null, null], \"peer\": \"embedded\", \"tracks\": [{\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}, {\"level\": 100, \"pan\": 64, \"status\": \"Play\", \"take\": 1, \"meter\": 0}], \"written\": 1796580349.1}, \"traffic\": [{\"seq\": 1, \"direction\": \"RX\", \"message\": \"Read 1 at 00 06 55\", \"hex\": \"f0 41 10 00 0e 11 00 06 55 00 00 01 24 f7\", \"time\": 1796580348.9616525}, {\"seq\": 2, \"direction\": \"TX\", \"message\": \"Parameter reply\", \"hex\": \"f0 41 10 00 0e 12 00 06 55 00 25 f7\", \"time\": 1796580348.9617562}, {\"seq\": 3, \"direction\": \"RX\", \"message\": \"Read 16 at 02 00 00\", \"hex\": \"f0 41 10 00 0e 11 02 00 00 00 00 10 6e f7\", \"time\": 1796580349.0593102}, {\"seq\": 4, \"direction\": \"TX\", \"message\": \"Parameter reply\", \"hex\": \"f0 41 10 00 0e 12 02 00 00 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 6e f7\", \"time\": 1796580349.0593877}], \"ev\": \"vs_emulator\", \"t\": 1796580349.103}",
+    "{\"text\": \"VS-1680 model wired to the mod's emulated ST\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  recorder: Stopped at 0.0 s, device ID 17, MTC sync, 28 bytes from the Atari, 39 to it\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  tracks  1-8  level 100 100 100 100 100 100 100 100   Play Play Play Play Play Play Play Play\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  tracks  9-16 level 100 100 100 100 100 100 100 100   Play Play Play Play Play Play Play Play\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  RX Read 1 at 00 06 55  [f0 41 10 00 0e 11 00 06 55 00 00 01 24 f7]\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  TX Parameter reply  [f0 41 10 00 0e 12 00 06 55 00 25 f7]\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  RX Read 16 at 02 00 00  [f0 41 10 00 0e 11 02 00 00 00 00 10 6e f7]\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  TX Parameter reply  [f0 41 10 00 0e 12 02 00 00 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 01 6e f7]\", \"ev\": \"log\", \"t\": 1796580349.103}",
+    "{\"text\": \"  run folder /home/user/atari-st/emu/run/vs1680\", \"ev\": \"log\", \"t\": 1796580349.103}",
+  ] },
   emu_second: { argv: ["emu.py", "serve"], code: 2, lines: [
     "{\"error\": \"an emulator is already running (serve pid 10, run folder /home/user/atari-st/emu/run): stop it first (emu.py stop)\", \"ev\": \"error\", \"t\": 1795843189.641}",
   ] },
@@ -138,6 +168,8 @@ type Rig = {
   file?: (path: string) => string | undefined
   /** the lines and exit code of `vstudio.py build` */
   build?: { code: number; lines: string }
+  /** what serve prints before it waits (it then runs until stopped); the second-serve refusal when left out */
+  serve?: string
 }
 type Seen = {
   ran: string[][]; spawned: string[][]; sets: string[]; reads: string[]; views: string[]; log: { text: string; level: string }[]
@@ -182,7 +214,8 @@ function engine(on: On, rig: Rig = {}): Seen {
     if (at >= 0) {
       const args = argv.slice(at + 1)
       const own = rig.vs?.(args)
-      const k = args[0] === 'status' ? 'vs_status' : args[0] === 'stage' ? 'vs_stage' : args[1] === 'start' ? 'vs_emulator_start_running' : 'vs_emulator_status'
+      const k = args[0] === 'status' ? 'vs_status' : args[0] === 'stage' ? 'vs_stage' : args[0] === 'open' ? 'vs_open'
+        : args[1] === 'start' ? 'vs_emulator_start_running' : args[2] === '--dir' ? 'vs_status_dir' : 'vs_emulator_status'
       out = own ? own.lines : args[1] === 'stop' ? EMULATOR_STOPPED : text(k)
       code = own ? own.code : args[1] === 'stop' ? 0 : CAP[k].code
     } else if (argv.some(a => a.endsWith('/card.py')) && argv.includes('detect')) {
@@ -211,6 +244,10 @@ function engine(on: On, rig: Rig = {}): Seen {
       // card.py's own line for an upload (card.py: emit("transfer", direction="put", ...)); not captured
       yield { stream: 'stdout' as const, text: JSON.stringify({ ev: 'transfer', direction: 'put', local, remote, bytes: 512, created: true, verified: code === 0, checked: 'bytes', mode: 'devops' }) + '\n' }
       return { value: { code, signal: null } }
+    }
+    if (argv.some(a => a.endsWith('/emu.py')) && rig.serve) {
+      yield { stream: 'stdout' as const, text: rig.serve + '\n' }
+      await new Promise<void>(() => {})
     }
     if (argv.some(a => a.endsWith('/emu.py'))) {
       yield { stream: 'stdout' as const, text: text('emu_second') + '\n' }
@@ -338,16 +375,82 @@ test('vs install --menu adds nothing when the list already has the entry', async
 
 // ---------------------------------------------------------------- the emulated ST
 
-test('vs boot starts the Emulator view\'s ST from the staged disk, booted from A:; a refused start adds no advice', async ($, on) => {
-  const seen = engine(on)
+/** a test whose serve stream stays open: the kit's settle waits about a second for it each time (hooks/emu.test.tsx) */
+const LIVE = { timeoutMs: 30000 } as const
+
+test('vs boot wires the emulated ST to the VS-1680 model, opens VS Studio, and the VS view follows the model', LIVE, async ($, on) => {
+  const seen = engine(on, { serve: text('emu_running_vs') })
   await $.session.start(START)
-  const reply = await cmd($, 'vs boot --tos 1.04')
+  const reply = await cmd($, 'vs boot --tos 1.04 --sync mtc')
   const argv = seen.spawned.find(a => a.some(x => x.endsWith('/emu.py'))) ?? []
   expect(argv.slice(argv.indexOf('--image'), argv.indexOf('--image') + 2)).toEqual(['--image', STAGED.image])
-  expect(argv.slice(argv.indexOf('--boot'), argv.indexOf('--boot') + 2)).toEqual(['--boot', 'floppy'])
+  expect(argv.slice(argv.indexOf('--midi'), argv.indexOf('--midi') + 4)).toEqual(['--midi', 'vs1680', '--midi-sync', 'MTC'])
   expect(argv.slice(argv.indexOf('--tos'), argv.indexOf('--tos') + 2)).toEqual(['--tos', '1.04'])
+  // the hd boot: REMOTE.ACC gives the mouse that opens the program
+  expect(argv).not.toContain('--boot')
+  expect(vsCalls(seen)).toContainEqual(['open', '--timeout', '150'])
+  expect(reply).toMatch(/^emulator running: /)
+  expect(reply).toMatch(/\nMIDI: a VS-1680 model with no window \(MTC sync, device ID 17\) on the ST's MIDI ports; it writes \/home\/user\/atari-st\/emu\/run\/vs1680\/state\.json\n/)
+  expect(reply).toMatch(/\ndouble-clicked VSTUDIO\.PRG at \(463, 58\) in the A: window\n/)
+  expect(reply).toMatch(/VS Studio is running: the VS-1680 model has had 14 bytes from it/)
+  expect(reply).toMatch(/VS Studio is open in the Emulator view \(6\) and wired to the VS-1680 model; the VS view \(8\) follows the model live\./)
+  expect(seen.recorder?.source).toBe('embedded')
+  expect(seen.recorder?.runDir).toBe('/home/user/atari-st/emu/run/vs1680')
+  expect(seen.recorder?.sync).toBe('MTC')
+  // the desktop bench keeps its own word
+  expect(seen.vstudio?.emulator).not.toBe('embedded')
+  await cmd($, 'view vs')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  expect(all.some(t => /^VS-1680 model on the mod's emulated ST {2}VS Studio in the Emulator view \(6\)/.test(t))).toBe(true)
+  expect(all.find(t => /^Stopped/.test(t))).toMatch(/^Stopped {2}00:00:00\.0 {2}device ID 17, MTC sync, 14 bytes from the Atari, 12 to it$/)
+  expect(all.some(t => /^run folder \/home\/user\/atari-st\/emu\/run\/vs1680$/.test(t))).toBe(true)
+  await ui.unmount()
+  // the desktop unit was never asked (the kit ends serve's stream after 10 s, too soon for the 30 s full read)
+  expect(vsCalls(seen).filter(c => c[0] === 'emulator')).toEqual([])
+})
+
+test('vs boot: a refused start opens nothing and adds no advice; a wrong sync runs nothing', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  expect(await cmd($, 'vs boot --sync SMPTE')).toBe('/atari vs boot: --sync is Clock or MTC')
+  // (the session's own start reads vs status; nothing is staged or opened)
+  expect(vsCalls(seen).filter(c => c[0] !== 'status')).toEqual([])
+  expect(seen.spawned.filter(a => a.some(x => x.endsWith('/emu.py')))).toEqual([])
+  const reply = await cmd($, 'vs boot')
   expect(reply).toMatch(/^the emulator did not start: an emulator is already running/)
-  expect(reply).not.toMatch(/VS Studio's disk is in A:/)
+  expect(reply).not.toMatch(/VS Studio/)
+  expect(vsCalls(seen).filter(c => c[0] === 'open')).toEqual([])
+})
+
+test('vs boot says so when VS Studio does not answer, and still names the way to open it', LIVE, async ($, on) => {
+  const failed = [
+    JSON.stringify({ text: 'double-clicked VSTUDIO.PRG at (463, 58) in the A: window', ev: 'log', t: 1796580334.0 }),
+    JSON.stringify({ ok: false, x: 463, y: 58, rx: 0, waited_s: 150.0, ev: 'vs_open', t: 1796580484.0 }),
+    JSON.stringify({ error: 'VS Studio sent the VS-1680 model nothing in 150 s after the double-click: the Emulator view shows what the ST did (a second double-click there opens it if the first missed)', ev: 'error', t: 1796580484.0 }),
+  ].join('\n')
+  const seen = engine(on, { serve: text('emu_running_vs'), vs: args => (args[0] === 'open' ? { code: 3, lines: failed } : undefined) })
+  await $.session.start(START)
+  const reply = await cmd($, 'vs boot')
+  expect(reply).toMatch(/VS Studio sent the VS-1680 model nothing in 150 s/)
+  expect(reply).toMatch(/VS Studio did not answer: the Emulator view \(6\) shows where the ST is; a double-click on VSTUDIO\.PRG there opens it/)
+  expect(seen.log.some(l => /VS Studio open in the Emulator view/.test(l.text))).toBe(false)
+})
+
+test('emu start --vs1680 passes the model to serve; --sync needs it and is Clock or MTC', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  const before = seen.spawned.length
+  expect(await cmd($, 'emu start VSTUDIO.ST --sync MTC')).toBe('/atari emu start: --sync sets what the VS-1680 model sends: give --vs1680 with it')
+  expect(await cmd($, 'emu start VSTUDIO.ST --vs1680 --sync smpte')).toBe('/atari emu start: --sync is Clock or MTC')
+  expect(seen.spawned.length).toBe(before)
+  await cmd($, 'emu start VSTUDIO.ST --vs1680')
+  const argv = seen.spawned.find(a => a.some(x => x.endsWith('/emu.py'))) ?? []
+  expect(argv.slice(argv.indexOf('--midi'), argv.indexOf('--midi') + 2)).toEqual(['--midi', 'vs1680'])
+  expect(argv).not.toContain('--midi-sync')
+  await tool($, { action: 'emu_start', image: 'VSTUDIO.ST', vs1680: true, sync: 'clock' })
+  const again = seen.spawned.filter(a => a.some(x => x.endsWith('/emu.py'))).pop() ?? []
+  expect(again.slice(again.indexOf('--midi'), again.indexOf('--midi') + 4)).toEqual(['--midi', 'vs1680', '--midi-sync', 'Clock'])
 })
 
 // ---------------------------------------------------------------- the VS-1680 emulator

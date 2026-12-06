@@ -35,7 +35,7 @@ export type Input = {
   imageb?: string; tos?: string; mono?: boolean; mem?: number; floppy?: boolean; copy?: boolean; fps?: number
   cart?: string; latency?: number; mute?: number
   drive?: string; cold?: boolean; display?: string; style?: string; tousb?: boolean
-  cam?: string; zoom?: boolean; limit?: number; menu?: boolean; sync?: string
+  cam?: string; zoom?: boolean; limit?: number; menu?: boolean; sync?: string; vs1680?: boolean
 }
 type Field = Exclude<keyof Input, 'action'>
 
@@ -429,13 +429,14 @@ export const SPECS: Spec[] = [
   // ---- the emulated ST (Hatari on this host)
   { group: 'emu', verb: 'status', usage: '', help: 'whether an emulator runs, and what: TOS, monitor, disks, the accessory, pictures a second',
     plan: () => emuPlan('status') },
-  { group: 'emu', verb: 'start', usage: '[IMAGE|usb] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]]',
+  { group: 'emu', verb: 'start', usage: '[IMAGE|usb] [--b IMAGE] [--tos 1.00|1.04|ROM] [--mono] [--mem 1|2|4] [--floppy] [--copy] [--fps N] [--cart devops [--cart-latency MS] [--cart-mute N]] [--vs1680 [--sync Clock|MTC]]',
     help: 'boot Hatari headless and show it live in the Emulator view; IMAGE (.st or .msa; a bare name is looked for in floppies/ under the data folder) goes in A:, ' +
       'write-protected unless --copy mounts working copies (emu/run/a-copy.st and b-copy.st under the data folder; they are kept after a stop, a working copy given as IMAGE is used as it is, and one a new --copy would replace is kept as a-copy-<UTC time>.st); ' +
       'it boots from C: with REMOTE.ACC (mouse verbs work, A:\\AUTO does not run; C: and D: are emu/run/hd/C and hd/D and keep what the ST saves), --floppy boots from A: like a real ST (AUTO runs, no mouse); TOS 1.00, colour, 1 MB, 10 pictures a second unless told. ' +
       'IMAGE usb (any letter case; a file named usb is ./usb) first reads the disk in the USB drive into floppies/usb-<time>.st as `usb image` does, then starts with that file in A: as a working copy (--copy forced); a read with unread sectors starts nothing. ' +
       '--cart devops adds an emulated SidecarTridge running DevOps (its image: cart/devops.rom under the data folder, made by scripts/cartemu.py rom --from FILE; its card: emu/card under the data folder, D: on the ST): it boots from A: (a blank disk when no IMAGE), 1 MB only, ' +
-      'and answers HTTP on 127.0.0.1 for /atari target emu; --cart-latency MS (0 to 10000) delays each answer, --cart-mute N leaves the Nth command (from 1) unanswered',
+      'and answers HTTP on 127.0.0.1 for /atari target emu; --cart-latency MS (0 to 10000) delays each answer, --cart-mute N leaves the Nth command (from 1) unanswered. ' +
+      '--vs1680 wires the ST\'s MIDI ports to a VS-1680 model with no window (the virtual recorder of VS Studio\'s source folder; Clock sync unless --sync MTC): it writes emu/run/vs1680/state.json under the data folder and the VS view follows it',
     pos: ['image'] },
   { group: 'emu', verb: 'stop', usage: '', help: 'end the emulator: Hatari and the worker that holds it' },
   { group: 'emu', verb: 'shot', usage: '[--out PNG]', help: 'a PNG of the screen at its own resolution (320 x 200, 640 x 200 or 640 x 400): its pixels are click coordinates',
@@ -540,7 +541,7 @@ SPECS.push(
   { group: 'vs', verb: 'stage', usage: '', help: 'copy VSTUDIO.ST to floppies/ under the data folder and unpack its files to vstudio/release/ there, so emu start VSTUDIO.ST, usb write and card verbs find this build' },
   { group: 'vs', verb: 'install', usage: '[--menu]', help: 'stage, then upload to the card with every file read back: /FLOPPIES/VSTUDIO.ST (for the Drives Emulator) and the loose files in /VSTUDIO (a manage app running); --menu also adds "VS Studio" to the STUDIO menu when it has no such entry, and pushes the list' },
   { group: 'vs', verb: 'emulator', usage: 'start|stop|status [--sync Clock|MTC]', help: 'the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop (a user unit; Clock sync unless told); status gives the virtual recorder\'s transport, its 16 tracks and its last MIDI packets, and the VS view follows them live', pos: ['value'] },
-  { group: 'vs', verb: 'boot', usage: '[--tos 1.00|1.04|ROM]', help: 'stage, then boot the mod\'s emulated ST (the Emulator view) from VSTUDIO.ST like a real ST; no MIDI peer there, the VS-1680 emulator has one' },
+  { group: 'vs', verb: 'boot', usage: '[--tos 1.00|1.04|ROM] [--sync Clock|MTC]', help: 'stage, boot the mod\'s emulated ST (the Emulator view) with VSTUDIO.ST in A: and its MIDI wired to a VS-1680 model with no window (Clock sync unless --sync MTC), then open VSTUDIO.PRG and wait for its first MIDI; the VS view follows the model live' },
   { group: 'vs', verb: 'guide', usage: '', help: 'what the VS-1680 must be set to, how VS Studio was started on the real ST, and where its manual is' },
 )
 
@@ -573,7 +574,7 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb', zoom: 'zoom', menu: 'menu',
+  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb', zoom: 'zoom', menu: 'menu', vs1680: 'vs1680',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
@@ -702,7 +703,7 @@ async function perform($: Dollar, action: string, i: Input, route: Route): Promi
     case 'vs_build': return vsBuild($)
     case 'vs_stage': return (await vsStage($)).text
     case 'vs_install': return vsInstall($, i.menu === true)
-    case 'vs_boot': return vsBoot($, i.tos)
+    case 'vs_boot': return vsBoot($, i.tos, i.sync)
     case 'vs_emulator': return vsEmulator($, v(i.value, 'status'), i.sync)
     case 'vs_guide': return `${VS_SETTINGS}\n${VS_START}\nThe manual is STUDIO.TXT on the disk and in the source folder (/atari vs status names it).`
     default: return `the action ${action} has no handler (a fault in the mod's table)`

@@ -324,8 +324,11 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
       const vs = await read($, vstudio)
       const rec = await read($, vsrecorder)
       const emuOn = vs?.emulator === 'active' || vs?.emulator === 'activating'
+      // the model wired to the mod's emulated ST (vs boot, emu start --vs1680), while that ST runs
+      const embedded = rec?.source === 'embedded' && emuHeld()
+      const live = emuOn || embedded
       // the recorder's state file is re-read once a second while this page is the one shown
-      if (rec && emuOn) vsWatch($)
+      if (rec && live) vsWatch($)
       const built = (at: number) => new Date(at * 1000).toISOString().slice(0, 16).replace('T', ' ')
       const bank = (from: number) => {
         const row = rec?.tracks.slice(from, from + 8) ?? []
@@ -356,26 +359,36 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             {vs?.found && <Text wrap="wrap" dimColor>  card: {vs.card ?? 'nothing uploaded in this session (n installs: /FLOPPIES/VSTUDIO.ST and /VSTUDIO, read back)'}</Text>}
             {vs && vs.missingTools.length > 0 && <Text wrap="wrap" color="warning">  the builder misses: {vs.missingTools.join(', ')}</Text>}
           </Box>
-          <Box flexDirection="column" borderStyle="round" borderColor={emuOn ? 'success' : 'subtle'} paddingX={1}>
-            <Text wrap="truncate-end">
-              <Text weight="bold">VS-1680 emulator </Text>
-              <Text color={emuOn ? 'success' : 'inactive'}>{vs ? vs.emulator : 'not asked yet'}</Text>
-              <Text dimColor>  Hatari with VS Studio wired by MIDI to a virtual VS-1680, on this host's desktop</Text>
-            </Text>
-            {emuOn && rec && (
+          <Box flexDirection="column" borderStyle="round" borderColor={live ? 'success' : 'subtle'} paddingX={1}>
+            {embedded
+              ? (
+                <Text wrap="truncate-end">
+                  <Text weight="bold">VS-1680 model </Text>
+                  <Text color="success">on the mod's emulated ST</Text>
+                  <Text dimColor>  VS Studio in the Emulator view (6), wired by MIDI to the virtual VS-1680</Text>
+                </Text>
+              )
+              : (
+                <Text wrap="truncate-end">
+                  <Text weight="bold">VS-1680 emulator </Text>
+                  <Text color={emuOn ? 'success' : 'inactive'}>{vs ? vs.emulator : 'not asked yet'}</Text>
+                  <Text dimColor>  Hatari with VS Studio wired by MIDI to a virtual VS-1680, on this host's desktop</Text>
+                </Text>
+              )}
+            {live && rec && (
               <Text wrap="truncate-end">
                 <Text color={rec.mode === 'Stopped' ? 'text' : 'success'} weight="bold">{rec.mode}</Text>
                 <Text>  {counter(rec.seconds)}</Text>
                 <Text dimColor>  device ID {rec.device}, {rec.sync} sync, {rec.rx} bytes from the Atari, {rec.tx} to it</Text>
               </Text>
             )}
-            {emuOn && rec && bank(0)}
-            {emuOn && rec && bank(8)}
-            {emuOn && rec && rec.traffic.length > 0 && <Text dimColor>last MIDI (RX from the Atari, TX to it; r refreshes)</Text>}
-            {emuOn && rec && rec.traffic.slice(-5).map(p => <Text wrap="truncate-end">  {p.direction.padEnd(2)} {p.message}  <Text dimColor>{p.hex}</Text></Text>)}
+            {live && rec && bank(0)}
+            {live && rec && bank(8)}
+            {live && rec && rec.traffic.length > 0 && <Text dimColor>last MIDI (RX from the Atari, TX to it; r refreshes)</Text>}
+            {live && rec && rec.traffic.slice(-5).map(p => <Text wrap="truncate-end">  {p.direction.padEnd(2)} {p.message}  <Text dimColor>{p.hex}</Text></Text>)}
             {emuOn && !rec && <Text wrap="wrap" color="inactive">running; the virtual recorder's state has not been read yet (r)</Text>}
-            {!emuOn && <Text wrap="wrap" color="inactive">v starts it (Clock sync; /atari vs emulator start --sync MTC for timecode): two windows open on the desktop, and this box follows the virtual recorder's transport, tracks and MIDI.</Text>}
-            {emuOn && rec && <Text wrap="truncate-end" dimColor>run folder {rec.runDir}</Text>}
+            {!live && <Text wrap="wrap" color="inactive">u boots the Emulator view with VS Studio open and wired to the model; v starts the desktop bench instead (Clock sync; /atari vs emulator start --sync MTC for timecode), two windows on the desktop. Either way this box follows the virtual recorder's transport, tracks and MIDI.</Text>}
+            {live && rec && <Text wrap="truncate-end" dimColor>run folder {rec.runDir}</Text>}
           </Box>
           <Text dimColor wrap="wrap">{VS_SETTINGS}</Text>
           <Text dimColor wrap="wrap">{VS_START}</Text>
@@ -387,7 +400,7 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
             <Button key="vs-emulator" hotkey="v" dimColor={emuOn || !vs?.image} onPress={press('VS-1680 emulator', () => vsEmulator($, 'start'))}>VS-1680 emulator</Button>
             <Button key="vs-emulator-stop" hotkey="x" dimColor={!emuOn} onPress={press('VS-1680 emulator stop', () => vsEmulator($, 'stop'))}>Stop it</Button>
             <Button key="vs-recorder" hotkey="r" dimColor={!emuOn} onPress={press('VS-1680 emulator status', () => vsEmulator($, 'status'))}>Recorder</Button>
-            <Button key="vs-boot" hotkey="u" dimColor={!vs?.image || emuHeld()} onPress={press('vs boot', () => vsBoot($))}>Boot in Emulator view</Button>
+            <Button key="vs-boot" hotkey="u" dimColor={!vs?.image || emuHeld()} onPress={press('vs boot', () => vsBoot($))}>Open in Emulator view</Button>
           </Box>
         </Box>
       )

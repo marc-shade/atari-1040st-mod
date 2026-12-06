@@ -1769,5 +1769,100 @@ class ServeTest(unittest.TestCase):
         self.assertIn("hatari", ev[-1]["error"])
 
 
+class MidiPeerTest(unittest.TestCase):
+    """--midi vs1680: the options, Hatari's MIDI arguments, and the peer serve starts before Hatari and ends after it,
+    with a stand-in peer script in place of vstudio.py (scripts/test_vstudio.py tests the real peer verb)"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="emu-midi-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_options(self):
+        o = emu.parse_serve(["--midi", "vs1680"])
+        self.assertEqual((o["midi"], o["midi_sync"]), ("vs1680", "Clock"))
+        self.assertEqual(emu.parse_serve(["--midi", "vs1680", "--midi-sync", "MTC"])["midi_sync"], "MTC")
+        self.assertIsNone(emu.parse_serve([])["midi"])
+        for bad in (["--midi", "mt32"], ["--midi-sync", "MTC"], ["--midi", "vs1680", "--midi-sync", "SMPTE"]):
+            with self.assertRaises(emu.EmuError) as cm:
+                emu.parse_serve(bad)
+            self.assertEqual(cm.exception.code, emu.BAD_ARGS, bad)
+
+    def test_hatari_gets_the_fifos_only_with_a_peer(self):
+        o = emu.parse_serve(["--midi", "vs1680"])
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", tools=None)
+        paths = {"a_mounted": None, "b_mounted": None}
+        self.assertNotIn("--midi-in", emu.hatari_argv("/usr/bin/hatari", dict(o), paths, self.tmp))
+        o.update(midi_in="/run/vs1680/to-st", midi_out="/run/vs1680/from-st")
+        argv = emu.hatari_argv("/usr/bin/hatari", o, paths, self.tmp)
+        self.assertEqual(argv[argv.index("--midi-in") + 1], "/run/vs1680/to-st")
+        self.assertEqual(argv[argv.index("--midi-out") + 1], "/run/vs1680/from-st")
+
+    def serve(self, body, sync="Clock"):
+        peer = os.path.join(self.tmp, "peer.py")
+        with open(peer, "w") as f:
+            f.write(body)
+        o = emu.parse_serve(["--midi", "vs1680", "--midi-sync", sync])
+        o.update(acc=None, rom="/r.img", rom_crc="0", tos="1.00", peer=peer)
+        s = emu.Serve(o, None)
+        s.run = self.tmp
+        self.addCleanup(s.end_peer)
+        return s
+
+    def test_a_ready_peer_gets_both_fifos_and_hatari_its_ends(self):
+        s = self.serve("import json, signal, sys, time\n"
+                       "args = sys.argv[1:]\n"
+                       "print(json.dumps({'ev': 'vs_peer', 'state': 'ready', 'device': 17, 'model': 'm.py', 'args': args}), flush=True)\n"
+                       "time.sleep(60)\n", sync="MTC")
+        s.start_peer()
+        d = os.path.join(self.tmp, "vs1680")
+        self.assertEqual(stat.S_IMODE(os.stat(d).st_mode), 0o700)
+        for name in ("from-st", "to-st"):
+            self.assertTrue(stat.S_ISFIFO(os.stat(os.path.join(d, name)).st_mode))
+        self.assertEqual((s.o["midi_in"], s.o["midi_out"]), (os.path.join(d, "to-st"), os.path.join(d, "from-st")))
+        info = s.midi_info()
+        self.assertEqual((info["peer"], info["dir"], info["sync"], info["device"], info["alive"]), ("vs1680", d, "MTC", 17, True))
+        self.assertEqual(s.public_options()["midi_sync"], "MTC")
+        peer = s.peer
+        s.end_peer()
+        self.assertIsNotNone(peer.poll())
+        self.assertFalse(s.midi_info()["alive"])
+
+    def test_the_peer_argv_names_the_folder_and_the_sync(self):
+        out = os.path.join(self.tmp, "argv.json")
+        s = self.serve("import json, sys, time\n"
+                       f"json.dump(sys.argv[1:], open({out!r}, 'w'))\n"
+                       "print(json.dumps({'ev': 'vs_peer', 'state': 'ready'}), flush=True)\n"
+                       "time.sleep(60)\n")
+        s.start_peer()
+        with open(out) as f:
+            self.assertEqual(json.load(f), ["peer", "--dir", os.path.join(self.tmp, "vs1680"), "--sync", "Clock"])
+
+    def test_a_peer_that_fails_is_no_start_with_its_words_and_is_gone(self):
+        s = self.serve("import json, sys\n"
+                       "print(json.dumps({'ev': 'error', 'error': 'no virtual_vs_midi.py in /x'}), flush=True)\n"
+                       "sys.exit(2)\n")
+        with self.assertRaises(emu.EmuError) as cm:
+            s.start_peer()
+        self.assertEqual(cm.exception.code, emu.NO_START)
+        self.assertIn("no virtual_vs_midi.py in /x", str(cm.exception))
+        self.assertIsNotNone(s.peer.poll())
+
+    def test_a_peer_that_dies_silently_is_named_by_its_log(self):
+        s = self.serve("import sys\nsys.stderr.write('Traceback: boom\\n')\nsys.exit(1)\n")
+        with self.assertRaises(emu.EmuError) as cm:
+            s.start_peer()
+        self.assertIn("Traceback: boom", str(cm.exception))
+
+    def test_a_peer_that_never_says_ready_is_given_up_on_and_killed(self):
+        s = self.serve("import time\ntime.sleep(60)\n")
+        old = emu.PEER_READY_S
+        emu.PEER_READY_S = 0.5
+        self.addCleanup(setattr, emu, "PEER_READY_S", old)
+        with self.assertRaises(emu.EmuError) as cm:
+            s.start_peer()
+        self.assertIn("printed no ready line", str(cm.exception))
+        self.assertIsNotNone(s.peer.poll())
+
+
 if __name__ == "__main__":
     unittest.main()

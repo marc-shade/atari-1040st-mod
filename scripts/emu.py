@@ -37,6 +37,12 @@ drive it. One emulator at a time per ATARI_HOME. JSON Lines out (card.emit: {"ev
                           cartridge write also goes into <run>/cart.img at once: Hatari reloads that file on a cold
                           reset, and the cartridge keeps what it wrote across any ST reset. The setup screen's glyphs
                           are the TOS image's own 8x8 system font. Fast-forward stays off.
+    --midi vs1680         wire the ST's MIDI ports to a VS-1680 model with no window: vstudio.py peer (the virtual
+                          recorder of VS Studio's own folder, ATARI_VSTUDIO) runs as serve's child on two fifos in
+                          <run>/vs1680 (from-st, to-st) and writes state.json and traffic.jsonl there; Hatari gets
+                          --midi-in to-st --midi-out from-st. The peer starts before Hatari and ends after it; when
+                          it dies the ST keeps running with nobody on MIDI (the status events say so)
+    --midi-sync Clock|MTC with --midi: what the model sends the ST while its transport runs (default Clock)
     --cart-latency MS     0..10000: each answer is sent this long after its command (default 0); the ST is released
                           at once and runs its wait loop meanwhile, as with a slow RP
     --cart-mute N         the Nth command (counted from 1) gets no answer, so the ST's timeout path runs
@@ -115,6 +121,7 @@ import fcntl
 import json
 import os
 import re
+import select
 import selectors
 import shutil
 import signal
@@ -138,6 +145,15 @@ import remote  # noqa: E402
 import stprobe  # noqa: E402
 
 OK, NOT_RUNNING, REFUSED, BAD_ARGS, NO_START = 0, 2, 3, 4, 5
+MIDI_PEERS = ("vs1680",)
+MIDI_SYNCS = ("Clock", "MTC")
+PEER_READY_S = 15.0         # how long serve waits for the MIDI peer's ready line before it gives up the start
+PEER_DIR = "vs1680"         # the peer's folder in the run folder: its fifos, state.json, traffic.jsonl, peer.log
+
+
+def select_read(fd, timeout):
+    """select.select on one readable fd, never with a negative timeout"""
+    return select.select([fd], [], [], max(0.0, timeout))
 NOT_RUNNING_WORDS = "no emulator is running (start one with: emu.py serve, or /atari emu start)"
 DESK_INF = os.path.join(HERE, "..", "atari", "emu_desk.inf")
 TOS100_CRC = 0xD331AF30
@@ -727,6 +743,8 @@ def hatari_argv(binary, o, paths, run):
             argv += [f"--disk-{d}", paths[f"{d}_mounted"]]
     if o["boot"] == "hd":
         argv += ["--harddrive", os.path.join(run, "hd"), "--trace", "gemdos", "--trace-file", os.path.join(run, "trace")]
+    if o.get("midi_in"):
+        argv += ["--midi-in", o["midi_in"], "--midi-out", o["midi_out"]]
     if o.get("cart"):
         argv += ["--cartridge", os.path.join(run, CART_IMG), "--parse", os.path.join(run, CART_BP)]
     return argv
@@ -788,7 +806,7 @@ def _style(o, default):
 SERVE_SPEC = {"--image": "str", "--image-b": "str", "--tos": "str", "--monitor": "str", "--mem": "int", "--boot": "str",
               "--copy": "flag", "--fps": "int", "--tools": "str", "--cols": "int", "--rows": "int", "--style": "str",
               "--cart": "str", "--cart-latency": "int", "--cart-mute": "int",
-              "--cart-mute-count": "int"}
+              "--cart-mute-count": "int", "--midi": "str", "--midi-sync": "str"}
 
 
 def _parse_cart(o, r):
@@ -837,6 +855,15 @@ def parse_serve(args):
     if r["boot"] not in ("hd", "floppy"):
         raise EmuError(BAD_ARGS, f"--boot takes hd or floppy, not {r['boot']!r}")
     _parse_cart(o, r)
+    r["midi"], r["midi_sync"] = o.get("--midi"), o.get("--midi-sync")
+    if r["midi"] is None and r["midi_sync"] is not None:
+        raise EmuError(BAD_ARGS, "--midi-sync sets what the MIDI peer sends: give --midi vs1680 with it")
+    if r["midi"] is not None and r["midi"] not in MIDI_PEERS:
+        raise EmuError(BAD_ARGS, f"--midi takes {', '.join(MIDI_PEERS)} (the model on the ST's MIDI ports), not {r['midi']!r}")
+    if r["midi"] is not None:
+        r["midi_sync"] = r["midi_sync"] or "Clock"
+        if r["midi_sync"] not in MIDI_SYNCS:
+            raise EmuError(BAD_ARGS, f"--midi-sync takes Clock or MTC, not {r['midi_sync']!r}")
     if r["boot"] == "floppy" and not r["a"] and not r["cart"]:
         raise EmuError(BAD_ARGS, "--boot floppy boots from the disk in A:, so it needs --image")
     for d in ("a", "b"):
@@ -856,6 +883,10 @@ def resolve(r):
     rom, version, crc = find_rom(r["tos"], atari_home())
     r.update(rom=os.path.abspath(rom), tos=version, rom_crc=crc)
     r["acc"] = find_acc(r["tools"]) if r["boot"] == "hd" else None
+    if r.get("midi"):
+        r["peer"] = os.path.join(HERE, "vstudio.py")
+        if not os.path.isfile(r["peer"]):
+            raise EmuError(NO_START, f"--midi {r['midi']} needs {r['peer']} beside emu.py")
     if r.get("cart"):
         path = os.path.join(atari_home(), "cart", f"{r['cart']}.rom")
         try:
@@ -1019,6 +1050,7 @@ class Serve:
         self.ppid = os.getppid()
         self.blank = None
         self.kept = []                    # where earlier working copies were kept at this start
+        self.peer = self.peer_log = self.midi = None   # the MIDI peer (--midi): its process, its log, what it reported
         self.cart = self.link = None      # the emulated cartridge (cartemu.Cartridge) and its Hatari side (cartlink.Link)
         self.cartq = []                   # [(due, fifo line)]: answers, sent first in a fifo write once due
         self.cart_n = 0                   # commands seen, the muted ones included
@@ -1047,6 +1079,8 @@ class Serve:
             self.open_channels()
             if self.cart:
                 self.start_api()
+            if self.o.get("midi"):
+                self.start_peer()
             self.say("emu", state="starting", **self.public_options())
             self.spawn(paths)
             self.write_state()
@@ -1079,7 +1113,7 @@ class Serve:
 
     def public_options(self):
         o = self.o
-        return {"tos": o["tos"], "rom": o["rom"], "monitor": o["monitor"], "mem": o["mem"], "boot": o["boot"],
+        return {**({"midi": o["midi"], "midi_sync": o["midi_sync"]} if o.get("midi") else {}),"tos": o["tos"], "rom": o["rom"], "monitor": o["monitor"], "mem": o["mem"], "boot": o["boot"],
                 "a": o["a"], "b": o["b"], "copy": o["copy"], "fps": o["fps"], "cols": self.cols, "rows": self.rows,
                 "style": self.style, "run": self.run, "frames": self.frames, "tools": os.path.dirname(o["acc"]) if o["acc"] else None}
 
@@ -1130,6 +1164,80 @@ class Serve:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(self.log_path)
         self.out_file = open(os.path.join(self.run, "hatari.out"), "ab")
+
+    def start_peer(self):
+        """the MIDI peer on two fifos in <run>/vs1680: started first (it holds both fifo ends Hatari opens, so neither
+        open blocks), up once it prints its ready line"""
+        d = os.path.join(self.run, PEER_DIR)
+        shutil.rmtree(d, ignore_errors=True)
+        os.makedirs(d, mode=0o700)
+        from_st, to_st = os.path.join(d, "from-st"), os.path.join(d, "to-st")
+        for path in (from_st, to_st):
+            os.mkfifo(path, 0o600)
+        self.peer_log = open(os.path.join(d, "peer.log"), "ab")
+        argv = [sys.executable, "-I", self.o["peer"], "peer", "--dir", d, "--sync", self.o["midi_sync"]]
+        try:
+            self.peer = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=self.peer_log,
+                                         preexec_fn=_child_setup(os.getpid()))
+        except OSError as e:
+            raise EmuError(NO_START, f"cannot start the MIDI peer ({argv[2]}): {e.strerror}") from None
+        line = b""
+        until = time.monotonic() + PEER_READY_S
+        fd = self.peer.stdout.fileno()
+        while b"\n" not in line and time.monotonic() < until and self.peer.poll() is None:
+            ready, _w, _x = select_read(fd, until - time.monotonic())
+            if ready:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                line += chunk
+        ev = {}
+        with contextlib.suppress(ValueError):
+            ev = json.loads(line.split(b"\n", 1)[0] or b"{}")
+        if ev.get("ev") != "vs_peer" or ev.get("state") != "ready":
+            why = ev.get("error") or self.peer_tail() or "it printed no ready line"
+            self.end_peer()
+            raise EmuError(NO_START, f"the VS-1680 model did not start: {why}")
+        self.peer.stdout.close()
+        self.o["midi_in"], self.o["midi_out"] = to_st, from_st
+        self.midi = {"peer": self.o["midi"], "dir": d, "pid": self.peer.pid, "sync": self.o["midi_sync"],
+                     "device": ev.get("device"), "model": ev.get("model")}
+
+    def peer_tail(self):
+        """the last line the peer wrote to its log, or ''"""
+        try:
+            with open(os.path.join(self.midi_dir(), "peer.log"), "rb") as f:
+                lines = f.read()[-400:].decode("utf-8", "replace").strip().splitlines()
+        except OSError:
+            return ""
+        return lines[-1] if lines else ""
+
+    def midi_dir(self):
+        return os.path.join(self.run, PEER_DIR)
+
+    def midi_info(self):
+        """the MIDI peer for the events: where it writes and whether it still runs"""
+        if not self.midi:
+            return None
+        code = self.peer.poll() if self.peer else None
+        return {**self.midi, "alive": self.peer is not None and code is None, **({"exit": code} if code is not None else {})}
+
+    def end_peer(self):
+        p = self.peer
+        if p is not None:
+            if p.poll() is None:
+                p.terminate()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    p.wait(3)
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+            with contextlib.suppress(Exception):
+                if p.stdout and not p.stdout.closed:
+                    p.stdout.close()
+        if self.peer_log:
+            self.peer_log.close()
+            self.peer_log = None
 
     def spawn(self, paths):
         argv = hatari_argv(self.o["hatari"], self.o, paths, self.run)
@@ -1193,6 +1301,7 @@ class Serve:
         for n in ("ctl.sock", "state.json", "fifo", "trace", "frame.neo"):
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(os.path.join(self.run, n))
+        self.end_peer()
         remove_ro_mounts(self.run)
         remove_frames_dir(self.frames)
         if self.out_file:
@@ -1605,7 +1714,8 @@ class Serve:
                      frames=self.frames, fps=self.o["fps"], a_mounted=self.drive_mount("a"),
                      b_mounted=self.drive_mount("b"), a_blank=self.blank is not None, a_copy=self.drive_copy("a"),
                      b_copy=self.drive_copy("b"), **({"kept": self.kept} if self.kept else {}),
-                     **({"cart": self.cart_info()} if self.cart else {}))
+                     **({"cart": self.cart_info()} if self.cart else {}),
+                     **({"midi": self.midi_info()} if self.midi else {}))
         rgb_path = os.path.join(self.frames, f"screen-{s.w}x{s.h}.rgb")
         cells_path = os.path.join(self.frames, f"cells-{self.cols}x{self.rows}-{self.style}.bin")
         publish(rgb_path, rgb)
@@ -1703,6 +1813,8 @@ class Serve:
                 "a_copy": self.drive_copy("a"), "b_copy": self.drive_copy("b")}
         if self.cart:
             vals["cart"] = self.cart_info()
+        if self.midi:
+            vals["midi"] = self.midi_info()
         cap = self.rez_cap.get(self.last_screen.rez) if self.last_screen else None
         if cap:
             vals["fps_cap"] = cap
@@ -1758,6 +1870,8 @@ class Serve:
         d["resent"] = self.resent
         if self.cart:
             d["cart"] = self.cart_info()
+        if self.midi:
+            d["midi"] = self.midi_info()
         return d
 
     # ---- the control socket
