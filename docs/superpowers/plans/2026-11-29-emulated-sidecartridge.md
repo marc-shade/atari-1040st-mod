@@ -15,7 +15,7 @@
 - Clean room: never open `/data/atari-st/tools/md-devops` or any firmware source. Work from the protocol reference. If it does not answer a question, stop with NEEDS_CONTEXT naming the question; do not guess and do not go to the source.
 - The ROM image is never added to the repository. Tests that need it read `$ATARI_HOME/cart/devops.rom` and skip with a clear reason when it is absent.
 - Every listener binds 127.0.0.1. No `shell=True`. JSON only. No stubs, no silent `except`.
-- Never contact the real cartridge (192.168.1.224), the USB drive (`/dev/sdc`), sudo or ssh.
+- Never contact the real cartridge (its `SIDECART_HOST`, such as 192.0.2.10), the USB drive (`/dev/sdc`), sudo or ssh.
 - An emulator runs in the owner's session: every Hatari run of a test uses its own `ATARI_HOME` and `ATARI_EMU_FRAMES`, as `atari/test_emu_hatari.py` does. Never stop the owner's.
 - The workers in `scripts/` are live for the owner's session: existing verbs keep working at every commit.
 - No fast-forward while a cartridge is in (the firmware's timeouts are loop counts).
