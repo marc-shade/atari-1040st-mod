@@ -106,6 +106,9 @@ extern i32 evnt_timer(i32 ms);
 extern i32 mouse_packet(i32 b0, i32 dx, i32 dy);
 extern i32 rom_key_edge(i32 scan, i32 check_room, i32 ignore_caps);
 
+#ifndef REMOTE_ROOT
+#define REMOTE_ROOT "D:\\REMOTE\\"
+#endif
 #define VERSION "1"
 #define MU_MESAG 0x10
 #define MU_TIMER 0x20
@@ -243,7 +246,7 @@ static int write_keytbl(void)
     i32 fh, w, c;
     keytab = (const u32 *)xb_keytbl(-1, -1, -1);
     xb_supexec(sv_copy_keytbl);
-    gd_fdelete(at(path, "D:\\REMOTE\\KEYTBL.BIN"));    /* Fcreate's truncation is not relied on */
+    gd_fdelete(at(path, REMOTE_ROOT "KEYTBL.BIN"));    /* Fcreate's truncation is not relied on */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return -1;
     w = gd_fwrite(fh, sizeof keytbl, keytbl);
@@ -276,7 +279,7 @@ static int do_shot(void)
         wind_update(0);                              /* release a lock still owned after the failed call */
         return -2;
     }
-    gd_fdelete(at(path, "D:\\REMOTE\\SCREEN.TMP"));    /* a leftover from a write that stopped half way */
+    gd_fdelete(at(path, REMOTE_ROOT "SCREEN.TMP"));    /* a leftover from a write that stopped half way */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return -1;
     for (off = 0; off < SHOT_SIZE && w >= 0; off += SHOT_CHUNK) {
@@ -286,8 +289,8 @@ static int do_shot(void)
     }
     c = gd_fclose(fh);
     if (w < 0 || c < 0) return -1;
-    gd_fdelete(at(path2, "D:\\REMOTE\\SCREEN.PI"));     /* Frename will not replace an existing name */
-    return gd_frename(at(path, "D:\\REMOTE\\SCREEN.TMP"), path2) >= 0 ? 0 : -1;
+    gd_fdelete(at(path2, REMOTE_ROOT "SCREEN.PI"));     /* Frename will not replace an existing name */
+    return gd_frename(at(path, REMOTE_ROOT "SCREEN.TMP"), path2) >= 0 ? 0 : -1;
 }
 
 /* ---- the mouse ---- */
@@ -648,15 +651,15 @@ static int line_is(const char *s, const char *word)
 static i32 write_ack(const char *text, i32 n)
 {
     i32 fh, w, c;
-    gd_fdelete(at(path, "D:\\REMOTE\\ACK.TMP"));       /* a leftover from a write that stopped half way */
+    gd_fdelete(at(path, REMOTE_ROOT "ACK.TMP"));       /* a leftover from a write that stopped half way */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return fh;
     w = gd_fwrite(fh, n, text);
     c = gd_fclose(fh);
     if (w != n) return w < 0 ? w : -1;
     if (c < 0) return c;
-    gd_fdelete(at(path2, "D:\\REMOTE\\ACK.TXT"));      /* Frename will not replace an existing name */
-    return gd_frename(at(path, "D:\\REMOTE\\ACK.TMP"), path2);
+    gd_fdelete(at(path2, REMOTE_ROOT "ACK.TXT"));      /* Frename will not replace an existing name */
+    return gd_frename(at(path, REMOTE_ROOT "ACK.TMP"), path2);
 }
 
 /* CMD.TXT into cmdbuf: 0 read, 1 missing, 2 oversized (prefix kept), -1 I/O error. */
@@ -664,7 +667,7 @@ static int read_batch(i32 *len)
 {
     i32 fh, n, total = 0;
     u8 extra[2];
-    fh = gd_fopen(at(path, "D:\\REMOTE\\CMD.TXT"), 0);
+    fh = gd_fopen(at(path, REMOTE_ROOT "CMD.TXT"), 0);
     if (fh < 0) return (fh == -33 || fh == -34) ? 1 : -1;     /* EFILNF, EPTHNF */
     while (total < BATCH_MAX) {
         n = gd_fread(fh, CHUNK, cmdbuf + total);

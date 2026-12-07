@@ -9,7 +9,8 @@
 # refused). Named explicitly it also builds STUDIO.PRG (studio), POSTMORT.TOS
 # (postmort), BOARDPRB.TOS (boardprb), RESERVE.PRG (reserve), TOP4MB.PRG (top4mb),
 # STPROBE.TOS (stprobe), RCCHECK.TOS (rccheck), REMOTE.ACC (remote: the ST computer-use desk accessory, own start
-# code acc_crt0.S and AES stubs aes.S) and GDSHIM.PRG (gdshim: test helper, GDBUGS's refusals kept resident from
+# code acc_crt0.S and AES stubs aes.S), GEMCTL.ACC (gemctl: the C: mailbox variant for Drives + GEM Control),
+# and GDSHIM.PRG (gdshim: test helper, GDBUGS's refusals kept resident from
 # an AUTO folder) and KEYTEST.PRG (keytest: test helper, a GEM program that logs keys and
 # clicks to D:\KEYTEST.TXT; Hatari only, never installed on the card) and DLIST.TOS (dlist: test helper of the
 # emulated cartridge, lists D:\*.* and makes more GEMDRIVE calls into D:\LIST.TXT; Hatari only, never on the card).
@@ -51,7 +52,7 @@ build_one() {
   local src=$1 name=$2 start=${3:-crt0} stubs=${4:-${1}_sys} extra=() cflags="$CFLAGS $TRAP_SAFE"
   local crt0="$obj/$start.o"
   [ "$start" = crt0 ] || $CC $CFLAGS -c "$here/$start.S" -o "$crt0"
-  $CC $cflags -c "$here/$src.c" -o "$obj/$src.o"
+  $CC $cflags "${@:5}" -c "$here/$src.c" -o "$obj/$src.o"
   if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
     echo "$src.o needs a GOT; -mpcrel did not take" >&2
     exit 1
@@ -96,9 +97,10 @@ for p in "${progs[@]}"; do
     stprobe) build_one stprobe STPROBE.TOS ;;
     rccheck) build_one rccheck RCCHECK.TOS ;;
     remote) build_one remote REMOTE.ACC acc_crt0 aes ;;
+    gemctl) build_one remote GEMCTL.ACC acc_crt0 aes '-DREMOTE_ROOT="C:\\REMOTE\\"' ;;
     gdshim) build_one gdshim GDSHIM.PRG crt0 gdbugs_sys ;;
     keytest) build_one keytest KEYTEST.PRG ;;
     dlist) build_one dlist DLIST.TOS ;;
-    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck, remote, gdshim, keytest, dlist)" >&2; exit 2 ;;
+    *) echo "unknown program $p (stimage, stwrite, runargs, gdbugs, studio, postmort, boardprb, reserve, top4mb, stprobe, rccheck, remote, gemctl, gdshim, keytest, dlist)" >&2; exit 2 ;;
   esac
 done
