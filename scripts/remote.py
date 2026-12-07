@@ -57,6 +57,7 @@ file left by a failed rename stays on the card until the next write replaces it.
 refusal and missing-file errors, not GEMDRIVE's limits or the device's timing.
 """
 from contextlib import contextmanager
+import base64
 import fcntl
 import json
 import os
@@ -235,6 +236,22 @@ encode = make_batch      # the one implementation; the plan's name for it
 ACK_HEAD = re.compile(r"^RC1 ([0-9a-f]{8}) (\d+) (ok|err) (-?\d+) (-?\d+) (\d+)$")
 
 
+def decode_crash(payload):
+    if payload == "none":
+        return {"present": False}
+    raw = base64.b64decode(payload, validate=True)
+    if len(raw) != 108 or raw[:4] != bytes.fromhex("12345678"):
+        raise ValueError("invalid TOS crash record")
+    exception = raw[0x44]
+    frame = raw[0x4c:]
+    result = {"present": True, "raw_hex": raw.hex(), "exception": exception}
+    if exception in (2, 3):
+        result.update(access=frame[2:6].hex(), instruction=frame[6:8].hex())
+        frame = frame[8:]
+    result.update(sr=frame[:2].hex(), pc=frame[2:6].hex())
+    return result
+
+
 def parse_ack(data):
     """ACK.TXT -> {session, seq, status 'ok'|'err', ok (bool), x, y, rez, error: (command index, word) | None (index 0:
     the batch header or its count or sum), version: {...} | None}, or
@@ -254,6 +271,13 @@ def parse_ack(data):
             a["error"] = (int(f[1]), f[2])
         elif f[0] == "V" and len(f) >= 3 and f[1] == "REMOTE":
             a["version"] = {"version": f[2], **dict(y.split("=", 1) for y in f[3:] if "=" in y)}
+        elif f[0] == "X":
+            if len(f) != 3 or f[1] != "TOS1" or "crash" in a or not a["ok"]:
+                return None
+            try:
+                a["crash"] = decode_crash(f[2])
+            except ValueError:
+                return None
     return a
 
 

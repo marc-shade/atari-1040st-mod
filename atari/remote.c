@@ -144,6 +144,8 @@ static char ack[256];
 static u8 keytbl[384];
 static u32 crc_table[256];
 static u32 rom_crc;
+static u8 crash_record[108];            /* TOS 1.00 proc_lives through proc_stk */
+enum { REPLY_PLAIN, REPLY_VERSION, REPLY_CRASH };
 static int inject;
 static i32 menu_id = -1;
 static char last_session[9];
@@ -683,8 +685,36 @@ static int read_batch(i32 *len)
     return n ? 2 : 0;
 }
 
+static i32 sv_snapshot_crash(void)
+{
+    volatile const u8 *src = (volatile const u8 *)0x380;
+    unsigned i;
+    __asm__ ("" : "+a" (src));  /* target low memory, as in sv_hz200 */
+    for (i = 0; i < sizeof crash_record; i++) crash_record[i] = src[i];
+    return 0;
+}
+
+static char *put_crash(char *p)
+{
+    static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    unsigned i;
+    p = put_str(p, "X TOS1 ");
+    if (crash_record[0] != 0x12 || crash_record[1] != 0x34 ||
+        crash_record[2] != 0x56 || crash_record[3] != 0x78)
+        return put_str(p, "none\r\n");
+    /* 108 bytes produce exactly 144 characters, within the Pico's 256-byte ACK. */
+    for (i = 0; i < sizeof crash_record; i += 3) {
+        unsigned a = crash_record[i], b = crash_record[i+1], c = crash_record[i+2];
+        *p++ = digits[a >> 2];
+        *p++ = digits[((a & 3) << 4) | (b >> 4)];
+        *p++ = digits[((b & 15) << 2) | (c >> 6)];
+        *p++ = digits[c & 63];
+    }
+    return put_str(p, "\r\n");
+}
+
 /* the ACK for a batch, left in ack[] for deliver_ack to write */
-static void make_ack(const char *session, u32 seq, int err, const char *why, int hello)
+static void make_ack(const char *session, u32 seq, int err, const char *why, int reply)
 {
     char *p;
     int i;
@@ -708,7 +738,8 @@ static void make_ack(const char *session, u32 seq, int err, const char *why, int
         p = put_str(p, why);
         p = put_str(p, "\r\n");
     }
-    if (hello) p = put_version(p);
+    if (reply == REPLY_VERSION) p = put_version(p);
+    if (reply == REPLY_CRASH) p = put_crash(p);
     if ((p - ack) & 1) { p[-2] = ' '; p[-1] = '\r'; *p++ = '\n'; }   /* even length: a space before the last \r\n */
     ack_len = (i32)(p - ack);
     ack_pending = 1;
@@ -725,7 +756,7 @@ static void poll(void)
     i32 n, count = 0, sum = 0;
     char *s, *p, *session, *body, *end, *q, *line;
     u32 seq = 0;
-    int i, idx, err = -1, hello = 0, r;
+    int i, idx, err = -1, reply = REPLY_PLAIN, r;
     const char *why = 0;
 
     if (ack_pending) { deliver_ack(); return; }          /* the batch ran; its answer is not out yet */
@@ -801,7 +832,11 @@ static void poll(void)
         if (t == line) { err = idx; why = "empty"; }
         else if (line_is(line, "hello")) {
             if (write_keytbl() < 0) { err = idx; why = "keytbl"; }
-            else hello = 1;
+            else reply = REPLY_VERSION;
+        } else if (line_is(line, "crash")) {
+            if (count != 1) { err = idx; why = "alone"; }
+            else if (rom_crc != ROM_CRC) { err = idx; why = "rom"; }
+            else { xb_supexec(sv_snapshot_crash); reply = REPLY_CRASH; }
         } else if (line_is(line, "shot")) {
             if (held || keys_held) {
                 err = idx;
@@ -827,7 +862,7 @@ static void poll(void)
         line = e + 1;
     }
     release_all();                                         /* nothing stays held after a batch, ended or failed */
-    make_ack(session, seq, err, why, hello);
+    make_ack(session, seq, err, why, reply);
     deliver_ack();
     return;
 refuse:

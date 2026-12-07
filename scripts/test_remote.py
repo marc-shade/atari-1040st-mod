@@ -4,6 +4,7 @@ Gaps / not covered: nothing here talks to a cartridge. The fake card behaves the
 card.py (and DevOps's rename refusing an existing target with 409, md-devops docs/api.md, read 2026-11-26); a real
 device can differ in timing and in error bodies. RCCHECK.TOS itself is tested in atari/test_remote_hatari.py."""
 import contextlib
+import base64
 import io
 import json
 import os
@@ -398,6 +399,21 @@ class BatchFormatTest(unittest.TestCase):
         for text in (b"", b"RC1 0000abcd 7 maybe 1 2 0\r\n", b"RC2 0000abcd 7 ok 1 2 0\r\n", b"RC1 0000abcd x ok 1 2 0\r\n",
                      b"\xff\xfe"):
             self.assertIsNone(remote.parse_ack(text), text)
+
+    def test_crash_ack_rejects_damaged_and_duplicate_records(self):
+        head = b"RC1 0000abcd 7 ok 1 2 1\r\n"
+        for line in (b"X TOS1", b"X TOS1 ???", b"X TOS1 " + base64.b64encode(bytes(108)),
+                     b"X TOS1 EjRWeA==", b"X TOS1 none\r\nX TOS1 none"):
+            self.assertIsNone(remote.parse_ack(head + line + b"\r\n"), line)
+
+    def test_crash_ack_short_frame(self):
+        raw = bytearray(108)
+        raw[:4] = bytes.fromhex("12345678")
+        raw[0x44] = 4
+        raw[0x4c:0x52] = bytes.fromhex("230000000020")
+        info = remote.decode_crash(base64.b64encode(raw))
+        self.assertEqual((info["exception"], info["sr"], info["pc"]), (4, "2300", "00000020"))
+        self.assertNotIn("access", info)
 
     def test_encode_header_sum(self):
         """encode is make_batch: the header's sum is the 16-bit sum of the bytes after the header line"""
