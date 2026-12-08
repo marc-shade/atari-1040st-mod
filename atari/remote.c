@@ -304,16 +304,18 @@ static void packet(i32 dx, i32 dy)
     evnt_timer(PACE_MS);
 }
 
-/* the 200 Hz system timer (_hz_200, $4BA: supervisor memory) */
-static volatile u32 hz_now;
-static i32 sv_hz200(void)
+/* _hz_200 is supervisor memory. Leave interrupts enabled so it can advance. */
+static i32 sv_wait_mouse_edge(void)
 {
     volatile const u32 *hz = (volatile const u32 *)0x4BAUL;
+    u32 start, polls;
     __asm__ ("" : "+a" (hz));                          /* a plain pointer to GCC: low memory, not "address 0" */
-    hz_now = *hz;
+    start = *hz;
+    for (polls = 0; polls < 100000UL; polls++) {       /* bound the wait if the clock stops */
+        if (*hz - start >= EDGE_TICKS) break;
+    }
     return 0;
 }
-static u32 hz200(void) { xb_supexec(sv_hz200); return hz_now; }
 
 /* after a button edge, wait out the AES double-click time once, so what comes next is neither read as part of that
    click nor placed where the pointer goes next */
@@ -366,7 +368,6 @@ static void button(int bit, int down)
    waits PACE_MS again. */
 static void clicks(int bit, int presses)
 {
-    u32 t0, spins;
     int i, n = 2 * presses;
     for (i = 0; i < n; i++) {
         held = (i & 1) ? held & ~bit : held | bit;
@@ -374,8 +375,7 @@ static void clicks(int bit, int presses)
         if (i >= n - 2) {
             evnt_timer(PACE_MS);
         } else {
-            t0 = hz200();
-            for (spins = 0; hz200() - t0 < EDGE_TICKS && spins < 100000UL; spins++) ;   /* a stopped clock ends it */
+            xb_supexec(sv_wait_mouse_edge);
         }
     }
     edged = 1;
@@ -689,7 +689,7 @@ static i32 sv_snapshot_crash(void)
 {
     volatile const u8 *src = (volatile const u8 *)0x380;
     unsigned i;
-    __asm__ ("" : "+a" (src));  /* target low memory, as in sv_hz200 */
+    __asm__ ("" : "+a" (src));  /* keep the low-memory address in an address register */
     for (i = 0; i < sizeof crash_record; i++) crash_record[i] = src[i];
     return 0;
 }
