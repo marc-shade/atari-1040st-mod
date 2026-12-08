@@ -7,7 +7,8 @@ bench dispatcher, the same C dispatcher the Pico firmware runs. Its port is reac
   usb-direct  the client opens the PTY itself (--tty)
   wifi-relay  relay.py --wifi to a TLS-PSK endpoint, clients through the relay folder (--link)
   wifi-direct the client makes its own TLS-PSK connection (--wifi, key in VS_STUDIO_WIFI_PSK)
-On each: GEM status and a screenshot. On the two relays: launch VS Studio from the A: window, Studio info, a page
+On each: GEM status and a screenshot; on the relays also a screenshot with the File menu dropped (GEMCTL.ACC's live
+shot) and the menu closed again by a click on the desktop (on TOS 1.00 moving off a menu leaves it open). On the two relays: launch VS Studio from the A: window, Studio info, a page
 change, transport play and stop, a Studio screenshot, quit back to GEM. Negative checks: a wrong key fails (not
 "ok"), a command with no port names no relay and is refused, and the key never appears in any output or relay log.
 
@@ -191,6 +192,12 @@ def main():
         def session(port, shots):
             st = stlink("gem", *port, "status")
             assert st.get("ok") and st.get("rez") == 1, st
+            # a dropped menu: GEMCTL.ACC says shot=live, so stlink lets the shot through and the accessory answers
+            assert (st.get("version") or {}).get("shot") == "live", st.get("version")
+            stlink("gem", *port, "move", 84, 4)
+            stlink("gem", *port, "screen", shots / "menu.png")
+            stlink("gem", *port, "click", 600, 190)          # a click on the desktop closes it (moving off does not)
+            assert stlink("gem", *port, "status").get("ok")
             stlink("gem", *port, "screen", shots / "gem.png")
             assert (shots / "gem.png").stat().st_size > 1000
             stlink("gem", *port, "crash")

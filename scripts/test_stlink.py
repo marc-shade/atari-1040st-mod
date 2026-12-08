@@ -38,7 +38,9 @@ if mode == "late" and os.path.basename(sys.argv[0]) == "gem_control.py":
 if "screen" in args:
     open(args[-1], "wb").write(b"\x89PNG stand-in")
 print(json.dumps({"result": "ok", "page": "Arrange", "desk": 0, "strip": 1, "bank": 1, "track": 1, "pending": 0, "prompt": "none", "audio_waiting": 1}
-                 if os.path.basename(sys.argv[0]) == "control.py" else {"ok": True, "x": 10, "y": 20, "rez": 1}))
+                 if os.path.basename(sys.argv[0]) == "control.py" else
+                 {"ok": True, "x": 10, "y": 20, "rez": 1, "version": {"version": "1", "shot": os.environ["STAND_IN_SHOT"]}
+                  if os.environ.get("STAND_IN_SHOT") else None}))
 '''
 
 
@@ -66,9 +68,9 @@ class Link(unittest.TestCase):
                 f.write(CLIENT)
         self.calls = os.path.join(self.tmp, "calls.jsonl")
         keep = {k: os.environ.get(k) for k in ("HOME", "ATARI_VSCONTROL", "ATARI_HOME", "ATARI_VS_LINK", "STAND_IN_LOG", "STAND_IN_MODE",
-                                                 "VS_STUDIO_WIFI_PSK", "PICO_HOST", "VS_STUDIO_DEBUG_LOG")}
+                                                 "STAND_IN_SHOT", "VS_STUDIO_WIFI_PSK", "PICO_HOST", "VS_STUDIO_DEBUG_LOG")}
         self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v) for k, v in keep.items()])
-        for k in ("ATARI_VS_LINK", "STAND_IN_MODE", "VS_STUDIO_WIFI_PSK", "PICO_HOST", "VS_STUDIO_DEBUG_LOG"):
+        for k in ("ATARI_VS_LINK", "STAND_IN_MODE", "STAND_IN_SHOT", "VS_STUDIO_WIFI_PSK", "PICO_HOST", "VS_STUDIO_DEBUG_LOG"):
             os.environ.pop(k, None)
         os.environ.update({"HOME": self.home, "ATARI_VSCONTROL": self.clients, "ATARI_HOME": os.path.join(self.tmp, "data"),
                            "STAND_IN_LOG": self.calls})
@@ -181,6 +183,11 @@ class Clients(Link):
         self.assertEqual(run_main("gem", "screen")[0], stlink.OK)
         self.assertEqual(run_main("gem", "batch", "click 5 5 l", "move 30 2")[0], stlink.OK)
         self.assertEqual(run_main("gem", "screen")[0], stlink.NOTHING)
+        # an accessory whose shot takes no AES lock (GEMCTL.ACC with shot=live) may be shot with the menu open
+        os.environ["STAND_IN_SHOT"] = "live"
+        before = len(self.client_calls())
+        self.assertEqual(run_main("gem", "screen")[0], stlink.OK)
+        self.assertEqual([c[-1] for c in self.client_calls()[before:]][:1], ["status"])  # asked first, then shot
 
     def test_wrong_arguments_run_no_client(self):
         self.relay(os.path.join(self.home, "vs-studio-link"))

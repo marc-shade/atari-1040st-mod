@@ -309,6 +309,19 @@ def menu_after(action, rest, bar, before):
     return state
 
 
+def live_shot(folder, port):
+    """-> True when the accessory says its shot takes no AES lock ("shot=live" in its version line, GEMCTL.ACC since
+    2026-12-08), so a screen is safe with a menu dropped. One status round trip, only when a menu may be dropped."""
+    try:
+        r = subprocess.run(["/usr/bin/python3", os.path.join(folder, "sidecart", "gem_control.py"), *port,
+                            "--bench", bench_dir(), "status"],
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, cwd=folder)
+        reply = json.loads(r.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.TimeoutExpired, ValueError, IndexError):
+        return False
+    return r.returncode == 0 and isinstance(reply, dict) and (reply.get("version") or {}).get("shot") == "live"
+
+
 def check_args(table, action, rest):
     if action not in table:
         return f"unknown action {action!r}: {' | '.join(table)}"
@@ -350,11 +363,12 @@ def run_client(channel, argv):
         png = os.path.abspath(os.path.expanduser(rest[0])) if rest else shot_path(channel)
         rest = [png]
     key = " ".join(port)
-    if channel == "gem" and action == "screen" and key in menu_state():
+    if channel == "gem" and action == "screen" and key in menu_state() and not live_shot(folder, port):
         at = menu_state()[key]
         emit("error", error=(f"gem screen: the pointer was left on the menu bar at {at.get('x')},{at.get('y')}, so a menu is "
-                             "probably dropped; a screenshot would park GEMCTL.ACC in wind_update until the real mouse leaves "
-                             "the menu. Click a menu item (or the desktop) first."))
+                             "probably dropped, and this GEMCTL.ACC takes the AES lock for a shot (no shot=live in its version), "
+                             "so a screenshot would park it until the real mouse leaves the menu. Click a menu item (or the "
+                             "desktop) first, or install the GEMCTL.ACC built since 2026-12-08."))
         return NOTHING
     cmd = ["/usr/bin/python3", script, *port]
     if channel == "gem":

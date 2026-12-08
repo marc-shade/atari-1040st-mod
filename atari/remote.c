@@ -22,7 +22,8 @@
  *   RC1 <session> <seq> ok|err <mouse x> <mouse y> <rez>
  *   [E <index> <reason word>]        index 0: the header (reason header, count or sum); 1-based: the first command
  *                                    that failed, none after it run
- *   [V REMOTE 1 rom=<crc> inject=rom|ring|none menu=<id> shift=<Kbshift, 2 hex> buttons=<held-button mask>]
+ *   [V REMOTE 1 rom=<crc> inject=rom|ring|none menu=<id> shift=<Kbshift, 2 hex> buttons=<held-button mask>[ shot=live]]
+ *   (shot=live: built with REMOTE_LIVE_SCREEN, as GEMCTL.ACC is; its shot takes no AES lock)
  *                                    (after hello; buttons is graf_mkstate's mask: bit 0 left, bit 1 right)
  * ACK.TXT is written as ACK.TMP, then an old ACK.TXT is deleted (GEMDOS rename refuses an existing name), then
  * ACK.TMP is renamed. An odd-sized ACK gets one space before its last "\r\n" (GEMDRIVE writes even counts only).
@@ -642,6 +643,9 @@ static char *put_version(char *p)
     p = put_hex(p, (u32)sh & 0xff, 2);
     p = put_str(p, " buttons=");
     p = put_num(p, ms[2] & 3);
+#ifdef REMOTE_LIVE_SCREEN
+    p = put_str(p, " shot=live");                     /* shot takes no AES lock: safe while a menu is dropped */
+#endif
     return put_str(p, "\r\n");
 }
 
