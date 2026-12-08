@@ -51,7 +51,7 @@ const TOOL_DESCRIPTION =
 const FIELD_DOCS: Record<string, { type: string; description: string; items?: { type: string } }> = {
   app: { type: 'string', description: 'cart_launch / install / update / delete: devops, files, studio, dongle, rom, debug, mdnet, or a uuid' },
   key: { type: 'string', description: 'cart_set: HOSTNAME, SD_BAUD_RATE_KB, WIFI_COUNTRY, WIFI_POWER or WIFI_RSSI' },
-  value: { type: 'string', description: 'cart_set: the new value; cam_zoom: on or off (nothing switches it); vs_emulator: start, stop or status' },
+  value: { type: 'string', description: 'cart_set: the new value; cam_zoom: on or off (nothing switches it); vs_emulator: start, stop or status; vs_ctl: the Studio action (info, page, desk, transport, click, drag, hold, move, release, key, joy, confirm, screen)' },
   confirm: { type: 'boolean', description: 'true to go ahead with an action that deletes, overwrites, replaces an app, changes a cartridge setting or resets a device' },
   remote: { type: 'string', description: 'a path on the card: for card_* inside the GEMDRIVE folder (/FLOPPIES/X.ST is D:\\FLOPPIES\\X.ST), for fm_* on the whole card (/devops/FLOPPIES/X.ST); probe_pull: the report (default /STPROBE.TXT)' },
   to: { type: 'string', description: 'a destination: card_mv the new path; fm_copy / move / imgget / unzip the destination folder; img_add the folder inside the image; target: emu or st' },
@@ -92,7 +92,7 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   rez: { type: 'string', description: 'st_res: low or med' },
   address: { type: 'string', description: 'st_jump / st_ramload: an address in the ST\'s RAM, such as 0x40000' },
   size: { type: 'number', description: 'st_ramload: bytes to load when not the whole file' },
-  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot / emu_shot: optional host PNG path; cam_shot: optional host JPEG path (one camera)' },
+  out: { type: 'string', description: 'usb_image / img_new / img_msa2st / img_st2msa: the file to write; img_extract: the folder to fill; rc_shot / emu_shot / gem_shot / vs_ctl screen: optional host PNG path; cam_shot: optional host JPEG path (one camera)' },
   format: { type: 'boolean', description: 'st_write: format each track before writing it (9 or 10 sectors per track)' },
   noverify: { type: 'boolean', description: 'st_write / usb_write: skip the read-back of each track' },
   files: { type: 'array', items: { type: 'string' }, description: 'img_add: host files to copy onto the image' },
@@ -116,16 +116,19 @@ const FIELD_DOCS: Record<string, { type: string; description: string; items?: { 
   report: { type: 'string', description: 'probe_show / probe_diff: a stored report: latest, -2, a source name such as hatari-tos100, a stored name, or a file' },
   all: { type: 'boolean', description: 'probe_diff: also compare timers, clocks and measured rates' },
   source: { type: 'string', description: 'probe_import / probe_pull: the name the report is stored under, such as studio or hatari-tos100' },
-  x: { type: 'integer', description: 'rc_* / emu_* move, click, dclick, drag: horizontal pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
-  y: { type: 'integer', description: 'rc_* / emu_* move, click, dclick, drag: vertical pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
+  x: { type: 'integer', description: 'rc_* / emu_* / gem_* move, click, dclick, drag, gem_launch, vs_ctl click/drag: horizontal pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
+  y: { type: 'integer', description: 'rc_* / emu_* / gem_* move, click, dclick, drag, gem_launch, vs_ctl click/drag: vertical pixel coordinate from the rc_shot / emu_shot PNG, at least 0' },
   x2: { type: 'integer', description: 'rc_drag / emu_drag: destination horizontal pixel coordinate, at least 0' },
   y2: { type: 'integer', description: 'rc_drag / emu_drag: destination vertical pixel coordinate, at least 0' },
-  text: { type: 'string', description: 'rc_type / emu_type: non-empty text to type' },
-  scancode: { type: 'string', description: 'rc_key / rc_tap / emu_key / emu_tap: Atari key scancode, one or two hex digits' },
+  text: { type: 'string', description: 'rc_type / emu_type / gem_type: non-empty text to type; vs_ctl: the page, desk, transport or key name, the joystick inputs or "yes record" for confirm' },
+  scancode: { type: 'string', description: 'rc_key / rc_tap / emu_key / emu_tap / gem_tap: Atari key scancode, one or two hex digits' },
   edge: { type: 'string', description: 'rc_key / emu_key: down (press) or up (release)' },
   mods: { type: 'string', description: 'rc_tap / emu_tap: optional modifier letters s (Shift), c (Control), a (Alternate), e.g. sc' },
   button: { type: 'string', description: 'rc_click / emu_click: left (default) or right' },
-  commands: { type: 'array', items: { type: 'string' }, description: 'rc_batch: one or more raw protocol commands, one non-empty line per string' },
+  link: { type: 'string', description: 'gem_* / vs_ctl: the relay folder to use (default ATARI_VS_LINK, else the one live relay of ~/vs-studio-link, ~/vs-wifi-link and a vs emulator started with control)' },
+  ref: { type: 'string', description: 'vs_build: the branch, tag or commit of VS Studio\'s repository to build (default main)' },
+  control: { type: 'boolean', description: 'vs_emulator start: boot the SidecarTridge control build (VSCTRL.ST) with an emulated cartridge and its relay, for gem_* and vs_ctl' },
+  commands: { type: 'array', items: { type: 'string' }, description: 'rc_batch / gem_batch: raw protocol commands, one non-empty line per string; vs_ctl: the words after its action (page arrange, click 112 5, joy up fire)' },
   group: { type: 'string', description: `help: one of ${GROUPS.map(g => g.key).join(', ')}` },
 }
 
@@ -137,7 +140,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: COMMAND,
       description: 'Atari 1040ST: the cartridge and its apps, the card, the DevOps runner, ST computer use, an emulated ST (Hatari), floppies (drive A:, USB, images), the STUDIO menu, the music library, the bench cameras, VS Studio and the VS-1680 emulator',
-      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | cam | vs | usb | img | menu | studio | lib | midi | rig | view | target emu|st | stop | help [group]',
+      argumentHint: 'status | cart | card | fm | st | probe | rc | emu | cam | vs | gem | usb | img | menu | studio | lib | midi | rig | view | target emu|st | stop | help [group]',
     })
     await $.tool.register({
       name: TOOL,

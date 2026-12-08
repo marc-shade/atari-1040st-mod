@@ -289,6 +289,10 @@ export type VsFile = { path: string; bytes: number; sha256: string; mtime: numbe
 export type VsStudio = {
   dir: string
   found: boolean
+  /** the ref and commit of VS Studio's repository this build was exported from (vs build), absent for a folder built in place */
+  ref?: { ref: string; sha: string; date: string; subject: string }
+  /** the SidecarTridge control disk (VSCTRL.ST with GEMCTL.ACC) beside the build */
+  control?: VsFile
   prg?: VsFile
   image?: VsFile
   /** source files changed after the program was built */

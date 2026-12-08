@@ -8,7 +8,7 @@ release where the mod's other verbs find it, and starts or stops the desktop ben
   vstudio.py build             run the folder's own build_studio.py, then report the new build
   vstudio.py stage             copy VSTUDIO.ST to floppies/ under the data folder and unpack its files to
                                vstudio/release/ there (what `emu start VSTUDIO.ST`, `card put` and `card sync` take)
-  vstudio.py emulator start [--sync Clock|MTC] | stop | status
+  vstudio.py emulator start [--sync Clock|MTC] [--control] | stop | status
                                the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two
                                windows on this host's desktop (a user unit); status also gives what the virtual
                                recorder last wrote of itself (transport, 16 tracks) and its last MIDI packets
@@ -102,8 +102,59 @@ def setting(key, default):
     return os.environ.get(key) or settings_file().get(key) or default
 
 
+LEGACY_DIR = "~/atari-st/vs1680"
+CONTROL_IMAGE = "VSCTRL.ST"  # the SidecarTridge control build (build_studio.py --sidecart-control C), GEMCTL.ACC added
+
+
+def repo_dir():
+    """VS Studio's git repository (Codex's checkouts are worktrees of it); builds are exported from it by ref"""
+    return os.path.expanduser(setting("ATARI_VSTUDIO_GIT", "~/Projects/vs-studio"))
+
+
+def export_dir():
+    return os.path.join(atari_home(), "vstudio", "src")
+
+
+def export_ref():
+    """-> {"repo","ref","sha","subject","date","control","built"} of the build `vs build` exported, or None"""
+    with contextlib.suppress(OSError, ValueError):
+        with open(os.path.join(export_dir(), ".vsref.json"), encoding="utf-8") as f:
+            got = json.load(f)
+        if isinstance(got, dict) and got.get("sha"):
+            return got
+    return None
+
+
 def source_dir():
-    return setting("ATARI_VSTUDIO", os.path.expanduser("~/atari-st/vs1680"))
+    """ATARI_VSTUDIO when set (a folder built in place, as before); else the export `vs build` made from the git
+    repository; else the old folder ~/atari-st/vs1680"""
+    named = setting("ATARI_VSTUDIO", "")
+    if named:
+        return os.path.expanduser(named)
+    if export_ref():
+        return export_dir()
+    return os.path.expanduser(LEGACY_DIR)
+
+
+def git(*args, timeout=30):
+    """git in the repository -> stdout, or None"""
+    try:
+        r = subprocess.run(["git", "-C", repo_dir(), *args], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def repo_heads():
+    """the repository's local branches and tags: [{"ref","sha","date","subject"}], newest first"""
+    out = git("for-each-ref", "--sort=-creatordate", "--format=%(refname:short)\t%(objectname:short)\t%(creatordate:short)\t%(subject)",
+              "refs/heads", "refs/tags")
+    rows = []
+    for line in (out or "").splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) == 4:
+            rows.append({"ref": parts[0], "sha": parts[1], "date": parts[2], "subject": parts[3][:100]})
+    return rows
 
 
 def atari_home():
@@ -615,15 +666,20 @@ def verb_emulator(rest):
         log(f"VS-1680 emulator: {st}" + (f" ({text})" if code != 0 and text else ""))
         return OK if st in ("inactive", "failed") else FAILED
     if what == "start":
-        sync = "Clock"
-        if len(rest) == 3 and rest[1] == "--sync" and rest[2] in ("Clock", "MTC"):
-            sync = rest[2]
-        elif len(rest) != 1:
-            emit("error", error="vstudio.py emulator start [--sync Clock|MTC]")
-            return BAD_ARGS
+        sync, control, words = "Clock", False, rest[1:]
+        while words:
+            if words[0] == "--sync" and len(words) > 1 and words[1] in ("Clock", "MTC"):
+                sync, words = words[1], words[2:]
+            elif words[0] == "--control":
+                control, words = True, words[1:]
+            else:
+                emit("error", error="vstudio.py emulator start [--sync Clock|MTC] [--control]")
+                return BAD_ARGS
         script = os.path.join(folder, "virtual_vs.py")
-        if not os.path.exists(script) or not os.path.exists(os.path.join(folder, IMAGE)):
-            emit("error", error=f"the VS-1680 emulator needs virtual_vs.py and {IMAGE} in {folder}")
+        disk = os.path.join(folder, CONTROL_IMAGE if control else IMAGE)
+        if not os.path.exists(script) or not os.path.exists(disk):
+            emit("error", error=f"the VS-1680 emulator needs virtual_vs.py and {os.path.basename(disk)} in {folder}" +
+                 (": /atari vs build --ref feature/sidecart-control makes the control build" if control else ""))
             return NOTHING
         if bench_state() in ("active", "activating"):
             emulator_report()
@@ -631,8 +687,13 @@ def verb_emulator(rest):
             return OK
         os.makedirs(sessions_dir(), mode=0o700, exist_ok=True)
         new = tempfile.mkdtemp(prefix="session.", dir=sessions_dir())
-        code, text = user_systemd(["systemd-run", "--user", "--collect", f"--unit={UNIT}", "/usr/bin/python3", "-u", script,
-                                   "--run-dir", new, "--sync", sync])
+        extra = []
+        if control:
+            # the emulated cartridge's relay logs to the session folder, not the bench's shared remote.jsonl
+            extra = ["--disk", disk, "--sidecart-control"]
+        code, text = user_systemd(["systemd-run", "--user", "--collect", f"--unit={UNIT}",
+                                   *([f"--setenv=VS_STUDIO_DEBUG_LOG={new}/remote.jsonl"] if control else []),
+                                   "/usr/bin/python3", "-u", script, "--run-dir", new, "--sync", sync, *extra])
         time.sleep(2.5)
         st = bench_state()
         if code != 0 or st not in ("active", "activating"):
@@ -642,7 +703,8 @@ def verb_emulator(rest):
             return FAILED
         emulator_report()
         log(f"started with {sync} sync: Hatari and the virtual recorder open as two windows on this host's desktop; "
-            f"double-click {PRG} in Hatari's drive A window")
+            f"double-click {PRG} in Hatari's drive A window" +
+            (f"; Linux control through the emulated cartridge at {new}/studio.link: /atari gem status, /atari gem launch X Y, /atari vs ctl info" if control else ""))
         return OK
     emit("error", error="vstudio.py emulator start [--sync Clock|MTC] | stop | status")
     return BAD_ARGS
@@ -665,13 +727,26 @@ def report(with_bench=True):
     bench = bench_state() if with_bench else "unknown"
     manual = os.path.join(folder, MANUAL)
     results = os.path.join(folder, RESULTS)
+    ref = export_ref() if folder == export_dir() else None
+    heads = repo_heads()
+    control = file_info(os.path.join(folder, CONTROL_IMAGE))
     emit("vstudio", dir=folder, found=True, prg=prg, image=image, stale=stale, missing_tools=missing, builder=os.path.exists(os.path.join(folder, "build_studio.py")),
+         ref=ref, heads=heads[:6], control=control,
          staged=staged, staged_same=bool(staged and image and staged["sha256"] == image["sha256"]), release=rel if release else None, release_files=len(release),
          emulator=bench, manual=manual if os.path.exists(manual) else None, results=results if os.path.exists(results) else None)
     if not prg or not image:
         log(f"VS Studio: {folder} holds no build yet ({PRG} {'there' if prg else 'missing'}, {IMAGE} {'there' if image else 'missing'}): /atari vs build")
         return NOTHING
     log(f"VS Studio in {folder}")
+    if ref:
+        log(f"  built from {ref['ref']} at {ref['sha'][:7]} ({ref['date']}: {ref['subject'][:90]}) of {ref['repo']}")
+        moved = [h for h in heads if h["ref"] == ref["ref"] and not ref["sha"].startswith(h["sha"])]
+        if moved:
+            log(f"  {ref['ref']} has moved on to {moved[0]['sha']} ({moved[0]['date']}: {moved[0]['subject'][:80]}): /atari vs build --ref {ref['ref']}")
+    elif folder == os.path.expanduser(LEGACY_DIR) and heads:
+        log(f"  this is the old folder; VS Studio's repository is {repo_dir()}: /atari vs build builds a ref of it (default main)")
+    if heads:
+        log("  repository: " + "; ".join(f"{h['ref']} {h['sha']} {h['date']}" for h in heads[:4]))
     log(f"  {PRG}  {prg['bytes']} bytes, built {when(prg['mtime'])}, sha256 {prg['sha256']}")
     log(f"  {IMAGE}   {image['bytes']} bytes, built {when(image['mtime'])}, sha256 {image['sha256']}")
     log("  sources: " + (f"{len(stale)} changed since that build ({', '.join(stale[:6])}{', ...' if len(stale) > 6 else ''}): /atari vs build" if stale else "none changed since that build"))
@@ -679,30 +754,122 @@ def report(with_bench=True):
         log(f"  staged: {staged['path']} is this build" + (f"; its {len(release)} files are in {rel}" if release else "; its files are not unpacked (/atari vs stage)"))
     else:
         log(f"  staged: {'an older build is' if staged else 'nothing is'} in {staged_image()}: /atari vs stage")
+    if control:
+        log(f"  {CONTROL_IMAGE} {control['bytes']} bytes, sha256 {control['sha256'][:16]}...: the SidecarTridge control build with GEMCTL.ACC (vs emulator start --control boots it)")
     log("  builder tools: " + ("all found" if not missing else f"missing {', '.join(missing)}"))
     if with_bench:
         log(f"  VS-1680 emulator: {bench}" + (" (/atari vs emulator status shows the recorder)" if bench == "active" else ""))
     return OK
 
 
-def verb_build():
-    folder = source_dir()
+def run_builder(folder, *args):
+    """run the folder's build_studio.py -> exit code (its last lines logged)"""
     builder = os.path.join(folder, "build_studio.py")
-    if not os.path.exists(builder):
-        emit("error", error=f"no build_studio.py in {folder}")
-        return NOTHING
-    log(f"running {builder}")
+    log(f"running {builder}" + (f" {' '.join(args)}" if args else ""))
     try:
-        r = subprocess.run(["/usr/bin/python3", builder], cwd=folder, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
+        r = subprocess.run(["/usr/bin/python3", builder, *args], cwd=folder, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         emit("error", error="the builder did not end in 10 minutes")
-        return FAILED
-    for line in (r.stdout + r.stderr).strip().splitlines()[-25:]:
+        return 124
+    lines = [x for x in (r.stdout + r.stderr).strip().splitlines() if "RWX permissions" not in x and "GNU-stack" not in x and "deprecated" not in x]
+    for line in lines[-12:]:
         log("  " + line[:300])
+    return r.returncode
+
+
+def control_disk(folder):
+    """VSCTRL.ST (the SidecarTridge control build) with GEMCTL.ACC added from this mod's atari/build.sh, so a Hatari
+    bench or a floppy boot has the GEM accessory on A: while C: holds its mailbox -> True when made"""
+    if run_builder(folder, "--sidecart-control", "C") != 0 or not os.path.exists(os.path.join(folder, CONTROL_IMAGE)):
+        emit("error", error=f"the control build ({CONTROL_IMAGE}) failed")
+        return False
+    out = os.path.join(folder, ".gemctl")
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        r = subprocess.run(["bash", os.path.join(here, "atari", "build.sh"), out, "gemctl"], capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        if r.returncode == 0:
+            r = subprocess.run(["mcopy", "-o", "-i", os.path.join(folder, CONTROL_IMAGE), os.path.join(out, "GEMCTL.ACC"), "::GEMCTL.ACC"],
+                               capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        emit("error", error=f"GEMCTL.ACC: {e}")
+        return False
     if r.returncode != 0:
-        emit("error", error=f"the builder ended with exit {r.returncode}; the build in {folder} is as it was")
+        emit("error", error=f"GEMCTL.ACC was not built or not added to {CONTROL_IMAGE}: {(r.stdout + r.stderr).strip()[-300:]}")
+        return False
+    log(f"  {CONTROL_IMAGE}: the control build, with GEMCTL.ACC (this mod's atari/build.sh gemctl) on A:")
+    return True
+
+
+def build_in_place(folder):
+    if not os.path.exists(os.path.join(folder, "build_studio.py")):
+        emit("error", error=f"no build_studio.py in {folder}")
+        return NOTHING
+    code = run_builder(folder)
+    if code != 0:
+        emit("error", error=f"the builder ended with exit {code}; the build in {folder} is as it was")
         return FAILED
     log("the builder ended with exit 0 (it compares the program on the image with the one it linked; it runs no Hatari suite)")
+    return report(with_bench=False)
+
+
+def verb_build(rest):
+    """build from a ref of the git repository in an export of its own: a checkout someone works in is never written"""
+    named = setting("ATARI_VSTUDIO", "")
+    if named:
+        if rest:
+            emit("error", error=f"ATARI_VSTUDIO names {named}, built in place: --ref needs it unset")
+            return BAD_ARGS
+        return build_in_place(os.path.expanduser(named))
+    ref = setting("ATARI_VSTUDIO_REF", "main")
+    if len(rest) == 2 and rest[0] == "--ref" and rest[1]:
+        ref = rest[1]
+    elif rest:
+        emit("error", error="vstudio.py build [--ref REF]")
+        return BAD_ARGS
+    if ref.startswith("-"):
+        emit("error", error=f"not a ref: {ref}")
+        return BAD_ARGS
+    sha = (git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}") or "").strip()
+    if not sha:
+        heads = ", ".join(h["ref"] for h in repo_heads()[:8])
+        emit("error", error=f"no ref {ref!r} in {repo_dir()} (ATARI_VSTUDIO_GIT)" + (f"; it has {heads}" if heads else ": not a git repository"))
+        return NOTHING
+    date, subject = ((git("log", "-1", "--format=%cs%x09%s", sha) or "").strip().split("\t", 1) + [""])[:2]
+    work = export_dir() + ".new"
+    shutil.rmtree(work, ignore_errors=True)
+    os.makedirs(work)
+    log(f"exporting {ref} ({sha[:7]} {date} {subject[:80]}) from {repo_dir()} to {export_dir()}")
+    try:
+        arch = subprocess.Popen(["git", "-C", repo_dir(), "archive", sha], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+        untar = subprocess.run(["tar", "-x", "-C", work], stdin=arch.stdout, capture_output=True, timeout=120)
+        arch.stdout.close()
+        if arch.wait(timeout=60) != 0 or untar.returncode != 0:
+            raise OSError(untar.stderr.decode(errors="replace")[-200:] or "git archive failed")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        emit("error", error=f"export failed: {e}")
+        return FAILED
+    if not os.path.exists(os.path.join(work, "build_studio.py")):
+        shutil.rmtree(work, ignore_errors=True)
+        emit("error", error=f"{ref} has no build_studio.py")
+        return NOTHING
+    code = run_builder(work)
+    if code != 0 or not os.path.exists(os.path.join(work, PRG)):
+        shutil.rmtree(work, ignore_errors=True)
+        emit("error", error=f"the builder ended with exit {code}; the export in {export_dir()} is as it was")
+        return FAILED
+    control = os.path.exists(os.path.join(work, "sidecart", "control.py"))
+    made = control_disk(work) if control else False
+    with open(os.path.join(work, ".vsref.json"), "w", encoding="utf-8") as f:
+        json.dump({"repo": repo_dir(), "ref": ref, "sha": sha, "date": date, "subject": subject, "control": made, "built": round(time.time())}, f)
+    old = export_dir() + ".old"
+    shutil.rmtree(old, ignore_errors=True)
+    with contextlib.suppress(FileNotFoundError):
+        os.replace(export_dir(), old)
+    os.replace(work, export_dir())
+    shutil.rmtree(old, ignore_errors=True)
+    log(f"built {ref} at {sha[:7]}" + (f"; {CONTROL_IMAGE} too (Linux control: /atari vs link)" if made else "; no SidecarTridge control in this ref") +
+        " (the builder compares the program on the image with the one it linked; it runs no Hatari suite)")
     return report(with_bench=False)
 
 
@@ -747,8 +914,8 @@ def main(argv):
     verb, rest = (argv[0] if argv else ""), argv[1:]
     if verb == "status" and not rest:
         return report()
-    if verb == "build" and not rest:
-        return verb_build()
+    if verb == "build":
+        return verb_build(rest)
     if verb == "stage" and not rest:
         return verb_stage()
     if verb in ("emulator", "bench"):

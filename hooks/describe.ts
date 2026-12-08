@@ -106,6 +106,8 @@ export function describe(ev: Ev): string[] {
   switch (ev.ev) {
     case 'error': return [`ERROR: ${s(ev.error ?? ev.reason, 'unknown error')}`]
     case 'log': return [s(ev.text)]
+    // stlink.py: its log lines carry the words; these two are the data the tool's caller can read
+    case 'link': case 'link_reply': return []
     case 'debug': return [`ST: ${s(ev.text)}`]
     case 'track': case 'progress': case 'progress_card': case 'install_progress': case 'debug_open': case 'runner_unload':
     case 'watch_start': return []

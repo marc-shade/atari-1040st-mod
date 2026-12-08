@@ -363,6 +363,30 @@ class Emulator(Folder):
         self.assertEqual(next(e for e in events if e["ev"] == "vs_emulator")["state"], "active")
         self.assertIn("started with MTC sync", texts(events)[-1])
 
+    def test_start_with_control_boots_the_control_disk_with_the_emulated_cartridge_and_its_own_relay_log(self):
+        self.ready()
+        self.write(vstudio.CONTROL_IMAGE, b"control image")
+        self.systemd.states = ["inactive", "active"]
+        code, events = run_main("emulator", "start", "--control", "--sync", "MTC")
+        self.assertEqual(code, vstudio.OK)
+        (call,) = self.systemd.ran("systemd-run")
+        sessions = os.path.join(self.home, ".local", "state", "atari-vs1680")
+        (new,) = os.listdir(sessions)
+        run = os.path.join(sessions, new)
+        self.assertEqual(call, ["systemd-run", "--user", "--collect", f"--unit={vstudio.UNIT}", f"--setenv=VS_STUDIO_DEBUG_LOG={run}/remote.jsonl",
+                                "/usr/bin/python3", "-u", os.path.join(self.src, "virtual_vs.py"), "--run-dir", run, "--sync", "MTC",
+                                "--disk", os.path.join(self.src, vstudio.CONTROL_IMAGE), "--sidecart-control"])
+        self.assertIn(f"{run}/studio.link", texts(events)[-1])
+
+    def test_start_with_control_and_no_control_build_starts_nothing(self):
+        self.ready()
+        self.systemd.states = ["inactive"]
+        code, events = run_main("emulator", "start", "--control")
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertEqual(self.systemd.ran("systemd-run"), [])
+        self.assertIn("vs build --ref feature/sidecart-control", events[-1]["error"])
+        self.assertEqual(run_main("emulator", "start", "--colour")[0], vstudio.BAD_ARGS)
+
     def test_start_defaults_to_clock_sync(self):
         self.ready()
         self.systemd.states = ["inactive", "active"]
@@ -708,3 +732,68 @@ class Transport(Folder):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class GitBuild(Folder):
+    """vs build from a ref of a git repository: exported, built there, the checkout never written"""
+
+    def setUp(self):
+        super().setUp()
+        os.environ.pop("ATARI_VSTUDIO", None)
+        self.repo = os.path.join(self.tmp, "vs-studio")
+        os.makedirs(self.repo)
+        os.environ["ATARI_VSTUDIO_GIT"] = self.repo
+        self.addCleanup(os.environ.pop, "ATARI_VSTUDIO_GIT", None)
+        self.git("init", "-q", "-b", "main")
+        self.commit("import os\nopen('VSTUDIO.PRG','wb').write(b'ONE')\nopen('VSTUDIO.ST','wb').write(b'IMAGE1')\n", "first")
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.repo, "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True)
+
+    def commit(self, builder, subject):
+        with open(os.path.join(self.repo, "build_studio.py"), "w") as f:
+            f.write(builder)
+        self.git("add", "build_studio.py")
+        self.git("commit", "-q", "-m", subject)
+
+    def test_build_exports_the_ref_builds_it_there_and_status_names_the_commit(self):
+        code, events = run_main("build")
+        self.assertEqual(code, vstudio.OK)
+        export = vstudio.export_dir()
+        self.assertEqual(vstudio.source_dir(), export)
+        with open(os.path.join(export, "VSTUDIO.PRG"), "rb") as f:
+            self.assertEqual(f.read(), b"ONE")
+        self.assertFalse(os.path.exists(os.path.join(self.repo, "VSTUDIO.PRG")), "the checkout is never written")
+        ref = vstudio.export_ref()
+        self.assertEqual((ref["ref"], ref["subject"], ref["control"]), ("main", "first", False))
+        report = next(e for e in events if e["ev"] == "vstudio")
+        self.assertEqual(report["ref"]["sha"], ref["sha"])
+        self.assertTrue(any(t.startswith("  built from main at ") for t in texts(events)))
+        # the ref moves on: status says so and names the build that would follow it
+        self.commit("import os\nopen('VSTUDIO.PRG','wb').write(b'TWO')\nopen('VSTUDIO.ST','wb').write(b'IMAGE2')\n", "second")
+        code, events = run_main("status")
+        self.assertTrue(any("main has moved on to" in t and "/atari vs build --ref main" in t for t in texts(events)))
+        self.assertEqual(run_main("build", "--ref", "main")[0], vstudio.OK)
+        with open(os.path.join(export, "VSTUDIO.PRG"), "rb") as f:
+            self.assertEqual(f.read(), b"TWO")
+        self.assertFalse(os.path.exists(export + ".new") or os.path.exists(export + ".old"))
+
+    def test_an_unknown_ref_or_a_failing_build_leaves_the_export_as_it_was(self):
+        self.assertEqual(run_main("build")[0], vstudio.OK)
+        before = vstudio.export_ref()["sha"]
+        code, events = run_main("build", "--ref", "no-such-branch")
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertIn("no ref 'no-such-branch'", events[-1]["error"])
+        self.assertIn("main", events[-1]["error"])
+        self.commit("import sys\nsys.exit(3)\n", "broken")
+        code, events = run_main("build")
+        self.assertEqual(code, vstudio.FAILED)
+        self.assertEqual(vstudio.export_ref()["sha"], before)
+        self.assertEqual(run_main("build", "--ref", "--upload-pack=x")[0], vstudio.BAD_ARGS)
+
+    def test_a_folder_named_in_atari_vstudio_is_built_in_place_and_takes_no_ref(self):
+        os.environ["ATARI_VSTUDIO"] = self.src
+        self.assertEqual(vstudio.source_dir(), self.src)
+        self.assertEqual(run_main("build", "--ref", "main")[0], vstudio.BAD_ARGS)

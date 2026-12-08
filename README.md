@@ -50,9 +50,12 @@ with `marc-shade/atari-1040st-mod`, then Add plugin.
   as `/TOOLS/EMUTOS.PRG` (used here: `emu256us.prg` from EmuTOS 1.4, not shipped). Both verbs start it first,
   because programs the DevOps runner starts under that ROM crashed here.
 - For `cam`: V4L2 cameras, `ffmpeg`, and Pillow for `/usr/bin/python3`.
-- For `vs`: the VS Studio source folder (not shipped). `vs build` needs what its builder needs (here the m68k cross
-  toolchain and `mtools`); `vs stage` needs `mcopy`; `vs emulator` needs Hatari, a desktop session and the user's
-  systemd.
+- For `vs`: VS Studio's git repository (not shipped; `ATARI_VSTUDIO_GIT`, default `~/Projects/vs-studio`). `vs build`
+  needs `git` and what its builder needs (here the m68k cross toolchain and `mtools`); `vs stage` needs `mcopy`;
+  `vs emulator` needs Hatari, a desktop session and the user's systemd.
+- For `gem`, `vs link` and `vs ctl`: VS Studio's control branch checked out (`ATARI_VSCONTROL`, default
+  `~/Projects/vs-studio-control`; its `sidecart/` clients are run as they are), Pillow for `/usr/bin/python3`, and on
+  the real ST its SidecarTridge control firmware and a relay started by the operator (`/atari vs guide`).
 - For `studio build`: STUDIO.PRG in `tools/` (`bash atari/build.sh ~/atari-st/tools studio`) and your own boot
   disk recipe at `build/mkstudio.sh` in the data folder. It is called with the image path to write.
 - For `lib`: your own software library folder. No software is shipped. Its `titles.tsv` has the columns category, dir, title,
@@ -77,6 +80,11 @@ settings file, else the default. `/atari status` prints what was chosen and from
 | `home` | `ATARI_HOME` | `~/atari-st` | the data folder on this host |
 | `library` | `ATARI_LIBRARY` | `software/` in the data folder | the software library |
 | `workers` | `ATARI_WORKERS` | `scripts/` of the installed mod | the Python workers |
+| | `ATARI_VSTUDIO_GIT` | `~/Projects/vs-studio` | VS Studio's git repository; `vs build` exports a ref of it |
+| | `ATARI_VSTUDIO_REF` | `main` | the ref `vs build` takes when `--ref` is not given |
+| | `ATARI_VSTUDIO` | not set | a folder to build in place instead (the old behaviour; `~/atari-st/vs1680` is used when nothing was built yet) |
+| | `ATARI_VSCONTROL` | `~/Projects/vs-studio-control` | the checkout whose `sidecart/control.py` and `gem_control.py` `vs ctl` and `gem` run |
+| | `ATARI_VS_LINK` | not set | the relay folder `vs ctl` and `gem` use; else the one live relay of `~/vs-studio-link`, `~/vs-wifi-link` and a `vs emulator start --control` |
 
 The settings file is `~/.config/atari-1040st/settings.env`, one `KEY=VALUE` per line:
 
@@ -389,23 +397,43 @@ programs that are not part of this repository; the mod only reads the files they
 ## VS Studio and the VS-1680 emulator
 
 VS Studio (`VSTUDIO.PRG`) is a program for the ST that controls a Roland VS-1680 over MIDI: transport by MMC, the
-mixer by control changes and SysEx. Its sources, its builder and its virtual VS-1680 live in their own folder
-(`ATARI_VSTUDIO`, default `~/atari-st/vs1680`), not in this repository. The mod reports the build, stages it,
-puts it on the card and runs it; it changes nothing in that folder except by running the folder's own builder.
+mixer by control changes and SysEx. Its sources, its builder and its virtual VS-1680 live in their own git repository
+(`ATARI_VSTUDIO_GIT`, default `~/Projects/vs-studio`; GitHub marc-shade/vs-studio), not in this repository. `vs build`
+exports a ref of it to `vstudio/src/` in the data folder and builds there, so no checkout anyone works in is written;
+the mod reports that build, stages it, puts it on the card and runs it.
 The pane's **VS-1680** view (hotkey 8) shows the build and, while the VS-1680 emulator runs, its recorder live.
 The `atari` tool has the same verbs as `vs_*` actions.
 
 | `/atari vs` verb | What it does |
 | --- | --- |
-| `status` | The build: program and disk image with size, time and sha256, sources changed since, the staged copy, the builder's tools, whether the VS-1680 emulator runs. |
-| `build` | Run the folder's `build_studio.py` as a job and report the new build. It runs none of the folder's Hatari suites. |
+| `status` | The build: the ref and commit it came from and whether that ref has moved on, program, disk image and control disk with size, time and sha256, the staged copy, the builder's tools, whether the VS-1680 emulator runs. |
+| `build [--ref REF]` | Export REF (default `main`) and run its `build_studio.py` there as a job. A ref with `sidecart/` (the control branch, `feature/sidecart-control`) also gets `VSCTRL.ST`: `build_studio.py --sidecart-control C` with this mod's `GEMCTL.ACC` added. A failed build leaves the previous export in place. It runs none of the repository's Hatari suites. |
 | `stage` | Copy `VSTUDIO.ST` to `floppies/` in the data folder and unpack its files to `vstudio/release/` there, so `emu start VSTUDIO.ST`, `usb write` and the card verbs find this build. Refused when the program on the image is not the program beside it. |
 | `install [--menu]` | Stage, then upload with every file read back: `/FLOPPIES/VSTUDIO.ST` for the Drives Emulator and the loose files to `/VSTUDIO` (D:\VSTUDIO on the ST). Needs a manage app on the cartridge. `--menu` also adds a "VS Studio" entry to the STUDIO menu when the list has none, and pushes the list. |
-| `emulator start [--sync Clock\|MTC]`, `emulator stop`, `emulator status` | The VS-1680 emulator: Hatari running VS Studio, wired by MIDI to a virtual VS-1680, as two windows on this host's desktop (the folder's `virtual_vs.py`, started as the user unit `atari-vs-virtual-bench`). `status` gives the virtual recorder's transport, its 16 tracks and its last MIDI packets. |
+| `emulator start [--sync Clock\|MTC] [--control]`, `emulator stop`, `emulator status` | The VS-1680 emulator: Hatari running VS Studio, wired by MIDI to a virtual VS-1680, as two windows on this host's desktop (the build's `virtual_vs.py`, started as the user unit `atari-vs-virtual-bench`). `--control` boots `VSCTRL.ST` with VS Studio's emulated SidecarTridge and its relay (`studio.link` in the session folder, its debug log beside it), so `gem` and `vs ctl` drive it as they drive the real ST. `status` gives the virtual recorder's transport, its 16 tracks and its last MIDI packets. |
 | `boot [--tos 1.00\|1.04\|ROM] [--sync Clock\|MTC]` | Stage, boot the mod's own emulated ST (the Emulator view) with `VSTUDIO.ST` in A: and its MIDI wired to the VS-1680 model (no window), double-click `VSTUDIO.PRG`, and wait for VS Studio's first MIDI bytes. C: gets the disk's own DESKTOP.INF too, so TOS 1.04 opens it as 1.00 does. The VS view follows the model live, with Stop the emulated ST (x), Recorder (r), Open VS Studio again (u) and the transport row below. |
 | `open` | In the running emulated ST with the model: double-click `VSTUDIO.PRG` and wait for its MIDI; nothing is clicked when VS Studio already talks to the model. |
 | `transport zero\|rew\|fwd\|play\|stop\|record\|out` | Press that button of VS Studio's transport row (record also answers its question with Yes) and wait until the model is in that button's mode (zero: Stopped at 0 s). In the VS view: z Zero, w Rew, j Fwd, p Play, t Stop, l Record, o Out. |
-| `guide` | What the VS-1680 must be set to, how the program was started on the real ST, where its manual is. |
+| `guide` | What the VS-1680 must be set to, how the program is started and controlled on the real ST, the SidecarTridge control firmware and its state, where its manual is. |
+| `link` | The SidecarTridge link to the real ST: the clients' checkout, the relays live now, the cartridge's USB port (`cafe:4001` is the control port, `cafe:4002` the setup identity with none), the Wi-Fi settings (never the key), the relay's last logged event, and how the operator starts a relay. |
+| `ctl ACTION ...` | Drive the running VS Studio through the link (VS Studio's `sidecart/control.py`): `info`, `page tracks\|arrange\|editor\|session\|takes\|audio\|joystick`, `desk tracks-1-8\|tracks-9-16\|inputs\|eq-aux\|effects\|routing`, `transport zero\|rewind\|forward\|play\|stop\|record\|punch-out`, `click X Y`, `drag X Y X2 Y2`, `hold`/`move`/`release X Y`, `key K` (a character, `enter`, `escape`, `f1`-`f10`, `shift-f1`-`f6`), `joy up\|down\|left\|right\|fire ...`, `confirm yes\|no PROMPT`, `screen [--out PNG]` (640 x 200, pixels are click coordinates). `--link DIR` picks the relay. An answer acknowledges the input; read `info` or a screen for its effect. |
+
+### The GEM desktop through the SidecarTridge link
+
+`/atari gem` drives the real ST's GEM desktop (or the `--control` emulator's) through VS Studio's
+`sidecart/gem_control.py`, which speaks this mod's RC1 protocol to `GEMCTL.ACC` (`bash atari/build.sh OUT gemctl`:
+REMOTE.ACC with its mailbox on `C:\REMOTE\`) on the ST's boot drive. The firmware is the Booster app "Drives + GEM
+Remote" over Pico USB, or "Drives + GEM Wi-Fi"; the relay is started by the operator. Each verb takes `--link DIR`.
+
+| `/atari gem` verb | What it does |
+| --- | --- |
+| `status` | GEMCTL.ACC's protocol, the TOS ROM it found, the pointer and the resolution. |
+| `shot [--out PNG]` | The desktop as a native-resolution PNG (`stlink/shots/` in the data folder, the newest 60 kept); its pixels are click coordinates. |
+| `crash` | The TOS 1.00 crash record (108 bytes, not cleared): exception, PC, SR, and the access address of a bus or address error. Read it before a launch and after a failure. |
+| `move`, `click`, `dclick X Y`; `drag X Y X2 Y2` | The pointer. On the real TOS 1.00 desktop a double-click on drive C: left it closed; select it and use File > Open (`batch`). |
+| `tap SCANCODE [MODS]`, `type TEXT` | Keys by scancode (with s, c, a), or text through the ST's own keyboard layout. |
+| `launch X Y` | Double-click VSTUDIO.PRG's icon and wait for VS Studio to answer. If its first answer is late (Studio ignores a request present at its own start), only read-only state queries are repeated, never the double-click. |
+| `batch CMD...` | Raw RC1 commands in one batch, such as `"move 84 4" "down l" "wait 130" "up l"`. |
 
 While the VS-1680 view is on screen and the emulator runs, the mod reads the virtual recorder's `state.json` from
 its run folder (`~/.local/state/atari-vs1680/session.*`) once a second and redraws when it changed: transport and
@@ -451,6 +479,13 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 
 ## Gaps / not covered
 
+- `gem`, `vs link` and `vs ctl` were run on 2026-12-08 against VS Studio's own Hatari bench (TOS 1.00, its emulated
+  cartridge and relay; through the branch mod in headless Claude Code): gem status, shot, crash and launch, Studio
+  info, page, transport play and stop (the virtual VS-1680 followed), screen. Not against the real ST: its control
+  firmware was not running (the cartridge showed its setup identity, `cafe:4002`) and the Atari was being kept off.
+  `vs emulator start --control` was run as the same command by hand, not from the mod (another bench held the unit).
+  Wi-Fi (`--wifi`) was not run.
+
 - The Cameras and VS-1680 views have not been looked at in a real terminal: their drawing is covered by the mod
   tests only (which replay what the workers printed on the bench, 2026-12-06). The workers themselves were run by
   hand against the two cameras and the running VS-1680 emulator that day.
@@ -464,9 +499,11 @@ logs, and a whole probe run in both modes against a scripted cartridge.
 - Reading a camera through the screen watcher's or the terminal viewer's frame file was seen in `cam status` and
   `cam shot`; in the live feed it is covered by `scripts/test_cams.py` with a stand-in writer, not by those
   programs. The camera defaults (USB ports, zoom boxes) are one bench's.
-- VS Studio on the real VS-1680: one fader move in each direction on 2026-12-06. Recording a take, tracks 9-16,
-  inputs and a long session were not tried. The VS-1680 emulator is a model written from the manuals, not the
-  recorder.
+- VS Studio on the real VS-1680 (as VS Studio's README records it, 2026-12-06): Play and Stop, mixer changes in
+  both directions, playback meters, and mouse and joystick control after a physical fader move; the recorder
+  identified itself as a VS-1680, device 17, with a 25 ms round trip. A full record, punch-out, save and reopen
+  session and a sustained hardware run were not done. The VS-1680 emulator is a model written from the manuals, not
+  the recorder.
 - Run on one machine against one cartridge. No other Linux host, cartridge firmware or app version has been tried.
 - The default address `sidecart.local` was never used on the machine this was built on (it has no mDNS); every
   run there used an IP address.

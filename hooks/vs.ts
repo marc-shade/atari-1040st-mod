@@ -37,9 +37,23 @@ const VS_MENU_PATH = 'D:\\VSTUDIO\\VSTUDIO.PRG'
 
 /** What the recorder must be set to for VS Studio (its manual, STUDIO.TXT, START). */
 export const VS_SETTINGS = 'On the VS-1680: MMC Slave, Device ID 17, MIDI Thru = Out, SysEx Rx and Tx on, Mixer Control Type = C.C. Atari MIDI OUT to VS IN, VS OUT to Atari IN.'
-/** How it was started on the real 1040ST (vs1680/HATARI-RESULTS.md, 2026-12-06). */
-export const VS_START = 'On the ST: medium resolution; in the Drives Emulator put /FLOPPIES/VSTUDIO.ST in drive A: and open A:\\VSTUDIO.PRG (how it was run on the real rig on 2026-12-06). ' +
+/** How it was started on the real 1040ST (VS Studio's README and sidecart/README.md, 2026-12-06 to 12-08). */
+export const VS_START = 'On the ST: medium resolution. Release build: in the Drives Emulator put /FLOPPIES/VSTUDIO.ST in drive A: and open A:\\VSTUDIO.PRG with VSTUDIO.RSC beside it (how it ran on the real rig on 2026-12-06). ' +
   'Opened from the card folder through DevOps GEMDRIVE on TOS 1.00 it returned to the desktop.'
+
+/** Linux control of the real ST through the SidecarTridge (VS Studio's sidecart/README.md; Codex's runs to 2026-12-08). */
+export const VS_LINK = [
+  'Linux control (VS Studio\'s sidecart/, branch feature/sidecart-control): separate Booster apps built from the Drives Emulator v1.2.0 by sidecart/build_firmware.py: ' +
+  '"Drives + Studio Controls" (v1.2.0-vsctl2; Studio commands over the Pico\'s USB serial port, cafe:4001), "Drives + GEM Remote" (v1.2.0-gemlog4; GEM desktop through GEMCTL.ACC on the boot drive root) ' +
+  'and "Drives + GEM Wi-Fi" (TLS with a pre-shared key, /VSNET.KEY on a dedicated control card, port 41680; no USB cable). Keep the stock Drives Emulator installed to go back.',
+  'Bench order (Codex\'s notes): boot Booster with Pico USB disconnected, start the app, reconnect USB once Drives runs (cafe:4002 is the setup identity, no control port); the operator starts the relay ' +
+  '(sidecart/relay.py --tty /dev/ttyACM0 --directory ~/vs-studio-link, or --wifi "$PICO_HOST" --directory ~/vs-wifi-link with VS_STUDIO_WIFI_PSK set). Then /atari vs link, /atari gem status, /atari gem launch X Y, /atari vs ctl info.',
+  'On the real TOS 1.00 desktop a double-click on drive C: was seen to leave it closed; selecting the icon and File > Open worked (gem batch). Read /atari gem crash at GEM before a launch and after a failure.',
+  'State on 2026-12-08: Studio and GEM failures on the physical 1040ST (Dec 6-7) went with a lower-bank RAM fault the ST\'s READLOG measured and with a firmware command-decoder fault; ' +
+  'the corrected firmware passed two eight-hour Hatari runs (7,500 C: reopens over USB and Wi-Fi; 1,902 Studio USB checks) but had not been run on the real ST again, and Codex asked that the Atari stay off until he confirms. ' +
+  'Upstream: md-drives-emulator PR #52 (Fread) closed unmerged with the bug confirmed, PR #53 (Frename drive) open, the ROM3 queued-command fix a local draft.',
+  'Without a real ST: /atari vs build --ref feature/sidecart-control, then /atari vs emulator start --control boots VS Studio\'s Hatari bench with an emulated cartridge and its relay, and gem and vs ctl drive it the same way.',
+].join('\n')
 
 function asFile(v: unknown): VsFile | undefined {
   const f = o(v)
@@ -49,6 +63,8 @@ function asFile(v: unknown): VsFile | undefined {
 function asVs(ev: Ev, card?: string): VsStudio {
   return {
     dir: s(ev.dir), found: ev.found === true, prg: asFile(ev.prg), image: asFile(ev.image), stale: arr(ev.stale).map(x => s(x)),
+    ...(optStr(o(ev.ref).sha) ? { ref: { ref: s(o(ev.ref).ref), sha: s(o(ev.ref).sha), date: s(o(ev.ref).date), subject: s(o(ev.ref).subject) } } : {}),
+    ...(asFile(ev.control) ? { control: asFile(ev.control) } : {}),
     missingTools: arr(ev.missing_tools).map(x => s(x)), staged: asFile(ev.staged), stagedSame: ev.staged_same === true,
     release: optStr(ev.release), releaseFiles: n(ev.release_files), emulator: s(ev.emulator, 'unknown'), manual: optStr(ev.manual),
     results: optStr(ev.results), card, at: now(),
@@ -165,8 +181,9 @@ export async function vsStatus($: Dollar): Promise<string> {
 }
 
 /** The folder's own builder, as a job the pane follows; then the new build. */
-export async function vsBuild($: Dollar): Promise<string> {
-  const ran = await long($, 'vs build', 'host', 'vstudio.py', ['build'], false)
+export async function vsBuild($: Dollar, ref?: string): Promise<string> {
+  if (ref !== undefined && (ref === '' || ref.startsWith('-'))) return '/atari vs build: --ref names a branch, tag or commit of VS Studio\'s repository'
+  const ran = await long($, 'vs build', 'host', 'vstudio.py', ['build', ...(ref ? ['--ref', ref] : [])], false)
   await absorbVs($, ran)
   const text = said(ran)
   return ran.code === 0 ? `${text}\n/atari vs stage puts this build where emu, card and usb verbs find it; /atari vs install uploads it.` : text
@@ -299,12 +316,12 @@ export async function vsEmbeddedStop($: Dollar): Promise<string> {
 }
 
 /** The VS-1680 emulator: Hatari with VS Studio wired by MIDI to the virtual recorder, two windows on the desktop. */
-export async function vsEmulator($: Dollar, what: string, sync?: string): Promise<string> {
+export async function vsEmulator($: Dollar, what: string, sync?: string, control = false): Promise<string> {
   const w = what.trim().toLowerCase() || 'status'
-  if (w !== 'start' && w !== 'stop' && w !== 'status') return '/atari vs emulator: start [--sync Clock|MTC], stop or status'
+  if (w !== 'start' && w !== 'stop' && w !== 'status') return '/atari vs emulator: start [--sync Clock|MTC] [--control], stop or status'
   const want = sync === undefined || sync === '' ? undefined : ['clock', 'mtc'].includes(sync.toLowerCase()) ? (sync.toLowerCase() === 'mtc' ? 'MTC' : 'Clock') : null
   if (want === null) return '/atari vs emulator start: --sync is Clock or MTC'
-  const ran = await run($, 'vstudio.py', ['emulator', w, ...(w === 'start' && want ? ['--sync', want] : [])], 120000, false)
+  const ran = await run($, 'vstudio.py', ['emulator', w, ...(w === 'start' && want ? ['--sync', want] : []), ...(w === 'start' && control ? ['--control'] : [])], 120000, false)
   // the emulator's word is kept with the build: read the build first when nothing has yet
   if (!(await read($, vstudio))) await absorbVs($, await run($, 'vstudio.py', ['status'], 60000, false))
   await absorbVs($, ran)

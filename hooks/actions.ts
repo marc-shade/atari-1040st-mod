@@ -12,7 +12,7 @@ import { emuCells, emuDisplay, emuStart, emuStop, imagePath, routeFor, setTarget
 import { emuEjectToUsb, emuInsertUsb, emuStartUsb, isUsb } from './emuusb'
 import { backupsDir, base, downloadsDir, imagesDir, name83, note, paneNote, parent, realRoute, slot, stamp } from './state'
 import type { Dollar, Route } from './state'
-import { VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsOpen, vsStage, vsStatus, vsTransport } from './vs'
+import { VS_LINK, VS_SETTINGS, VS_START, vsBoot, vsBuild, vsEmulator, vsInstall, vsOpen, vsStage, vsStatus, vsTransport } from './vs'
 
 // The engine's scan wants each state value named in the file that writes it: the same atom as state.ts.
 const view = atom({ plugin: 'atari-1040st', key: 'view' } as const, 'studio' as AtariView, { shape: 'view-1' })
@@ -36,6 +36,7 @@ export type Input = {
   cart?: string; latency?: number; mute?: number
   drive?: string; cold?: boolean; display?: string; style?: string; tousb?: boolean
   cam?: string; zoom?: boolean; limit?: number; menu?: boolean; sync?: string; vs1680?: boolean
+  link?: string; ref?: string; control?: boolean
 }
 type Field = Exclude<keyof Input, 'action'>
 
@@ -163,6 +164,27 @@ const localFor = (remote: string) => `${isImage(remote) ? imagesDir() : download
 
 const remotePlan = (...args: string[]): Plan => ({ script: 'remote.py', args })
 
+/** stlink.py: this host only (its link is not the cartridge's Wi-Fi API), no job slot; a screen is 250 exchanges. */
+const linkPlan = (args: string[], long = false): Plan => ({ script: 'stlink.py', args, local: true, timeoutMs: long ? 330000 : 120000 })
+
+const STUDIO_ONE_WORD = new Set(['page', 'desk', 'transport', 'key'])
+/** `vs ctl`: the words after the action, else the tool's fields (x y x2 y2 for the pointer, text for a name). */
+function studioPlan(i: Input): Plan | string {
+  const action = v(i.value).toLowerCase()
+  const words = Array.isArray(i.commands) ? i.commands.map(String) : []
+  let args: string[]
+  if (words.length) args = words
+  else if (['click', 'hold', 'move', 'release'].includes(action) || action === 'drag') {
+    const coords = action === 'drag' ? [i.x, i.y, i.x2, i.y2] : [i.x, i.y]
+    if (!coords.every((x): x is number => typeof x === 'number' && Number.isInteger(x) && x >= 0)) return `/atari vs ctl ${action}: each coordinate must be a non-negative integer`
+    args = coords.map(x => String(x))
+  } else if (STUDIO_ONE_WORD.has(action)) args = i.text ? [i.text] : []
+  else if (action === 'joy' || action === 'confirm') args = (i.text ?? '').split(/\s+/).filter(Boolean)
+  else if (action === 'screen') args = i.out ? [i.out] : []
+  else args = []
+  return linkPlan(['studio', ...(i.link ? ['--link', i.link] : []), action, ...args], action === 'screen')
+}
+
 function remoteScancode(scancode?: string): string | undefined {
   if (typeof scancode === 'string' && /^[0-9a-f]{1,2}$/i.test(scancode)) return scancode.toUpperCase().padStart(2, '0')
 }
@@ -229,7 +251,8 @@ export const GROUPS: { key: string; title: string; first: string }[] = [
   { key: 'lib', title: 'Music software library', first: 'status' },
   { key: 'midi', title: 'MIDI on this host', first: 'ports' },
   { key: 'cam', title: 'Bench cameras on this host: one on the Atari\'s monitor, one on the Roland VS-1680 (live in the Cameras view; a camera streams to one program at a time)', first: 'status' },
-  { key: 'vs', title: 'VS Studio: the VS-1680 controller for the ST (VSTUDIO.PRG), built in its own source folder', first: 'status' },
+  { key: 'vs', title: 'VS Studio: the VS-1680 controller for the ST (VSTUDIO.PRG), built from its own git repository; vs ctl drives it on the real ST through the SidecarTridge link', first: 'status' },
+  { key: 'gem', title: 'The real ST\'s GEM desktop through the SidecarTridge link (Drives + GEM Remote over Pico USB, or Drives + GEM Wi-Fi; GEMCTL.ACC on the boot drive; a relay the operator starts)', first: 'status' },
 ]
 
 export const SPECS: Spec[] = [
@@ -536,15 +559,46 @@ SPECS.push(
   { group: 'cam', verb: 'zoom', usage: '[on|off]', help: 'cut each picture to its camera\'s subject (the monitor\'s screen, the recorder\'s display: ATARI_CAMERA_ZOOM, ROLAND_CAMERA_ZOOM); nothing switches it', pos: ['value'] },
   { group: 'cam', verb: 'shot', usage: '[both|atari|roland] [--zoom] [--out FILE.jpg]', help: 'a JPEG of what a camera sees now, for Read: the frame a running feed has, else one capture (cams/shots under the data folder, the newest 60 kept)', pos: ['cam'] },
   { group: 'cam', verb: 'events', usage: '[N]', help: 'the screen watcher\'s last N kept events (default 12) with their before and after JPEGs; the watcher itself is started per session by its own camera.sh', pos: ['limit'] },
-  { group: 'vs', verb: 'status', usage: '', help: 'the build in the source folder (ATARI_VSTUDIO, default ~/atari-st/vs1680): program and disk image with sha256, sources changed since, the staged copy, the builder\'s tools, whether the VS-1680 emulator runs' },
-  { group: 'vs', verb: 'build', usage: '', help: 'run the folder\'s own build_studio.py and report the new build (it runs none of the folder\'s Hatari suites)' },
+  { group: 'vs', verb: 'status', usage: '', help: 'the build: which ref and commit of VS Studio\'s repository (ATARI_VSTUDIO_GIT, default ~/Projects/vs-studio) it came from and whether that ref moved on, program, disk image and control disk with sha256, the staged copy, the builder\'s tools, whether the VS-1680 emulator runs (ATARI_VSTUDIO instead names a folder built in place)' },
+  { group: 'vs', verb: 'build', usage: '[--ref REF]', help: 'export a ref of VS Studio\'s repository (default main, or ATARI_VSTUDIO_REF) to vstudio/src under the data folder and run its build_studio.py there, so no checkout anyone works in is written; a ref with sidecart/ (feature/sidecart-control) also gets VSCTRL.ST, its SidecarTridge control build with GEMCTL.ACC on it. Runs none of its Hatari suites', pos: ['ref'] },
   { group: 'vs', verb: 'stage', usage: '', help: 'copy VSTUDIO.ST to floppies/ under the data folder and unpack its files to vstudio/release/ there, so emu start VSTUDIO.ST, usb write and card verbs find this build' },
   { group: 'vs', verb: 'install', usage: '[--menu]', help: 'stage, then upload to the card with every file read back: /FLOPPIES/VSTUDIO.ST (for the Drives Emulator) and the loose files in /VSTUDIO (a manage app running); --menu also adds "VS Studio" to the STUDIO menu when it has no such entry, and pushes the list' },
-  { group: 'vs', verb: 'emulator', usage: 'start|stop|status [--sync Clock|MTC]', help: 'the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop (a user unit; Clock sync unless told); status gives the virtual recorder\'s transport, its 16 tracks and its last MIDI packets, and the VS view follows them live', pos: ['value'] },
+  { group: 'vs', verb: 'emulator', usage: 'start|stop|status [--sync Clock|MTC] [--control]', help: 'the VS-1680 emulator: Hatari with VS Studio wired by MIDI to a virtual VS-1680, two windows on this host\'s desktop (a user unit; Clock sync unless told); --control boots VSCTRL.ST with an emulated SidecarTridge and its relay, so gem and vs ctl drive it as they drive the real ST; status gives the virtual recorder\'s transport, its 16 tracks and its last MIDI packets, and the VS view follows them live', pos: ['value'] },
   { group: 'vs', verb: 'boot', usage: '[--tos 1.00|1.04|ROM] [--sync Clock|MTC]', help: 'stage, boot the mod\'s emulated ST (the Emulator view) with VSTUDIO.ST in A: and its MIDI wired to a VS-1680 model with no window (Clock sync unless --sync MTC), then open VSTUDIO.PRG and wait for its first MIDI; the VS view follows the model live' },
   { group: 'vs', verb: 'open', usage: '', help: 'in the running emulated ST (started by vs boot or emu start --vs1680): double-click VSTUDIO.PRG and wait for its first MIDI at the VS-1680 model; nothing is clicked when VS Studio already talks to it' },
   { group: 'vs', verb: 'transport', usage: 'zero|rew|fwd|play|stop|record|out', help: 'press that button of VS Studio\'s transport row in the emulated ST (record also answers its question with Yes) and wait until the VS-1680 model is in the mode it sets: zero Stopped at 0 s, rew Rewind, fwd Forward, play Playing, stop Stopped, record Recording, out Playing', pos: ['value'] },
-  { group: 'vs', verb: 'guide', usage: '', help: 'what the VS-1680 must be set to, how VS Studio was started on the real ST, and where its manual is' },
+  { group: 'vs', verb: 'guide', usage: '', help: 'what the VS-1680 must be set to, how VS Studio is started and controlled on the real ST, the SidecarTridge control firmware, and where its manual is' },
+  { group: 'vs', verb: 'link', usage: '', help: 'the SidecarTridge link to the real ST: VS Studio\'s clients (ATARI_VSCONTROL, default ~/Projects/vs-studio-control), the relays live now, the cartridge\'s USB port (cafe:4001 control, cafe:4002 setup), the Wi-Fi settings (never the key), and how the operator starts a relay',
+    plan: () => linkPlan(['status']) },
+  { group: 'vs', verb: 'ctl', usage: 'info|page NAME|desk NAME|transport NAME|click X Y|drag X Y X2 Y2|hold X Y|move X Y|release X Y|key K|joy IN...|confirm yes|no PROMPT|screen [--out PNG] [--link DIR]',
+    help: 'drive the running VS Studio through the link (real ST or vs emulator start --control): pages tracks, arrange, editor, session, takes, audio, joystick; desks tracks-1-8, tracks-9-16, inputs, eq-aux, effects, routing; transport zero, rewind, forward, play, stop, record, punch-out; key is one character or enter, escape, backspace, space, delete, f1-f10, shift-f1..f6; screen returns a 640 x 200 PNG path whose pixels are click coordinates. An answer acknowledges the input; read info or screen for its effect',
+    pos: ['value'], rest: 'commands', need: ['value'], plan: i => studioPlan(i) },
+)
+
+// ---- the GEM desktop through the SidecarTridge link (stlink.py gem: VS Studio's gem_control.py with this mod's RC1 codec)
+const gemPlan = (i: Input, ...args: string[]): Plan => linkPlan(['gem', ...(i.link ? ['--link', i.link] : []), ...args], args[0] === 'screen' || args[0] === 'type' || args[0] === 'launch-studio' || args[0] === 'batch')
+const gemMouse = (i: Input, verb: string, coords: (number | undefined)[]): Plan | string => mousePlan('gem', (...a: string[]) => gemPlan(i, ...a), verb, coords)
+SPECS.push(
+  { group: 'gem', verb: 'status', usage: '[--link DIR]', help: 'ask GEMCTL.ACC for its protocol, the pointer and the screen resolution', plan: i => gemPlan(i, 'status') },
+  { group: 'gem', verb: 'shot', usage: '[--out PNG] [--link DIR]', help: 'the desktop as a native-resolution PNG path (stlink/shots under the data folder); its pixels are click coordinates', plan: i => gemPlan(i, 'screen', ...(i.out ? [i.out] : [])) },
+  { group: 'gem', verb: 'crash', usage: '', help: 'the TOS 1.00 crash record (the 108 saved bytes, not cleared): exception, PC, SR and, for bus and address errors, the access address; read it at GEM before a launch and again after a failure', plan: i => gemPlan(i, 'crash') },
+  { group: 'gem', verb: 'move', usage: 'X Y', help: 'move the pointer', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'move', [i.x, i.y]) },
+  { group: 'gem', verb: 'click', usage: 'X Y', help: 'left click', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'click', [i.x, i.y]) },
+  { group: 'gem', verb: 'dclick', usage: 'X Y', help: 'double-click (on the real TOS 1.00 desktop a double-click on drive C: was seen to leave it closed: select, then File > Open)', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'dclick', [i.x, i.y]) },
+  { group: 'gem', verb: 'drag', usage: 'X Y X2 Y2', help: 'drag from X Y to X2 Y2', pos: ['x', 'y', 'x2', 'y2'], need: ['x', 'y', 'x2', 'y2'], plan: i => gemMouse(i, 'drag', [i.x, i.y, i.x2, i.y2]) },
+  { group: 'gem', verb: 'tap', usage: 'SCANCODE [MODS]', help: 'press and release a key (hex scancode), with optional s, c, a', pos: ['scancode', 'mods'], need: ['scancode'],
+    plan: i => {
+      const sc = remoteScancode(i.scancode)
+      if (!sc) return '/atari gem tap: scancode must be one or two hex digits'
+      if (i.mods !== undefined && !/^[sca]*$/.test(i.mods)) return '/atari gem tap: mods can use only the letters s, c and a'
+      return gemPlan(i, 'tap', sc, ...(i.mods ? [i.mods] : []))
+    } },
+  { group: 'gem', verb: 'type', usage: 'TEXT', help: 'type text with the ST\'s own keyboard layout (quote it to keep spaces)', rest: 'text', raw: true, need: ['text'],
+    plan: i => typeof i.text === 'string' && i.text ? gemPlan(i, 'type', i.text) : '/atari gem type needs text' },
+  { group: 'gem', verb: 'launch', usage: 'X Y', help: 'double-click VSTUDIO.PRG\'s icon at X Y and wait for VS Studio to answer (only read-only state queries are repeated, never the double-click)', pos: ['x', 'y'], need: ['x', 'y'],
+    plan: i => gemMouse(i, 'launch-studio', [i.x, i.y]) },
+  { group: 'gem', verb: 'batch', usage: 'CMD...', help: 'raw RC1 commands in one batch, such as "move 84 4" "down l" "wait 130" "up l" (quote each)', rest: 'commands', raw: true, need: ['commands'],
+    plan: i => Array.isArray(i.commands) && i.commands.every(c => typeof c === 'string' && c.trim() && !/[\r\n]/.test(c)) ? gemPlan(i, 'batch', ...i.commands) : '/atari gem batch: each command must be one non-empty line' },
 )
 
 export const actionName = (sp: Spec): string => (sp.group === 'top' ? sp.verb : `${sp.group}_${sp.verb}`).replace(/-/g, '_')
@@ -568,7 +622,7 @@ const GROUP_ALIASES: Record<string, string> = {
   cart: 'cart', cartridge: 'cart', booster: 'cart', app: 'cart', apps: 'cart', card: 'card', fm: 'fm', files: 'fm', st: 'st', devops: 'st',
   runner: 'st', usb: 'usb', floppy: 'usb', img: 'img', image: 'img', disk: 'img', menu: 'menu', studio: 'studio', lib: 'lib', library: 'lib', midi: 'midi',
   probe: 'probe', stprobe: 'probe', rc: 'rc', emu: 'emu', emulator: 'emu', hatari: 'emu',
-  cam: 'cam', cams: 'cam', camera: 'cam', cameras: 'cam', vs: 'vs', vstudio: 'vs', vs1680: 'vs',
+  cam: 'cam', cams: 'cam', camera: 'cam', cameras: 'cam', vs: 'vs', vstudio: 'vs', vs1680: 'vs', gem: 'gem', desktop: 'gem',
 }
 function aliasOf(word: string): string {
   return GROUP_ALIASES[word] ?? ''
@@ -576,12 +630,12 @@ function aliasOf(word: string): string {
 
 const BOOL_FLAGS: Record<string, Field> = {
   yes: 'confirm', confirm: 'confirm', fix: 'fix', card: 'card', format: 'format', noverify: 'noverify', dry: 'dry', recursive: 'recursive', rw: 'rw',
-  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb', zoom: 'zoom', menu: 'menu', vs1680: 'vs1680',
+  screenshot: 'screenshot', all: 'all', rom: 'rom', mono: 'mono', floppy: 'floppy', copy: 'copy', cold: 'cold', 'to-usb': 'tousb', zoom: 'zoom', menu: 'menu', vs1680: 'vs1680', control: 'control',
 }
 const VALUE_FLAGS: Record<string, Field> = {
   label: 'label', kind: 'kind', to: 'to', out: 'out', size: 'size', cat: 'category', category: 'category', title: 'title', hidden: 'hidden', readonly: 'readonly',
   level: 'level', midi: 'seconds', source: 'source', button: 'button', b: 'imageb', tos: 'tos', mem: 'mem', fps: 'fps', drive: 'drive',
-  cart: 'cart', 'cart-latency': 'latency', 'cart-mute': 'mute', cam: 'cam', limit: 'limit', sync: 'sync',
+  cart: 'cart', 'cart-latency': 'latency', 'cart-mute': 'mute', cam: 'cam', limit: 'limit', sync: 'sync', link: 'link', ref: 'ref',
 }
 const NUMBERS: ReadonlySet<Field> = new Set<Field>(['seconds', 'index', 'size', 'level', 'mem', 'fps', 'latency', 'mute', 'limit'])
 const COORDINATES: ReadonlySet<Field> = new Set<Field>(['x', 'y', 'x2', 'y2'])
@@ -702,14 +756,14 @@ async function perform($: Dollar, action: string, i: Input, route: Route): Promi
     case 'cam_shot': return camShot($, { show: i.cam, zoom: i.zoom, out: i.out })
     case 'cam_events': return camEvents($, i.limit)
     case 'vs_status': return vsStatus($)
-    case 'vs_build': return vsBuild($)
+    case 'vs_build': return vsBuild($, i.ref)
     case 'vs_stage': return (await vsStage($)).text
     case 'vs_install': return vsInstall($, i.menu === true)
     case 'vs_boot': return vsBoot($, i.tos, i.sync)
-    case 'vs_emulator': return vsEmulator($, v(i.value, 'status'), i.sync)
+    case 'vs_emulator': return vsEmulator($, v(i.value, 'status'), i.sync, i.control === true)
     case 'vs_open': return vsOpen($)
     case 'vs_transport': return vsTransport($, v(i.value))
-    case 'vs_guide': return `${VS_SETTINGS}\n${VS_START}\nThe manual is STUDIO.TXT on the disk and in the source folder (/atari vs status names it).`
+    case 'vs_guide': return `${VS_SETTINGS}\n${VS_START}\n${VS_LINK}\nThe manual is STUDIO.TXT on the disk and in the source folder (/atari vs status names it); the control commands are in sidecart/README.md and CONTROL-COVERAGE.md of the control branch.`
     default: return `the action ${action} has no handler (a fault in the mod's table)`
   }
 }

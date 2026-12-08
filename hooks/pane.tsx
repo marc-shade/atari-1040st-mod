@@ -352,9 +352,11 @@ export async function drawPane($: Dollar, e: RenderInput<'Pane'>) {
               {vs?.found && !vs.prg && <Text color="warning">no build in {vs.dir} (b builds)</Text>}
               {vs?.prg && <Text dimColor>the VS-1680 controller for the ST, in {vs.dir}</Text>}
             </Text>
+            {vs?.ref && <Text wrap="truncate-end" dimColor>  from {vs.ref.ref} at {vs.ref.sha.slice(0, 7)} ({vs.ref.date}: {vs.ref.subject})</Text>}
             {vs?.prg && <Text wrap="truncate-end">  VSTUDIO.PRG {vs.prg.bytes} bytes, built {built(vs.prg.mtime)} UTC, sha256 {vs.prg.sha256.slice(0, 16)}</Text>}
             {vs?.image && <Text wrap="truncate-end">  VSTUDIO.ST  {vs.image.bytes} bytes, built {built(vs.image.mtime)} UTC, sha256 {vs.image.sha256.slice(0, 16)}</Text>}
             {vs?.prg && <Text wrap="wrap" color={vs.stale.length ? 'warning' : undefined} dimColor={!vs.stale.length}>  sources: {vs.stale.length ? `${vs.stale.length} changed since that build (${vs.stale.slice(0, 5).join(', ')}${vs.stale.length > 5 ? ', ...' : ''}): b builds` : 'none changed since that build'}</Text>}
+            {vs?.control && <Text wrap="truncate-end" dimColor>  VSCTRL.ST   {vs.control.bytes} bytes, sha256 {vs.control.sha256.slice(0, 16)}: the SidecarTridge control build (vs emulator start --control)</Text>}
             {vs?.found && <Text wrap="wrap" color={vs.stagedSame ? undefined : 'warning'} dimColor={vs.stagedSame}>  staged: {vs.stagedSame ? `${vs.staged?.path ?? ''} is this build${vs.releaseFiles ? `, ${vs.releaseFiles} files unpacked` : ''}` : vs.staged ? 'floppies/VSTUDIO.ST is an older build (g stages)' : 'not staged (g stages)'}</Text>}
             {vs?.found && <Text wrap="wrap" dimColor>  card: {vs.card ?? 'nothing uploaded in this session (n installs: /FLOPPIES/VSTUDIO.ST and /VSTUDIO, read back)'}</Text>}
             {vs && vs.missingTools.length > 0 && <Text wrap="wrap" color="warning">  the builder misses: {vs.missingTools.join(', ')}</Text>}

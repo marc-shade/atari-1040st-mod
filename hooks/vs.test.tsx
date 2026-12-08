@@ -225,6 +225,12 @@ function engine(on: On, rig: Rig = {}): Seen {
         : args[1] === 'start' ? 'vs_emulator_start_running' : args[2] === '--dir' ? 'vs_status_dir' : 'vs_emulator_status'
       out = own ? own.lines : args[1] === 'stop' ? EMULATOR_STOPPED : text(k)
       code = own ? own.code : args[1] === 'stop' ? 0 : CAP[k].code
+    } else if (argv.some(a => a.endsWith('/stlink.py'))) {
+      const args = argv.slice(argv.findIndex(a => a.endsWith('/stlink.py')) + 1)
+      out = args[0] === 'status'
+        ? JSON.stringify({ ev: 'log', text: 'no live relay: the operator starts one in a host terminal' })
+        : [JSON.stringify({ ev: 'link_reply', channel: args[0], action: args[args[1] === '--link' ? 3 : 1], result: 'ok', exit: 0, reply: { page: 'Arrange' } }),
+          JSON.stringify({ ev: 'log', text: `${args[0]} ${args.join(' ')}: ok` })].join('\n')
     } else if (argv.some(a => a.endsWith('/card.py')) && argv.includes('detect')) {
       out = cartridgeLine(rig.mode ?? 'offline')
     } else if (argv.some(a => a.endsWith('/studio.py'))) {
@@ -268,6 +274,7 @@ function engine(on: On, rig: Rig = {}): Seen {
 
 const cmd = async ($: Engine, args: string) => (await $.command.run({ command: 'atari', args, ...TYPED })).text ?? ''
 const tool = async ($: Engine, input: Record<string, unknown>) => String((await $.tool.call({ tool: TOOL, ...input } as never)).result)
+const linkCalls = (seen: Seen) => seen.ran.filter(a => a.some(x => x.endsWith('/stlink.py'))).map(a => a.slice(a.findIndex(x => x.endsWith('/stlink.py')) + 1))
 const vsCalls = (seen: Seen) => seen.ran.filter(a => a.some(x => x.endsWith('/vstudio.py'))).map(a => a.slice(a.findIndex(x => x.endsWith('/vstudio.py')) + 1))
 const puts = (seen: Seen) => seen.spawned.filter(a => a.includes('put')).map(a => a.slice(a.indexOf('put')))
 const menuCalls = (seen: Seen) => seen.ran.filter(a => a.some(x => x.endsWith('/studio.py'))).map(a => a.slice(a.indexOf('menu') + 1))
@@ -543,7 +550,7 @@ test('vs emulator start and stop reach the worker; a wrong word or sync is refus
   expect(vsCalls(seen).pop()).toEqual(['emulator', 'start'])
   const calls = vsCalls(seen).length
   expect(await cmd($, 'vs emulator start --sync SMPTE')).toBe('/atari vs emulator start: --sync is Clock or MTC')
-  expect(await cmd($, 'vs emulator dance')).toBe('/atari vs emulator: start [--sync Clock|MTC], stop or status')
+  expect(await cmd($, 'vs emulator dance')).toBe('/atari vs emulator: start [--sync Clock|MTC] [--control], stop or status')
   expect(vsCalls(seen).length).toBe(calls)
   expect(await cmd($, 'vs emulator stop')).toBe('VS-1680 emulator: inactive')
   expect(vsCalls(seen).pop()).toEqual(['emulator', 'stop'])
@@ -621,11 +628,89 @@ test('help lists the vs verbs; the guide gives the recorder\'s settings and how 
   engine(on)
   await $.session.start(START)
   const help = await cmd($, 'help vs')
-  for (const verb of ['status', 'build', 'stage', 'install', 'emulator', 'boot', 'guide']) expect(help).toMatch(new RegExp(`/atari vs ${verb}\\b`))
+  for (const verb of ['status', 'build', 'stage', 'install', 'emulator', 'boot', 'guide', 'link', 'ctl']) expect(help).toMatch(new RegExp(`/atari vs ${verb}\\b`))
   expect(help).not.toContain('\u2014')
   const guide = await tool($, { action: 'vs_guide' })
   expect(guide).toMatch(/MMC Slave, Device ID 17, MIDI Thru = Out, SysEx Rx and Tx on, Mixer Control Type = C\.C\./)
-  expect(guide).toMatch(/open A:\\VSTUDIO\.PRG \(how it was run on the real rig on 2026-12-06\)/)
+  expect(guide).toMatch(/open A:\\VSTUDIO\.PRG with VSTUDIO\.RSC beside it \(how it ran on the real rig on 2026-12-06\)/)
+  expect(guide).toMatch(/"Drives \+ Studio Controls" \(v1\.2\.0-vsctl2/)
+  expect(guide).toMatch(/vs emulator start --control/)
+  expect(guide).not.toContain('\u2014')
+  const gem = await cmd($, 'help gem')
+  for (const verb of ['status', 'shot', 'crash', 'click', 'dclick', 'drag', 'tap', 'type', 'launch', 'batch']) expect(gem).toMatch(new RegExp(`/atari gem ${verb}\\b`))
   // vs1680 and vstudio name the same group
   expect(await cmd($, 'vs1680 guide')).toBe(guide)
+})
+
+// ---------------------------------------------------------------- the SidecarTridge link (stlink.py)
+
+test('vs link, vs ctl and gem reach stlink.py with their words; a bad coordinate, scancode or action runs nothing', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  expect(await cmd($, 'vs link')).toMatch(/no live relay/)
+  expect(linkCalls(seen).pop()).toEqual(['status'])
+  await cmd($, 'vs ctl page arrange')
+  expect(linkCalls(seen).pop()).toEqual(['studio', 'page', 'arrange'])
+  await cmd($, 'vs ctl click 112 5 --link /home/user/vs-studio-link')
+  expect(linkCalls(seen).pop()).toEqual(['studio', '--link', '/home/user/vs-studio-link', 'click', '112', '5'])
+  await tool($, { action: 'vs_ctl', value: 'drag', x: 30, y: 150, x2: 30, y2: 90 })
+  expect(linkCalls(seen).pop()).toEqual(['studio', 'drag', '30', '150', '30', '90'])
+  await tool($, { action: 'vs_ctl', value: 'transport', text: 'play' })
+  expect(linkCalls(seen).pop()).toEqual(['studio', 'transport', 'play'])
+  await tool($, { action: 'vs_ctl', value: 'joy', text: 'up fire' })
+  expect(linkCalls(seen).pop()).toEqual(['studio', 'joy', 'up', 'fire'])
+  await tool($, { action: 'vs_ctl', value: 'screen', out: '/tmp/s.png' })
+  expect(linkCalls(seen).pop()).toEqual(['studio', 'screen', '/tmp/s.png'])
+  await cmd($, 'gem status')
+  expect(linkCalls(seen).pop()).toEqual(['gem', 'status'])
+  await cmd($, 'gem shot --out /tmp/g.png')
+  expect(linkCalls(seen).pop()).toEqual(['gem', 'screen', '/tmp/g.png'])
+  await tool($, { action: 'gem_launch', x: 470, y: 58, link: '/home/user/l' })
+  expect(linkCalls(seen).pop()).toEqual(['gem', '--link', '/home/user/l', 'launch-studio', '470', '58'])
+  await cmd($, 'gem tap 1c s')
+  expect(linkCalls(seen).pop()).toEqual(['gem', 'tap', '1C', 's'])
+  await cmd($, 'gem type "A:\\VSTUDIO.PRG"')
+  expect(linkCalls(seen).pop()).toEqual(['gem', 'type', 'A:\\VSTUDIO.PRG'])
+  const before = linkCalls(seen).length
+  expect(await tool($, { action: 'gem_click', x: -1, y: 4 })).toMatch(/non-negative integer/)
+  expect(await cmd($, 'gem tap zz')).toMatch(/hex digits/)
+  expect(await tool($, { action: 'vs_ctl', value: 'click', x: 1.5, y: 2 })).toMatch(/non-negative integer/)
+  expect(await cmd($, 'vs ctl')).toMatch(/needs value/)
+  expect(linkCalls(seen).length).toBe(before)
+})
+
+test('vs build --ref and vs emulator start --control pass their words to the worker', async ($, on) => {
+  const seen = engine(on)
+  await $.session.start(START)
+  await cmd($, 'vs status')
+  await cmd($, 'vs build --ref feature/sidecart-control')
+  const argv = seen.spawned.filter(a => a.some(x => x.endsWith('/vstudio.py'))).pop() ?? []
+  expect(argv.slice(argv.findIndex(x => x.endsWith('/vstudio.py')) + 1)).toEqual(['build', '--ref', 'feature/sidecart-control'])
+  expect(await tool($, { action: 'vs_build', ref: '--upload-pack=x' })).toMatch(/names a branch, tag or commit/)
+  await cmd($, 'vs emulator start --control')
+  expect(vsCalls(seen).pop()).toEqual(['emulator', 'start', '--control'])
+  await tool($, { action: 'vs_emulator', value: 'start', sync: 'MTC', control: true })
+  expect(vsCalls(seen).pop()).toEqual(['emulator', 'start', '--sync', 'MTC', '--control'])
+})
+
+test('the VS view names the ref and commit the build came from, and the control disk beside it', async ($, on) => {
+  const status = [
+    JSON.stringify({ ev: 'vstudio', dir: '/home/user/atari-st/vstudio/src', found: true, stale: [], missing_tools: [],
+      prg: { path: '/x/VSTUDIO.PRG', bytes: 62210, sha256: 'f35399477b3feb2e4681d7f63d8ab071d8cad32495507c6bdb9de45b1fe65c04', mtime: 1796750000 },
+      image: { path: '/x/VSTUDIO.ST', bytes: 737280, sha256: 'd148664bea8aea045182706d33e4fdbcc76eeba0eda09b006d36cebcb9241324', mtime: 1796750000 },
+      control: { path: '/x/VSCTRL.ST', bytes: 737280, sha256: 'f3393c15b2655f64aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', mtime: 1796750000 },
+      ref: { repo: '/home/user/Projects/vs-studio', ref: 'feature/sidecart-control', sha: '6d8e1b8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', date: '2026-12-08', subject: 'Test a Wi-Fi-only GEM cold boot' },
+      emulator: 'inactive' }),
+    JSON.stringify({ ev: 'log', text: 'VS Studio in /home/user/atari-st/vstudio/src' }),
+  ].join('\n')
+  const seen = engine(on, { vs: args => (args[0] === 'status' ? { lines: status, code: 0 } : undefined) })
+  await $.session.start(START)
+  await cmd($, 'vs status')
+  expect(seen.vstudio?.ref).toEqual({ ref: 'feature/sidecart-control', sha: '6d8e1b8aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', date: '2026-12-08', subject: 'Test a Wi-Fi-only GEM cold boot' })
+  await cmd($, 'view vs')
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  const all = await texts(ui)
+  expect(all.some(t => t.includes('from feature/sidecart-control at 6d8e1b8 (2026-12-08: Test a Wi-Fi-only GEM cold boot)'))).toBe(true)
+  expect(all.some(t => t.includes('VSCTRL.ST') && t.includes('f3393c15b2655f64'))).toBe(true)
+  await ui.unmount()
 })

@@ -22,7 +22,7 @@ const remote = atom({ plugin: 'atari-1040st', key: 'remote' } as const, null as 
 const job = atom({ plugin: 'atari-1040st', key: 'job' } as const, IDLE, { shape: 'job-1' })
 const emulator = atom({ plugin: 'atari-1040st', key: 'emulator' } as const, EMU_IDLE, { shape: 'emulator-1' })
 
-export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py' | 'remote.py' | 'emu.py' | 'cams.py' | 'vstudio.py'
+export type Script = 'card.py' | 'booster.py' | 'files.py' | 'sidecart.py' | 'studio.py' | 'library.py' | 'stdisk.py' | 'floppylab.py' | 'stprobe.py' | 'remote.py' | 'emu.py' | 'cams.py' | 'vstudio.py' | 'stlink.py'
 
 /** The workers that talk to the cartridge: each takes --host first. emu.py (Hatari), cams.py (the bench cameras) and vstudio.py (the VS Studio build) run on this host. */
 const NETWORKED: ReadonlySet<Script> = new Set<Script>(['card.py', 'booster.py', 'files.py', 'sidecart.py', 'studio.py', 'library.py', 'stprobe.py', 'remote.py'])
