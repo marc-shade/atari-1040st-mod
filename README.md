@@ -484,7 +484,10 @@ logs, and a whole probe run in both modes against a scripted cartridge.
   info, page, transport play and stop (the virtual VS-1680 followed), screen. Not against the real ST: its control
   firmware was not running (the cartridge showed its setup identity, `cafe:4002`) and the Atari was being kept off.
   `vs emulator start --control` was run as the same command by hand, not from the mod (another bench held the unit).
-  Wi-Fi (`--wifi`) was not run.
+  On 2026-12-08 `atari/test_stlink_hatari.py` drove stlink.py over all four transports against one Hatari ST behind
+  VS Studio's bench dispatcher: USB through a relay and with `--tty`, Wi-Fi (TLS-PSK) through a relay and with
+  `--wifi`, including launching Studio, page, transport and screens over both relays, a refused wrong key, and no key
+  in any output. Its TLS endpoint is Python's, not the firmware's, and no physical radio or ST was involved.
 
 - The Cameras and VS-1680 views have not been looked at in a real terminal: their drawing is covered by the mod
   tests only (which replay what the workers printed on the bench, 2026-12-06). The workers themselves were run by
