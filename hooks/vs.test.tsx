@@ -671,11 +671,18 @@ test('vs link, vs ctl and gem reach stlink.py with their words; a bad coordinate
   expect(linkCalls(seen).pop()).toEqual(['gem', 'tap', '1C', 's'])
   await cmd($, 'gem type "A:\\VSTUDIO.PRG"')
   expect(linkCalls(seen).pop()).toEqual(['gem', 'type', 'A:\\VSTUDIO.PRG'])
+  await cmd($, 'gem type "ABC" --link /home/user/l')
+  expect(linkCalls(seen).pop()).toEqual(['gem', '--link', '/home/user/l', 'type', 'ABC'])
+  await cmd($, 'gem batch "move 84 4" "down l" --link /home/user/l')
+  expect(linkCalls(seen).pop()).toEqual(['gem', '--link', '/home/user/l', 'batch', 'move 84 4', 'down l'])
   const before = linkCalls(seen).length
   expect(await tool($, { action: 'gem_click', x: -1, y: 4 })).toMatch(/non-negative integer/)
   expect(await cmd($, 'gem tap zz')).toMatch(/hex digits/)
   expect(await tool($, { action: 'vs_ctl', value: 'click', x: 1.5, y: 2 })).toMatch(/non-negative integer/)
   expect(await cmd($, 'vs ctl')).toMatch(/needs value/)
+  expect(await cmd($, 'vs ctl dance')).toMatch(/the action is one of info/)
+  expect(await tool($, { action: 'vs_ctl', value: 'key', text: '--timeout' })).toMatch(/may not start with '-'/)
+  expect(await tool($, { action: 'vs_ctl', value: 'page', commands: ['arrange', '--tty', '/dev/ttyS0'] })).toMatch(/may not start with '-'/)
   expect(linkCalls(seen).length).toBe(before)
 })
 

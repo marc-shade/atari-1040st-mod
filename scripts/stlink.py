@@ -123,19 +123,26 @@ def link_state(path):
     return True, "relay endpoint"
 
 
-def candidate_links():
-    """ATARI_VS_LINK, the operator's usual relay folders, and the relay of a VS-1680 emulator started with --control
-    (vstudio.py: its session folder's studio.link, an emulated cartridge)"""
-    named = setting("ATARI_VS_LINK")
-    paths = [os.path.expanduser(named)] if named else []
-    paths += [os.path.expanduser(p) for p in LINKS if os.path.expanduser(p) not in paths]
+def emulator_links():
+    """relays of a VS-1680 emulator started with --control (vstudio.py: its session folder's studio.link, an emulated
+    cartridge). They are never picked without --link: while one is live, a command that names no relay is refused,
+    so nothing meant for the emulator reaches the real ST."""
+    out = []
     sessions = os.path.expanduser("~/.local/state/atari-vs1680")
     with contextlib.suppress(OSError):
         for name in sorted(os.listdir(sessions)):
             link = os.path.join(sessions, name, "studio.link")
             if os.path.isdir(link):
-                paths.append(link)
-    return paths
+                out.append(link)
+    return out
+
+
+def candidate_links():
+    """ATARI_VS_LINK and the operator's usual relay folders (the real ST), then the emulators' relays"""
+    named = setting("ATARI_VS_LINK")
+    paths = [os.path.expanduser(named)] if named else []
+    paths += [os.path.expanduser(p) for p in LINKS if os.path.expanduser(p) not in paths]
+    return paths + [p for p in emulator_links() if p not in paths]
 
 
 def usb_ports():
@@ -228,6 +235,10 @@ def pick_port(args):
         if args[0] == "--wifi" and not os.environ.get("VS_STUDIO_WIFI_PSK"):
             return None, "--wifi needs the key in VS_STUDIO_WIFI_PSK in this environment; or use the operator's relay with --link"
         return [args[0], args[1]], args[2:]
+    emulated = [p for p in emulator_links() if link_state(p)[0]]
+    if emulated:
+        return None, (f"a VS-1680 emulator's relay is live ({', '.join(emulated)}): name the relay with --link, that one or the real "
+                      "ST's, so a command meant for one cannot reach the other")
     named = setting("ATARI_VS_LINK")
     if named:
         live, why = link_state(os.path.expanduser(named))
@@ -269,6 +280,11 @@ def run_client(channel, argv):
         return BAD_ARGS
     action, rest = rest[0], rest[1:]
     table = STUDIO_ACTIONS if channel == "studio" else GEM_ACTIONS
+    # control.py parses its words with argparse: a word that looks like an option would be read as one (a port,
+    # a deadline); the one-character key "-" is a positional. gem_control.py takes its words literally.
+    if channel == "studio" and any(w.startswith("-") and w != "-" for w in rest):
+        emit("error", error=f"studio {action}: an argument may not start with '-' (the client would read it as an option)")
+        return BAD_ARGS
     bad = check_args(table, action, rest)
     if bad:
         emit("error", error=f"{channel}: {bad}")
@@ -323,7 +339,9 @@ def run_client(channel, argv):
     if r.returncode != 0 and not reply:
         emit("error", error=f"{channel} {action}: {err or f'client exit {r.returncode}'}")
         return FAILED
-    reply = reply or {}
+    if not reply:
+        emit("error", error=f"{channel} {action}: the client gave no reply (exit {r.returncode}){': ' + err if err else ''}; the ST's state is unknown")
+        return FAILED
     result = reply.get("result", "ok" if r.returncode == 0 or reply.get("late") else "?")
     if png and os.path.isfile(png):
         reply["screen"] = png
@@ -345,6 +363,10 @@ def describe(channel, action, reply, result, took, png):
                 bits.append(f"{k} {reply[k]}")
         if reply.get("prompt") not in (None, "none"):
             bits.append(f"prompt {reply['prompt']} open")
+        for k, words in (("playing", "playing"), ("recording_requested", "recording requested"),
+                         ("audio_waiting", "waiting for a Roland reply (read info until it clears before pressing again)")):
+            if reply.get(k):
+                bits.append(words)
         if reply.get("footer"):
             bits.append(f"footer \"{reply['footer']}\"")
     else:

@@ -27,6 +27,8 @@ with open(log, "a") as f:
 mode = os.environ.get("STAND_IN_MODE", "ok")
 args = sys.argv[1:]
 action = [a for a in args if not a.startswith("--") and a not in (os.environ.get("STAND_IN_PORT", ""),)]
+if mode == "silent":
+    sys.exit(0)
 if mode == "declined":
     print(json.dumps({"result": "busy", "page": "Audio"})); sys.exit(2)
 if mode == "timeout" and os.path.basename(sys.argv[0]) == "control.py":
@@ -35,7 +37,7 @@ if mode == "late" and os.path.basename(sys.argv[0]) == "gem_control.py":
     sys.exit("GEM acknowledged the double-click, but Studio did not answer. Capture the desktop before trying another click.")
 if "screen" in args:
     open(args[-1], "wb").write(b"\x89PNG stand-in")
-print(json.dumps({"result": "ok", "page": "Arrange", "desk": 0, "strip": 1, "bank": 1, "track": 1, "pending": 0, "prompt": "none"}
+print(json.dumps({"result": "ok", "page": "Arrange", "desk": 0, "strip": 1, "bank": 1, "track": 1, "pending": 0, "prompt": "none", "audio_waiting": 1}
                  if os.path.basename(sys.argv[0]) == "control.py" else {"ok": True, "x": 10, "y": 20, "rez": 1}))
 '''
 
@@ -126,11 +128,18 @@ class Clients(Link):
         self.assertEqual((reply["channel"], reply["action"], reply["result"], reply["via"]), ("studio", "page", "ok", "link"))
         self.assertTrue(texts(events)[-1].startswith("VS Studio page: ok in "))
         self.assertIn("page Arrange", texts(events)[-1])
+        self.assertIn("waiting for a Roland reply", texts(events)[-1])
 
-    def test_a_relay_of_a_vs_emulator_started_with_control_is_found(self):
-        link = self.relay(os.path.join(self.home, ".local", "state", "atari-vs1680", "session.abc", "studio.link"))
-        self.assertEqual(run_main("gem", "status")[0], stlink.OK)
-        self.assertEqual(self.client_calls()[0][:3], ["gem_control.py", "--link", link])
+    def test_a_live_emulator_relay_is_never_picked_without_link_and_blocks_the_default(self):
+        emulated = self.relay(os.path.join(self.home, ".local", "state", "atari-vs1680", "session.abc", "studio.link"))
+        real = self.relay(os.path.join(self.home, "vs-studio-link"))
+        os.environ["ATARI_VS_LINK"] = real
+        code, events = run_main("gem", "click", "1", "2")
+        self.assertEqual(code, stlink.NOTHING)
+        self.assertIn("VS-1680 emulator's relay is live", events[-1]["error"])
+        self.assertEqual(self.client_calls(), [])
+        self.assertEqual(run_main("gem", "--link", emulated, "status")[0], stlink.OK)
+        self.assertEqual(self.client_calls()[0][:3], ["gem_control.py", "--link", emulated])
 
     def test_gem_passes_this_mod_as_the_bench_and_a_screen_gets_a_png_under_the_data_folder(self):
         link = self.relay(os.path.join(self.home, "vs-wifi-link"))
@@ -152,13 +161,14 @@ class Clients(Link):
         self.assertIn("two relays are live", events[-1]["error"])
         self.assertEqual(self.client_calls(), [])
         self.assertEqual(run_main("studio", "--link", a, "info")[0], stlink.OK)
+        self.assertEqual(run_main("studio", "--link", a, "key", "-")[0], stlink.OK)  # the minus key itself
         os.environ["ATARI_VS_LINK"] = os.path.join(self.tmp, "gone")
         code, events = run_main("studio", "info")
         self.assertEqual((code, events[-1]["error"]), (stlink.NOTHING, f"ATARI_VS_LINK {self.tmp}/gone: absent"))
 
     def test_wrong_arguments_run_no_client(self):
         self.relay(os.path.join(self.home, "vs-studio-link"))
-        for argv in (("studio", "click", "1"), ("studio", "dance"), ("gem", "drag", "1", "2"), ("studio",), ("gem", "screen", "a.png", "b.png")):
+        for argv in (("studio", "key", "--tty"), ("studio", "page", "-x"), ("studio", "click", "1"), ("studio", "dance"), ("gem", "drag", "1", "2"), ("studio",), ("gem", "screen", "a.png", "b.png")):
             self.assertEqual(run_main(*argv)[0], stlink.BAD_ARGS, argv)
         self.assertEqual(run_main("studio", "--wifi", "192.0.2.7", "info")[0], stlink.NOTHING)  # no key in the environment
         self.assertEqual(self.client_calls(), [])
@@ -169,6 +179,10 @@ class Clients(Link):
         code, events = run_main("studio", "click", "500", "100")
         self.assertEqual(code, stlink.FAILED)
         self.assertEqual(next(e for e in events if e["ev"] == "link_reply")["result"], "busy")
+        os.environ["STAND_IN_MODE"] = "silent"
+        code, events = run_main("studio", "info")
+        self.assertEqual(code, stlink.FAILED)
+        self.assertIn("the client gave no reply", events[-1]["error"])
         os.environ["STAND_IN_MODE"] = "timeout"
         code, events = run_main("studio", "transport", "play")
         self.assertEqual(code, stlink.FAILED)

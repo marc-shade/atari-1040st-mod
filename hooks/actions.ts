@@ -169,8 +169,10 @@ const linkPlan = (args: string[], long = false): Plan => ({ script: 'stlink.py',
 
 const STUDIO_ONE_WORD = new Set(['page', 'desk', 'transport', 'key'])
 /** `vs ctl`: the words after the action, else the tool's fields (x y x2 y2 for the pointer, text for a name). */
+const STUDIO_ACTIONS = new Set(['info', 'state', 'page', 'desk', 'transport', 'click', 'drag', 'hold', 'move', 'release', 'key', 'joy', 'confirm', 'screen'])
 function studioPlan(i: Input): Plan | string {
   const action = v(i.value).toLowerCase()
+  if (!STUDIO_ACTIONS.has(action)) return `/atari vs ctl: the action is one of ${[...STUDIO_ACTIONS].join(', ')}`
   const words = Array.isArray(i.commands) ? i.commands.map(String) : []
   let args: string[]
   if (words.length) args = words
@@ -182,6 +184,8 @@ function studioPlan(i: Input): Plan | string {
   else if (action === 'joy' || action === 'confirm') args = (i.text ?? '').split(/\s+/).filter(Boolean)
   else if (action === 'screen') args = i.out ? [i.out] : []
   else args = []
+  // the client parses these with argparse: an option-like word would be read as an option ("-" is the minus key)
+  if (args.some(a => a.startsWith('-') && a !== '-')) return `/atari vs ctl ${action}: an argument may not start with '-'`
   return linkPlan(['studio', ...(i.link ? ['--link', i.link] : []), action, ...args], action === 'screen')
 }
 
@@ -593,11 +597,11 @@ SPECS.push(
       if (i.mods !== undefined && !/^[sca]*$/.test(i.mods)) return '/atari gem tap: mods can use only the letters s, c and a'
       return gemPlan(i, 'tap', sc, ...(i.mods ? [i.mods] : []))
     } },
-  { group: 'gem', verb: 'type', usage: 'TEXT', help: 'type text with the ST\'s own keyboard layout (quote it to keep spaces)', rest: 'text', raw: true, need: ['text'],
+  { group: 'gem', verb: 'type', usage: '"TEXT" [--link DIR]', help: 'type text with the ST\'s own keyboard layout (quote it; a word starting with -- is read as a flag)', rest: 'text', need: ['text'],
     plan: i => typeof i.text === 'string' && i.text ? gemPlan(i, 'type', i.text) : '/atari gem type needs text' },
   { group: 'gem', verb: 'launch', usage: 'X Y', help: 'double-click VSTUDIO.PRG\'s icon at X Y and wait for VS Studio to answer (only read-only state queries are repeated, never the double-click)', pos: ['x', 'y'], need: ['x', 'y'],
     plan: i => gemMouse(i, 'launch-studio', [i.x, i.y]) },
-  { group: 'gem', verb: 'batch', usage: 'CMD...', help: 'raw RC1 commands in one batch, such as "move 84 4" "down l" "wait 130" "up l" (quote each)', rest: 'commands', raw: true, need: ['commands'],
+  { group: 'gem', verb: 'batch', usage: 'CMD... [--link DIR]', help: 'raw RC1 commands in one batch, such as "move 84 4" "down l" "wait 130" "up l" (quote each)', rest: 'commands', need: ['commands'],
     plan: i => Array.isArray(i.commands) && i.commands.every(c => typeof c === 'string' && c.trim() && !/[\r\n]/.test(c)) ? gemPlan(i, 'batch', ...i.commands) : '/atari gem batch: each command must be one non-empty line' },
 )
 

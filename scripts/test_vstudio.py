@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import vstudio  # noqa: E402
 
+HAS_GEMCTL = vstudio.has_gemctl
 HAVE_MTOOLS = bool(shutil.which("mformat") and shutil.which("mcopy") and shutil.which("mmd"))
 # the real VS-1680 model, read where it is (never written): the peer is also run against it when this host has it
 REAL_VS = os.environ.get("ATARI_VSTUDIO_REAL", os.path.expanduser("~/atari-st/vs1680"))
@@ -348,6 +349,12 @@ class Emulator(Folder):
     def ready(self):
         self.write("virtual_vs.py", b"# stand-in\n")
         self.write(vstudio.IMAGE, b"image")
+        # a TOS 1.00 image as emu.find_rom knows one: the version word at offset 2
+        roms = os.path.join(self.data, "roms")
+        os.makedirs(roms, exist_ok=True)
+        self.rom = os.path.join(roms, "tos100.img")
+        with open(self.rom, "wb") as f:
+            f.write(b"\x60\x1e\x01\x00" + bytes(0x30000 - 4))
 
     def test_start_asks_systemd_for_the_unit_with_a_new_run_folder_and_the_sync(self):
         self.ready()
@@ -358,7 +365,7 @@ class Emulator(Folder):
         sessions = os.path.join(self.home, ".local", "state", "atari-vs1680")
         (new,) = os.listdir(sessions)
         self.assertEqual(call, ["systemd-run", "--user", "--collect", f"--unit={vstudio.UNIT}", "/usr/bin/python3", "-u", os.path.join(self.src, "virtual_vs.py"),
-                                "--run-dir", os.path.join(sessions, new), "--sync", "MTC"])
+                                "--rom", self.rom, "--run-dir", os.path.join(sessions, new), "--sync", "MTC"])
         self.assertTrue(new.startswith("session."))
         self.assertEqual(next(e for e in events if e["ev"] == "vs_emulator")["state"], "active")
         self.assertIn("started with MTC sync", texts(events)[-1])
@@ -366,6 +373,8 @@ class Emulator(Folder):
     def test_start_with_control_boots_the_control_disk_with_the_emulated_cartridge_and_its_own_relay_log(self):
         self.ready()
         self.write(vstudio.CONTROL_IMAGE, b"control image")
+        vstudio.has_gemctl = lambda image: True
+        self.addCleanup(setattr, vstudio, "has_gemctl", HAS_GEMCTL)
         self.systemd.states = ["inactive", "active"]
         code, events = run_main("emulator", "start", "--control", "--sync", "MTC")
         self.assertEqual(code, vstudio.OK)
@@ -374,9 +383,24 @@ class Emulator(Folder):
         (new,) = os.listdir(sessions)
         run = os.path.join(sessions, new)
         self.assertEqual(call, ["systemd-run", "--user", "--collect", f"--unit={vstudio.UNIT}", f"--setenv=VS_STUDIO_DEBUG_LOG={run}/remote.jsonl",
-                                "/usr/bin/python3", "-u", os.path.join(self.src, "virtual_vs.py"), "--run-dir", run, "--sync", "MTC",
+                                "/usr/bin/python3", "-u", os.path.join(self.src, "virtual_vs.py"), "--rom", self.rom, "--run-dir", run, "--sync", "MTC",
                                 "--disk", os.path.join(self.src, vstudio.CONTROL_IMAGE), "--sidecart-control"])
-        self.assertIn(f"{run}/studio.link", texts(events)[-1])
+        self.assertIn(f"--link {run}/studio.link", texts(events)[-1])
+
+    def test_start_with_control_refuses_a_control_disk_without_gemctl_and_a_missing_rom(self):
+        self.ready()
+        self.write(vstudio.CONTROL_IMAGE, b"control image")
+        vstudio.has_gemctl = lambda image: False
+        self.addCleanup(setattr, vstudio, "has_gemctl", HAS_GEMCTL)
+        self.systemd.states = ["inactive"]
+        code, events = run_main("emulator", "start", "--control")
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertIn("has no GEMCTL.ACC", events[-1]["error"])
+        os.unlink(self.rom)
+        code, events = run_main("emulator", "start")
+        self.assertEqual(code, vstudio.NOTHING)
+        self.assertIn("no TOS 1.00 ROM", events[-1]["error"])
+        self.assertEqual(self.systemd.ran("systemd-run"), [])
 
     def test_start_with_control_and_no_control_build_starts_nothing(self):
         self.ready()
@@ -778,7 +802,8 @@ class GitBuild(Folder):
         self.assertEqual(run_main("build", "--ref", "main")[0], vstudio.OK)
         with open(os.path.join(export, "VSTUDIO.PRG"), "rb") as f:
             self.assertEqual(f.read(), b"TWO")
-        self.assertFalse(os.path.exists(export + ".new") or os.path.exists(export + ".old"))
+        self.assertTrue(os.path.islink(export))
+        self.assertEqual(len(os.listdir(vstudio.builds_dir())) - 1, 2, "the build and the one before it are kept (and .lock)")
 
     def test_an_unknown_ref_or_a_failing_build_leaves_the_export_as_it_was(self):
         self.assertEqual(run_main("build")[0], vstudio.OK)
@@ -797,3 +822,16 @@ class GitBuild(Folder):
         os.environ["ATARI_VSTUDIO"] = self.src
         self.assertEqual(vstudio.source_dir(), self.src)
         self.assertEqual(run_main("build", "--ref", "main")[0], vstudio.BAD_ARGS)
+
+
+class GitBuildLock(GitBuild):
+    def test_a_second_build_while_one_runs_is_refused_and_changes_nothing(self):
+        self.assertEqual(run_main("build")[0], vstudio.OK)
+        before = os.path.realpath(vstudio.export_dir())
+        import fcntl
+        with open(os.path.join(vstudio.builds_dir(), ".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            code, events = run_main("build")
+        self.assertEqual(code, vstudio.FAILED)
+        self.assertIn("another vs build is running", events[-1]["error"])
+        self.assertEqual(os.path.realpath(vstudio.export_dir()), before)

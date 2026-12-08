@@ -52,7 +52,7 @@ export const VS_LINK = [
   'State on 2026-12-08: Studio and GEM failures on the physical 1040ST (Dec 6-7) went with a lower-bank RAM fault the ST\'s READLOG measured and with a firmware command-decoder fault; ' +
   'the corrected firmware passed two eight-hour Hatari runs (7,500 C: reopens over USB and Wi-Fi; 1,902 Studio USB checks) but had not been run on the real ST again, and Codex asked that the Atari stay off until he confirms. ' +
   'Upstream: md-drives-emulator PR #52 (Fread) closed unmerged with the bug confirmed, PR #53 (Frename drive) open, the ROM3 queued-command fix a local draft.',
-  'Without a real ST: /atari vs build --ref feature/sidecart-control, then /atari vs emulator start --control boots VS Studio\'s Hatari bench with an emulated cartridge and its relay, and gem and vs ctl drive it the same way.',
+  'Without a real ST: /atari vs build --ref feature/sidecart-control, then /atari vs emulator start --control boots VS Studio\'s Hatari bench with an emulated cartridge and its relay, and gem and vs ctl drive it the same way with --link (the relay folder start prints). While that relay is live, gem and vs ctl refuse any command without --link, so nothing meant for the emulator reaches the real ST.',
 ].join('\n')
 
 function asFile(v: unknown): VsFile | undefined {
