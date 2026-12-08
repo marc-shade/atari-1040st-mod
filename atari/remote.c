@@ -50,11 +50,11 @@
  * press). shot while any button or key is held releases everything and answers "E <i> held" with nothing
  * captured. Every batch releases the buttons and keys it still holds before its ACK, including after errors.
  *
- * shot: wind_update(BEG_UPDATE) (it blocks while another program holds the screen, a dropped menu or a dialog: TOS
- * 1.00 has no check-and-return mode, so the batch then takes as long as that program does and the host times out),
- * Vsync, the resolution (Getrez), the 16 palette words (Setcolor(i, -1)) and the 32,000 bytes at Physbase copied into
- * bss, then wind_update(END_UPDATE). Either lock operation can refuse the shot with "E <i> screen".
- * After both succeed, SCREEN.TMP is written in 4,000-byte chunks (34 + 32,000 = 32,034 bytes, even:
+ * shot copies the resolution, palette and 32,000 bytes at Physbase into bss after Vsync. REMOTE.ACC holds
+ * the AES update lock for the copy. GEMCTL.ACC samples the live display without that lock so an open menu
+ * can be inspected and closed remotely. The cursor may move during the copy. A changed screen base or
+ * resolution during live capture, or a failed lock operation in REMOTE.ACC, returns "E <i> screen".
+ * After capture, SCREEN.TMP is written in 4,000-byte chunks (34 + 32,000 = 32,034 bytes, even:
  * resolution word, 16 palette words, screen: the STPROBE/Degas format), an old SCREEN.PI is deleted and SCREEN.TMP is
  * renamed to it. The shot is taken before the batch's later commands and the ACK, so the ACK's mouse position is
  * from after the copy.
@@ -258,16 +258,19 @@ static int write_keytbl(void)
 
 /* ---- shot ---- */
 
-/* SCREEN.PI: 0 when written, -1 for file I/O, -2 for screen locking */
+/* SCREEN.PI: 0 when written, -1 for file I/O, -2 if the screen was unavailable. */
 static int do_shot(void)
 {
     i32 fh, w = 0, c, off, n, rez;
     int i;
     const u8 *scr;
     u8 *shotbuf = shot_buf();
+#ifndef REMOTE_LIVE_SCREEN
     if (wind_update(1) <= 0) return -2;               /* BEG_UPDATE */
+#endif
     xb_vsync();
     rez = xb_getrez();
+    scr = (const u8 *)xb_physbase();
     shotbuf[0] = 0;
     shotbuf[1] = (u8)rez;
     for (i = 0; i < 16; i++) {
@@ -275,12 +278,15 @@ static int do_shot(void)
         shotbuf[2 + 2 * i] = (u8)(col >> 8);
         shotbuf[3 + 2 * i] = (u8)col;
     }
-    scr = (const u8 *)xb_physbase();
     for (off = 0; off < 32000; off++) shotbuf[34 + off] = scr[off];
+#ifdef REMOTE_LIVE_SCREEN
+    if (rez != xb_getrez() || scr != (const u8 *)xb_physbase()) return -2;
+#else
     if (wind_update(0) <= 0) {                        /* END_UPDATE */
         wind_update(0);                              /* release a lock still owned after the failed call */
         return -2;
     }
+#endif
     gd_fdelete(at(path, REMOTE_ROOT "SCREEN.TMP"));    /* a leftover from a write that stopped half way */
     fh = gd_fcreate(path, 0);
     if (fh < 0) return -1;
