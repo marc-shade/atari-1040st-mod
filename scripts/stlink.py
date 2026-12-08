@@ -261,6 +261,54 @@ def shot_path(kind):
     return os.path.join(folder, time.strftime(f"%Y%m%d-%H%M%S-{kind}.png"))
 
 
+# A pointer left on the menu bar drops that menu, and while a menu is dropped TOS 1.00's wind_update(BEG_UPDATE) waits:
+# GEMCTL.ACC's shot takes it, so a screen then parks the accessory until the real mouse leaves the menu (seen on the
+# real ST 2026-12-08). The last such move is kept per port; a click, double-click or press closes the menu.
+MENU_BAR = {2: 19}  # rez 2 (mono) has a taller bar; low and medium use 11 lines (0-10)
+
+
+def menu_file():
+    return os.path.join(os.path.expanduser(setting("ATARI_HOME", "~/atari-st")), "stlink", "menu.json")
+
+
+def menu_state():
+    try:
+        with open(menu_file(), encoding="utf-8") as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def note_menu(key, point):
+    state = menu_state()
+    if point:
+        state[key] = point
+    else:
+        state.pop(key, None)
+    os.makedirs(os.path.dirname(menu_file()), exist_ok=True)
+    with open(menu_file(), "w", encoding="utf-8") as f:
+        json.dump(state, f)
+
+
+def menu_after(action, rest, bar, before):
+    """-> where the pointer was left on the menu bar ({"x","y"}) after this command, None once a press closed it, or
+    `before` when the command neither moved onto the bar nor pressed. Batch lines are walked in order."""
+    steps = [line.split() for line in rest] if action == "batch" else [[action, *rest]]
+    state = before
+    for words in steps:
+        verb, nums = (words[0] if words else ""), []
+        for w in words[1:]:
+            with contextlib.suppress(ValueError):
+                nums.append(int(w))
+        if verb in ("click", "dclick", "down", "launch-studio"):
+            state = None
+        if verb in ("move", "drag") and len(nums) >= 2:
+            x, y = nums[-2], nums[-1]
+            state = {"x": x, "y": y} if y < bar else state
+    return state
+
+
 def check_args(table, action, rest):
     if action not in table:
         return f"unknown action {action!r}: {' | '.join(table)}"
@@ -301,6 +349,13 @@ def run_client(channel, argv):
             return BAD_ARGS
         png = os.path.abspath(os.path.expanduser(rest[0])) if rest else shot_path(channel)
         rest = [png]
+    key = " ".join(port)
+    if channel == "gem" and action == "screen" and key in menu_state():
+        at = menu_state()[key]
+        emit("error", error=(f"gem screen: the pointer was left on the menu bar at {at.get('x')},{at.get('y')}, so a menu is "
+                             "probably dropped; a screenshot would park GEMCTL.ACC in wind_update until the real mouse leaves "
+                             "the menu. Click a menu item (or the desktop) first."))
+        return NOTHING
     cmd = ["/usr/bin/python3", script, *port]
     if channel == "gem":
         cmd += ["--bench", bench_dir()]
@@ -345,6 +400,8 @@ def run_client(channel, argv):
     result = reply.get("result", "ok" if r.returncode == 0 or reply.get("late") else "?")
     if png and os.path.isfile(png):
         reply["screen"] = png
+    if channel == "gem" and r.returncode == 0:
+        note_menu(key, menu_after(action, rest, MENU_BAR.get(reply.get("rez"), 11), menu_state().get(key)))
     emit("link_reply", channel=channel, action=action, args=rest, result=result, exit=r.returncode, took_s=took, reply=reply,
          via=port[0][2:])
     log(describe(channel, action, reply, result, took, png))

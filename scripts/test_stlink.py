@@ -166,6 +166,22 @@ class Clients(Link):
         code, events = run_main("studio", "info")
         self.assertEqual((code, events[-1]["error"]), (stlink.NOTHING, f"ATARI_VS_LINK {self.tmp}/gone: absent"))
 
+    def test_a_screen_after_a_move_onto_the_menu_bar_is_refused_until_a_press_closes_the_menu(self):
+        link = self.relay(os.path.join(self.home, "vs-studio-link"))
+        self.assertEqual(run_main("gem", "move", "84", "4")[0], stlink.OK)
+        code, events = run_main("gem", "screen")
+        self.assertEqual(code, stlink.NOTHING)
+        self.assertIn("menu bar at 84,4", events[-1]["error"])
+        self.assertEqual(run_main("gem", "--link", link, "screen")[0], stlink.NOTHING)  # same port, named
+        self.assertEqual(run_main("gem", "move", "300", "100")[0], stlink.OK)  # may be inside the dropped menu
+        self.assertEqual(run_main("gem", "screen")[0], stlink.NOTHING)
+        self.assertEqual(run_main("gem", "click", "300", "100")[0], stlink.OK)
+        self.assertEqual(run_main("gem", "screen")[0], stlink.OK)
+        self.assertEqual(run_main("gem", "batch", "move 84 4", "wait 300", "move 100 30", "down l", "up l")[0], stlink.OK)
+        self.assertEqual(run_main("gem", "screen")[0], stlink.OK)
+        self.assertEqual(run_main("gem", "batch", "click 5 5 l", "move 30 2")[0], stlink.OK)
+        self.assertEqual(run_main("gem", "screen")[0], stlink.NOTHING)
+
     def test_wrong_arguments_run_no_client(self):
         self.relay(os.path.join(self.home, "vs-studio-link"))
         for argv in (("studio", "key", "--tty"), ("studio", "page", "-x"), ("studio", "click", "1"), ("studio", "dance"), ("gem", "drag", "1", "2"), ("studio",), ("gem", "screen", "a.png", "b.png")):

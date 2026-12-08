@@ -584,9 +584,9 @@ const gemPlan = (i: Input, ...args: string[]): Plan => linkPlan(['gem', ...(i.li
 const gemMouse = (i: Input, verb: string, coords: (number | undefined)[]): Plan | string => mousePlan('gem', (...a: string[]) => gemPlan(i, ...a), verb, coords)
 SPECS.push(
   { group: 'gem', verb: 'status', usage: '[--link DIR]', help: 'ask GEMCTL.ACC for its protocol, the pointer and the screen resolution', plan: i => gemPlan(i, 'status') },
-  { group: 'gem', verb: 'shot', usage: '[--out PNG] [--link DIR]', help: 'the desktop as a native-resolution PNG path (stlink/shots under the data folder); its pixels are click coordinates', plan: i => gemPlan(i, 'screen', ...(i.out ? [i.out] : [])) },
+  { group: 'gem', verb: 'shot', usage: '[--out PNG] [--link DIR]', help: 'the desktop as a native-resolution PNG path (stlink/shots under the data folder); its pixels are click coordinates. Refused while a menu may be dropped (after a move onto the menu bar, until a click): TOS 1.00 would park GEMCTL.ACC until the real mouse leaves the menu', plan: i => gemPlan(i, 'screen', ...(i.out ? [i.out] : [])) },
   { group: 'gem', verb: 'crash', usage: '', help: 'the TOS 1.00 crash record (the 108 saved bytes, not cleared): exception, PC, SR and, for bus and address errors, the access address; read it at GEM before a launch and again after a failure', plan: i => gemPlan(i, 'crash') },
-  { group: 'gem', verb: 'move', usage: 'X Y', help: 'move the pointer', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'move', [i.x, i.y]) },
+  { group: 'gem', verb: 'move', usage: 'X Y', help: 'move the pointer (onto the menu bar it drops that menu: click an item or the desktop next)', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'move', [i.x, i.y]) },
   { group: 'gem', verb: 'click', usage: 'X Y', help: 'left click', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'click', [i.x, i.y]) },
   { group: 'gem', verb: 'dclick', usage: 'X Y', help: 'double-click (on the real TOS 1.00 desktop a double-click on drive C: was seen to leave it closed: select, then File > Open)', pos: ['x', 'y'], need: ['x', 'y'], plan: i => gemMouse(i, 'dclick', [i.x, i.y]) },
   { group: 'gem', verb: 'drag', usage: 'X Y X2 Y2', help: 'drag from X Y to X2 Y2', pos: ['x', 'y', 'x2', 'y2'], need: ['x', 'y', 'x2', 'y2'], plan: i => gemMouse(i, 'drag', [i.x, i.y, i.x2, i.y2]) },

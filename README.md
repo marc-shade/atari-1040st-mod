@@ -430,7 +430,7 @@ Remote" over Pico USB, or "Drives + GEM Wi-Fi"; the relay is started by the oper
 | `status` | GEMCTL.ACC's protocol, the TOS ROM it found, the pointer and the resolution. |
 | `shot [--out PNG]` | The desktop as a native-resolution PNG (`stlink/shots/` in the data folder, the newest 60 kept); its pixels are click coordinates. |
 | `crash` | The TOS 1.00 crash record (108 bytes, not cleared): exception, PC, SR, and the access address of a bus or address error. Read it before a launch and after a failure. |
-| `move`, `click`, `dclick X Y`; `drag X Y X2 Y2` | The pointer. On the real TOS 1.00 desktop a double-click on drive C: left it closed; select it and use File > Open (`batch`). |
+| `move`, `click`, `dclick X Y`; `drag X Y X2 Y2` | The pointer. On the real ST with the 2026-12-08 firmware a double-click on the HARD DISK icon (34,120) opens C:. A pointer left on the menu bar drops that menu, and a `shot` while a menu is dropped parks GEMCTL.ACC in `wind_update` until the real mouse leaves the menu, so `shot` is refused after a move onto the bar until a click, double-click or press closes it; pick menu items with `move` then `click`, or in one `batch`. |
 | `tap SCANCODE [MODS]`, `type "TEXT"` | Keys by scancode (with s, c, a), or text through the ST's own keyboard layout (quote it; a word starting with `--` is read as a flag). |
 | `launch X Y` | Double-click VSTUDIO.PRG's icon and wait for VS Studio to answer. If its first answer is late (Studio ignores a request present at its own start), only read-only state queries are repeated, never the double-click. |
 | `batch CMD...` | Raw RC1 commands in one batch, such as `"move 84 4" "down l" "wait 130" "up l"`. |
