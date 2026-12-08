@@ -50,11 +50,14 @@ TRAP_SAFE="-fcall-used-d2 -fcall-used-a2"
 # puts first: any name ending in crt0) and before the stub file STUBS.S (default SRC_sys, linked when it exists).
 build_one() {
   local src=$1 name=$2 start=${3:-crt0} stubs=${4:-${1}_sys} extra=() cflags="$CFLAGS $TRAP_SAFE"
+  # REMOTE.ACC and GEMCTL.ACC compile remote.c with different options.
+  local artifact
+  artifact="$obj/$(printf '%s' "${name%%.*}" | tr 'A-Z' 'a-z')"
   local crt0="$obj/$start.o"
   [ "$start" = crt0 ] || $CC $CFLAGS -c "$here/$start.S" -o "$crt0"
-  $CC $cflags "${@:5}" -c "$here/$src.c" -o "$obj/$src.o"
-  if $READELF -r "$obj/$src.o" | grep -q "R_68K_GOT"; then
-    echo "$src.o needs a GOT; -mpcrel did not take" >&2
+  $CC $cflags "${@:5}" -c "$here/$src.c" -o "$artifact.o"
+  if $READELF -r "$artifact.o" | grep -q "R_68K_GOT"; then
+    echo "$artifact.o needs a GOT; -mpcrel did not take" >&2
     exit 1
   fi
   # a program with its own stubs links them after its C code
@@ -62,16 +65,16 @@ build_one() {
     $CC $CFLAGS -c "$here/$stubs.S" -o "$obj/$stubs.o"
     extra=("$obj/$stubs.o")
   fi
-  $LD -T "$here/stimage.ld" -o "$obj/$src.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
-  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "$obj/${src}2.elf" "$crt0" "$obj/$src.o" "${extra[@]}"
-  $OBJCOPY -O binary "$obj/$src.elf" "$obj/$src.bin"
-  $OBJCOPY -O binary "$obj/${src}2.elf" "$obj/${src}2.bin"
-  if ! cmp -s "$obj/$src.bin" "$obj/${src}2.bin"; then
+  $LD -T "$here/stimage.ld" -o "$artifact.elf" "$crt0" "$artifact.o" "${extra[@]}"
+  $LD -T "$here/stimage.ld" --defsym=_base=0x20000 -o "${artifact}2.elf" "$crt0" "$artifact.o" "${extra[@]}"
+  $OBJCOPY -O binary "$artifact.elf" "$artifact.bin"
+  $OBJCOPY -O binary "${artifact}2.elf" "${artifact}2.bin"
+  if ! cmp -s "$artifact.bin" "${artifact}2.bin"; then
     echo "$src: binary differs between load addresses: not position independent" >&2
-    cmp "$obj/$src.bin" "$obj/${src}2.bin" || true
+    cmp "$artifact.bin" "${artifact}2.bin" || true
     exit 1
   fi
-  /usr/bin/python3 -I "$here/mkprg.py" "$obj/$src.elf" "$obj/$src.bin" "$out/$name" "$NM"
+  /usr/bin/python3 -I "$here/mkprg.py" "$artifact.elf" "$artifact.bin" "$out/$name" "$NM"
   base64 -w0 "$out/$name" > "$out/$name.b64"
   echo "ok: $out/$name ($(stat -c %s "$out/$name") bytes), position independent, no GOT"
 }
