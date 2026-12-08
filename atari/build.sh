@@ -97,7 +97,7 @@ for p in "${progs[@]}"; do
     stprobe) build_one stprobe STPROBE.TOS ;;
     rccheck) build_one rccheck RCCHECK.TOS ;;
     remote) build_one remote REMOTE.ACC acc_crt0 aes ;;
-    gemctl) build_one remote GEMCTL.ACC acc_crt0 aes '-DREMOTE_ROOT="C:\\REMOTE\\"' ;;
+    gemctl) build_one remote GEMCTL.ACC acc_crt0 aes '-DREMOTE_ROOT="C:\\REMOTE\\"' -DREMOTE_LIVE_SCREEN ;;
     gdshim) build_one gdshim GDSHIM.PRG crt0 gdbugs_sys ;;
     keytest) build_one keytest KEYTEST.PRG ;;
     dlist) build_one dlist DLIST.TOS ;;
